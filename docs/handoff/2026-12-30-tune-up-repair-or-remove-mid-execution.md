@@ -32,13 +32,11 @@ Plan (19 tasks, strictly serial, `status: in-progress`):
 
 - Repo: `/Users/cevin/.claude/skills/coding-team` (GitHub `cmillstead/coding-team`), branch
   `chore/tune-up-repair-or-remove`, not pushed, no open PR (`gh -R cmillstead/coding-team pr list` → empty).
-- `git status --short` → clean before this handoff commit.
-- Commits on the branch above `main` (`fd7102e`):
-  - `bd3ae6a` docs: coding-team modernization review (2026-12-30)
-  - `d6f86d2` fix: make engram injector tests deterministic (baseline fix, see "Looks broken but isn't")
-  - `6451bcf` test: add re-runnable hook output contract probe and record results (plan Task 1)
-  - `ae0c400` docs: record agent name probe result (plan Task 2)
-  - plus the commit that adds this handoff and `docs/reports/2026-12-30-hooks-survey.md`
+- **Updated 2026-12-31.** `git status --short` → clean at `781bb00`.
+- Commits on the branch above `main` (`fd7102e`), oldest first: `bd3ae6a`, `d6f86d2`, `6451bcf`,
+  `ae0c400`, `d7e2773`, `bcc1d34`, `e94bb0d`, `1cf7222`, `30e9f94` (review, baseline fix, Tasks 1–2
+  and their audit fixes, this handoff), then Task 3: `cd45c54` (build), `2856e20`, `15d3dec`,
+  `781bb00` (three audit-fix rounds). Read `git log --oneline main..HEAD` for the truth.
 - `~/.claude` (parent repo, coding-team is its submodule) is untouched by this work and must stay so.
 
 ## Files touched so far
@@ -54,9 +52,13 @@ Plan (19 tasks, strictly serial, `status: in-progress`):
 
 | Task | State |
 |---|---|
-| 1 hook-contract probe | Built and committed (`6451bcf`). **Audit round 1 not finished** — see Remaining action 1 |
+| 1 hook-contract probe | Done (last fix `30e9f94`; 3 audit rounds, cap reached) |
 | 2 agent `name` probe | Done (`ae0c400`). Outcome: **Variant B** for Task 7 |
-| 3–19 | Not started |
+| 3 live-hook probe | Done (`781bb00`; 3 audit rounds + one final fix round checked by the orchestrator: live probe PASS, suite `2008 passed, 18 skipped, 1 xfailed`, ruff clean). The script is a SMOKE TEST — see the dated notes in the plan's "Live-hook safety protocol" |
+| 4 hermetic tests | Implementer dispatched 2026-12-31; check `git log` for commit `fix: stop the test suite writing to real logs and live session state`. If absent, re-dispatch; then audit |
+| 5–19 | Not started |
+
+(Updated 2026-12-31. "Remaining action 1" below is DONE and kept only as history.)
 
 ## Decisions and their canonical homes
 
@@ -73,7 +75,11 @@ Plan (19 tasks, strictly serial, `status: in-progress`):
 
 ## Blockers / open risks
 
-1. **Full suite gets auto-backgrounded at ~180 s (OPEN, must be resolved before plan Task 17).**
+1. **RESOLVED 2026-12-31 — full suite auto-backgrounded at ~180 s.** Measured: only SUBAGENT Bash
+   calls are moved to the background at 180 s; the MAIN session runs the full suite (about 7 min)
+   in the foreground. Ruling, written into the plan under Tasks 16 and 17: the orchestrator runs the
+   full suite for those tasks. The rest of this item is the original write-up, kept as history.
+   **Original: Full suite gets auto-backgrounded at ~180 s (was open, to resolve before plan Task 17).**
    The Task 1 implementer ran the suite with Bash `timeout: 600000` and the harness still moved it
    to the background at about 180 s (it then finished green). Plan Task 17 makes the commit gate
    refuse any test run whose `PostToolUse` carries `backgroundTaskId` / `timedOutAfterMs`. If the
@@ -123,7 +129,7 @@ from `phases/execution.md` + `phases/audit-loop.md`.
   add the path to the frontmatter (the orchestrator edits plan frontmatter; the Edit must replace the
   whole `---` block in one call), never use the env override.
 
-### 1. Finish Task 1's audit round
+### 1. Finish Task 1's audit round — DONE (history only; skip to action 2)
 
 - Spec reviewer result (in hand): Spec PASS; one medium finding to fix — in
   `scripts/hook-contract-probe/run.sh` cases **c1 and c5b pass on an empty answer file**
@@ -179,13 +185,21 @@ auditor when the task adds non-trivial code; `Coding Team Harness Engineer` when
 
 - Gate commands (verified this session): full suite
   `python3 -m pytest -q /Users/cevin/.claude/skills/coding-team --rootdir /Users/cevin/.claude/skills/coding-team`
-  → `1842 passed, 0 failed, 18 skipped, 1 xfailed` (count from the run of 2026-12-30 made after the
-  final Task 1 audit-fix round; it was 1687 when this handoff was first written, and it grows with
-  every task that adds tests. The xfail is `test_clean_tree_gate.py::test_baseline_dirty_file_reedited_is_known_leak`,
+  → `2008 passed, 0 failed, 18 skipped, 1 xfailed` (orchestrator run of 2026-12-31 at `781bb00`,
+  about 7 minutes; it grows with every task that adds tests. The xfail is `test_clean_tree_gate.py::test_baseline_dirty_file_reedited_is_known_leak`,
   expected). Lint: `ruff check /Users/cevin/.claude/skills/coding-team` → `Ruff: No issues found`
   (output is rtk-wrapped; that line is the pass).
 - From Task 3 on, after every hook edit: `bash /Users/cevin/.claude/skills/coding-team/scripts/probe-live-hooks.sh`
-  → last line `probe-live-hooks: PASS` (script is created by Task 3; it does not exist yet).
+  → last line `probe-live-hooks: PASS` (run 2026-12-31 at `781bb00`: PASS, about 10 s). It is a
+  smoke test: for tasks that change a guard's rules (6, 11, 13, 14, 15, 16, 17) the hook's own
+  pytest file is the gate. The plan's "Live-hook safety protocol" lists exact source strings the
+  probe's test file depends on; a task that changes one updates the test file in the same task.
+- Audit rounds per task are capped at 3 (plan "Review-loop stop-lines"). Tasks 1 and 3 both hit it.
+- Left for the user: 111 leftover temp folders named `probe-live-hooks-run-*` / `probe live hooks
+  run *` in the system temp dir (from killed test runs before `781bb00`). Harmless. Not deleted.
+- Subagent hygiene learned the hard way (put in every brief): delete only files you created, by
+  exact path; never by name pattern or content match in `/tmp`; never run the real
+  `session-start-dispatcher.py` or `prompt-dispatcher.py` against the real HOME.
 - Hooks are LIVE: `~/.claude/hooks/*` are symlinks into this repo's `hooks/`. A syntax error in
   `hooks/_lib/output.py`, `_lib/__init__.py` or `_lib/event.py` blocks every Edit/Write/Bash.
   If a tool call returns `HOOK CRASH`: STOP, do not repair through another tool, hand the user the
