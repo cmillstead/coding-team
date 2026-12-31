@@ -12,6 +12,14 @@ CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 DRY_RUN=false
 [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=true
 
+# Use CLAUDE_DIR's physical path from here on. A relative link is followed from
+# the directory the link really sits in, so a target computed from a spelling
+# that goes through a symlink (/tmp on macOS is /private/tmp) would dangle.
+$DRY_RUN || mkdir -p "$CLAUDE_DIR"
+if [[ -d "$CLAUDE_DIR" ]]; then
+    CLAUDE_DIR="$(cd "$CLAUDE_DIR" && pwd -P)"
+fi
+
 # Create a relative symlink at $dst pointing to $src.
 # Uses python3 -c os.path.relpath (macOS-safe; no GNU-only tools).
 deploy() {
@@ -44,6 +52,10 @@ done
 # exists. A real file, or a foreign symlink pointing elsewhere, is never touched.
 for f in "$CLAUDE_DIR"/hooks/*.py "$CLAUDE_DIR"/hooks/*.sh; do
     [[ -L "$f" ]] || continue
+    # A link that resolves is never pruned. The path computed below is only
+    # text: it cancels `dir/..` without following a symlinked dir, so it can
+    # name a missing file while the link itself still works.
+    [[ -e "$f" ]] && continue
 
     # Resolve the symlink target to an absolute path (macOS has no
     # `readlink -f`; reuse python3, as the rest of the script already does).
@@ -58,7 +70,7 @@ for f in "$CLAUDE_DIR"/hooks/*.py "$CLAUDE_DIR"/hooks/*.sh; do
     if $DRY_RUN; then
         echo "[dry-run] rm $f"
     else
-        rm -f "$f"
+        rm -f -- "$f"
         echo "pruned: $f"
     fi
 done
@@ -97,6 +109,7 @@ done
 # foreign symlink a user hand-placed pointing elsewhere, is never touched.
 for f in "$CLAUDE_DIR"/agents/ct-*.md; do
     [[ -L "$f" ]] || continue
+    [[ -e "$f" ]] && continue      # a link that resolves is never pruned
 
     # Resolve the symlink target to an absolute path (macOS has no
     # `readlink -f`; reuse python3, as the rest of the script already does).
@@ -111,7 +124,7 @@ for f in "$CLAUDE_DIR"/agents/ct-*.md; do
     if $DRY_RUN; then
         echo "[dry-run] rm $f"
     else
-        rm -f "$f"
+        rm -f -- "$f"
         echo "pruned: $f"
     fi
 done
@@ -141,6 +154,7 @@ done
 # touched.
 for f in "$CLAUDE_DIR"/rules/*.md; do
     [[ -L "$f" ]] || continue
+    [[ -e "$f" ]] && continue      # a link that resolves is never pruned
 
     target_abs=$(python3 -c "import os,sys; d=os.path.dirname(sys.argv[1]); print(os.path.normpath(os.path.join(d, os.readlink(sys.argv[1]))))" "$f")
     case "$target_abs" in
@@ -153,7 +167,7 @@ for f in "$CLAUDE_DIR"/rules/*.md; do
     if $DRY_RUN; then
         echo "[dry-run] rm $f"
     else
-        rm -f "$f"
+        rm -f -- "$f"
         echo "pruned: $f"
     fi
 done
@@ -190,19 +204,20 @@ if [ -f "$SETTINGS" ]; then
         if [ "$hookname" = "__init__.py" ] || [ "$hookname" = "_lib" ] || [ "$hookname" = "ci-watcher.py" ]; then
             continue
         fi
-        if grep -q "$hookname" "$SETTINGS"; then
+        # -F -e: the name is a literal string, never a grep option or a regex.
+        if grep -qF -e "$hookname" "$SETTINGS"; then
             continue
         fi
-        if [ -f "$DISPATCHER" ] && grep -q "$hookname" "$DISPATCHER"; then
+        if [ -f "$DISPATCHER" ] && grep -qF -e "$hookname" "$DISPATCHER"; then
             continue
         fi
-        if [ -f "$SESSION_DISPATCHER" ] && grep -q "$hookname" "$SESSION_DISPATCHER"; then
+        if [ -f "$SESSION_DISPATCHER" ] && grep -qF -e "$hookname" "$SESSION_DISPATCHER"; then
             continue
         fi
-        if [ -f "$PRETOOLUSE_DISPATCHER" ] && grep -q "$hookname" "$PRETOOLUSE_DISPATCHER"; then
+        if [ -f "$PRETOOLUSE_DISPATCHER" ] && grep -qF -e "$hookname" "$PRETOOLUSE_DISPATCHER"; then
             continue
         fi
-        if [ -f "$POSTTOOLUSE_DISPATCHER" ] && grep -q "$hookname" "$POSTTOOLUSE_DISPATCHER"; then
+        if [ -f "$POSTTOOLUSE_DISPATCHER" ] && grep -qF -e "$hookname" "$POSTTOOLUSE_DISPATCHER"; then
             continue
         fi
         echo "  WARNING: $hookname deployed but not registered in settings.json or a dispatcher"

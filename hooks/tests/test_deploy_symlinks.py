@@ -7,8 +7,11 @@ directory, and that no .gitignore is written.
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent  # tests/ -> hooks/ -> repo root
@@ -70,9 +73,37 @@ def seed_settings_json(claude_dir: Path, hook_names: list[str] = SETTINGS_ONLY_H
     settings_path.write_text(json.dumps({"hooks": hooks_block}, indent=2))
 
 
-def run_deploy(claude_dir: Path, *, dry_run: bool = False) -> subprocess.CompletedProcess:
-    """Run deploy.sh with a temp CLAUDE_DIR override."""
-    cmd = ["bash", str(DEPLOY_SH)]
+STANDIN_REPO_NAME = "standin-repo"
+
+# One row per prune loop in deploy.sh: the directory it prunes, and the name
+# prefix and suffix its glob matches (hooks/*.py, agents/ct-*.md, rules/*.md).
+PRUNE_LOOPS = [
+    ("hooks", "", ".py"),
+    ("agents", "ct-", ".md"),
+    ("rules", "", ".md"),
+]
+
+
+def make_standin_repo(tmp_path: Path) -> Path:
+    """Build a throwaway repo under tmp_path: a COPY of deploy.sh plus one
+    source file per prune loop. deploy.sh takes its repo root from its own
+    location, so running the copy lets a test put symlinked directories inside
+    "the repo" without creating anything in the real hooks/, agents/ or rules/."""
+    standin = tmp_path / STANDIN_REPO_NAME
+    (standin / "scripts").mkdir(parents=True)
+    shutil.copy2(DEPLOY_SH, standin / "scripts" / "deploy.sh")
+    for subdir, prefix, suffix in PRUNE_LOOPS:
+        (standin / subdir).mkdir()
+        (standin / subdir / f"{prefix}kept{suffix}").write_text("stand-in source\n")
+    return standin
+
+
+def run_deploy(
+    claude_dir: Path, *, dry_run: bool = False, deploy_sh: Path = DEPLOY_SH
+) -> subprocess.CompletedProcess:
+    """Run deploy.sh (the real one, or a stand-in repo's copy) with a temp
+    CLAUDE_DIR override."""
+    cmd = ["bash", str(deploy_sh)]
     if dry_run:
         cmd.append("--dry-run")
     return subprocess.run(
@@ -360,49 +391,47 @@ class TestDeploySymlinks:
         claude_dir = tmp_path / "claude_dir"
         claude_dir.mkdir()
 
-        tmp_source = REPO_ROOT / "rules" / "tmp-prune-test-rule.md"
-        try:
-            tmp_source.write_text("# temporary rule for prune test\n")
+        result1 = run_deploy(claude_dir)
+        assert result1.returncode == 0, f"first deploy failed:\n{result1.stderr}"
 
-            result1 = run_deploy(claude_dir)
-            assert result1.returncode == 0, f"first deploy failed:\n{result1.stderr}"
+        rules_dir = claude_dir / "rules"
+        current_rules = [link for link in rules_dir.glob("*.md") if link.is_symlink()]
+        assert current_rules, "expected at least one rule to be deployed as a symlink"
 
-            deployed = claude_dir / "rules" / "tmp-prune-test-rule.md"
-            assert deployed.exists() and deployed.is_symlink(), (
-                f"expected {deployed} to be deployed as a symlink"
+        # Simulate a deleted or moved rule: a dangling symlink whose repo
+        # source does not exist. Nothing is written inside the repo.
+        missing_source = REPO_ROOT / "rules" / "prune-test-missing-rule.md"
+        assert not missing_source.exists(), "setup: the rule source must not exist"
+        stale = rules_dir / missing_source.name
+        stale.symlink_to(missing_source)
+        assert stale.is_symlink(), "setup: stale symlink must exist before re-deploy"
+
+        # Foreign symlink pointing outside the repo's rules/ dir must never
+        # be pruned, even though its "source" does not exist either.
+        foreign_target = tmp_path / "foreign-rule-source.md"
+        foreign = rules_dir / "foreign-rule.md"
+        foreign.symlink_to(foreign_target)
+
+        result2 = run_deploy(claude_dir)
+        assert result2.returncode == 0, f"second deploy failed:\n{result2.stderr}"
+
+        assert not stale.exists() and not stale.is_symlink(), (
+            "orphaned rule symlink must be pruned when its source is gone"
+        )
+        assert f"pruned: {stale}" in result2.stdout.splitlines(), (
+            f"deploy stdout must report the prune, got:\n{result2.stdout}"
+        )
+        assert foreign.is_symlink() and os.readlink(foreign) == str(foreign_target), (
+            "foreign rules/*.md symlink (pointing outside REPO_ROOT/rules) "
+            "must never be pruned"
+        )
+        assert "foreign-rule.md" not in result2.stdout, (
+            f"deploy stdout must not mention pruning the foreign symlink, got:\n{result2.stdout}"
+        )
+        for link in current_rules:
+            assert link.is_symlink() and link.exists(), (
+                f"prune must not remove {link.name}, whose repo source still exists"
             )
-
-            tmp_source.unlink()
-
-            result2 = run_deploy(claude_dir)
-            assert result2.returncode == 0, f"second deploy failed:\n{result2.stderr}"
-
-            assert not deployed.exists() and not deployed.is_symlink(), (
-                "orphaned rule symlink must be pruned after its source is deleted"
-            )
-            assert "pruned:" in result2.stdout, (
-                f"deploy stdout must report the prune, got:\n{result2.stdout}"
-            )
-
-            # Foreign symlink pointing outside the repo's rules/ dir must
-            # never be pruned, even though its "source" does not exist.
-            foreign_target = tmp_path / "foreign-rule-source.md"
-            foreign = claude_dir / "rules" / "foreign-rule.md"
-            foreign.symlink_to(foreign_target)
-
-            result3 = run_deploy(claude_dir)
-            assert result3.returncode == 0, f"third deploy failed:\n{result3.stderr}"
-
-            assert foreign.is_symlink() and foreign.resolve() == foreign_target.resolve(), (
-                "foreign rules/*.md symlink (pointing outside REPO_ROOT/rules) "
-                "must never be pruned"
-            )
-            assert "foreign-rule.md" not in result3.stdout, (
-                f"deploy stdout must not mention pruning the foreign symlink, got:\n{result3.stdout}"
-            )
-        finally:
-            if tmp_source.exists():
-                tmp_source.unlink()
 
     def test_prune_leaves_real_rule_file_untouched(self, tmp_path: Path):
         """A real (non-symlink) *.md file in CLAUDE_DIR/rules with no repo
@@ -489,6 +518,13 @@ class TestDeploySymlinks:
         stale = hooks_dir / "gone.py"
         stale.symlink_to(REPO_ROOT / "hooks" / "gone.py")
 
+        # Dangling and pointing into REPO_ROOT/hooks, but not a *.py or *.sh
+        # name: the prune only ever looks at the two suffixes deploy.sh links.
+        other_suffix_target = REPO_ROOT / "hooks" / "gone.txt"
+        assert not other_suffix_target.exists(), "setup: gone.txt must not exist"
+        other_suffix = hooks_dir / "gone.txt"
+        other_suffix.symlink_to(other_suffix_target)
+
         dry = run_deploy(claude_dir, dry_run=True)
         assert dry.returncode == 0, f"dry-run deploy failed:\n{dry.stderr}"
         assert f"[dry-run] rm {stale}" in dry.stdout.splitlines(), dry.stdout
@@ -507,9 +543,124 @@ class TestDeploySymlinks:
         assert sibling.is_symlink() and os.readlink(sibling) == str(sibling_target), (
             "a dangling symlink into a sibling of REPO_ROOT/hooks must never be pruned"
         )
-        for name in ("mine.py", "foreign.py", "sibling.py"):
+        assert other_suffix.is_symlink() and os.readlink(other_suffix) == str(other_suffix_target), (
+            "a dangling symlink that is not *.py or *.sh must never be pruned"
+        )
+        for name in ("mine.py", "foreign.py", "sibling.py", "gone.txt"):
             assert f"pruned: {hooks_dir / name}" not in result2.stdout, result2.stdout
             assert f"rm {hooks_dir / name}" not in dry.stdout, dry.stdout
+
+    @pytest.mark.parametrize(("subdir", "prefix", "suffix"), PRUNE_LOOPS)
+    def test_live_link_through_a_repo_dir_symlink_is_not_pruned(
+        self, tmp_path: Path, subdir: str, prefix: str, suffix: str
+    ):
+        """A link whose target passes through a symlinked directory inside the
+        repo dir (`<repo>/<subdir>/linkdir/../<name>`) and RESOLVES is never
+        pruned, although the same path with `linkdir/..` cancelled out as text
+        names a file that is not there. A plain dangling link beside it goes."""
+        standin = make_standin_repo(tmp_path)
+        claude_dir = tmp_path / "claude_dir"
+        deployed_dir = claude_dir / subdir
+        deployed_dir.mkdir(parents=True)
+
+        # linkdir -> outside/upper/lower, so `linkdir/..` is really outside/upper.
+        linkdir_destination = tmp_path / "outside" / "upper" / "lower"
+        linkdir_destination.mkdir(parents=True)
+        (standin / subdir / "linkdir").symlink_to(linkdir_destination)
+        target_name = f"{prefix}target{suffix}"
+        (linkdir_destination.parent / target_name).write_text("live target\n")
+        assert not (standin / subdir / target_name).exists(), (
+            "setup: the textually normalised path must name a missing file"
+        )
+
+        live = deployed_dir / f"{prefix}viadir{suffix}"
+        live.symlink_to(standin / subdir / "linkdir" / ".." / target_name)
+        assert live.exists(), "setup: the link through linkdir must resolve"
+
+        stale = deployed_dir / f"{prefix}gone{suffix}"
+        stale.symlink_to(standin / subdir / stale.name)
+
+        result = run_deploy(claude_dir, deploy_sh=standin / "scripts" / "deploy.sh")
+        assert result.returncode == 0, f"deploy failed:\n{result.stderr}"
+
+        assert live.is_symlink() and live.exists(), (
+            f"a link that resolves must never be pruned:\n{result.stdout}"
+        )
+        assert f"pruned: {live}" not in result.stdout.splitlines(), result.stdout
+        assert not stale.is_symlink(), "the plain dangling link must still be pruned"
+        assert f"pruned: {stale}" in result.stdout.splitlines(), result.stdout
+
+    @pytest.mark.parametrize(("subdir", "prefix", "suffix"), PRUNE_LOOPS)
+    def test_live_relative_link_in_a_symlinked_deploy_dir_is_not_pruned(
+        self, tmp_path: Path, subdir: str, prefix: str, suffix: str
+    ):
+        """When $CLAUDE_DIR/<subdir> is itself a symlink to a directory at
+        another depth, a relative link inside it that RESOLVES is never pruned,
+        although the same link read as text from $CLAUDE_DIR/<subdir> names a
+        missing file in the repo. A plain dangling link beside it goes."""
+        standin = make_standin_repo(tmp_path)
+        claude_dir = tmp_path / "claude_dir"
+        claude_dir.mkdir()
+
+        # The real directory sits one level deeper than claude_dir/<subdir>.
+        physical_dir = tmp_path / "deep" / "deeper" / subdir
+        physical_dir.mkdir(parents=True)
+        deployed_dir = claude_dir / subdir
+        deployed_dir.symlink_to(physical_dir)
+
+        # From physical_dir, ../.. is tmp_path/deep, where the target exists.
+        # From claude_dir/<subdir> as text, ../.. is tmp_path, where the same
+        # tail lands inside the stand-in repo on a file that is not there.
+        target_name = f"{prefix}target{suffix}"
+        relative_target = Path("..") / ".." / STANDIN_REPO_NAME / subdir / target_name
+        real_target = tmp_path / "deep" / STANDIN_REPO_NAME / subdir / target_name
+        real_target.parent.mkdir(parents=True)
+        real_target.write_text("live target\n")
+        assert not (standin / subdir / target_name).exists(), (
+            "setup: the textually normalised path must name a missing file"
+        )
+
+        live = deployed_dir / f"{prefix}relative{suffix}"
+        live.symlink_to(relative_target)
+        assert live.exists(), "setup: the relative link must resolve"
+
+        stale = deployed_dir / f"{prefix}gone{suffix}"
+        stale.symlink_to(standin / subdir / stale.name)
+
+        result = run_deploy(claude_dir, deploy_sh=standin / "scripts" / "deploy.sh")
+        assert result.returncode == 0, f"deploy failed:\n{result.stderr}"
+
+        assert live.is_symlink() and live.exists(), (
+            f"a link that resolves must never be pruned:\n{result.stdout}"
+        )
+        assert f"pruned: {live}" not in result.stdout.splitlines(), result.stdout
+        assert not stale.is_symlink(), "the plain dangling link must still be pruned"
+        assert f"pruned: {stale}" in result.stdout.splitlines(), result.stdout
+
+    def test_claude_dir_given_through_a_symlink_gets_links_that_resolve(self, tmp_path: Path):
+        """CLAUDE_DIR spelled through a symlink (as /tmp is on macOS) still ends
+        up with working links: every symlink deploy.sh creates under it resolves.
+        The physical directory sits at another depth than the spelling, so a
+        relative target computed from the spelling would dangle."""
+        physical_dir = tmp_path / "real" / "deep" / "claude_dir"
+        physical_dir.mkdir(parents=True)
+        spelled_dir = tmp_path / "via"
+        spelled_dir.symlink_to(physical_dir)
+
+        result = run_deploy(spelled_dir)
+        assert result.returncode == 0, f"deploy.sh failed:\n{result.stderr}"
+
+        created_links = [
+            Path(parent) / name
+            for parent, dir_names, file_names in os.walk(physical_dir)
+            for name in dir_names + file_names
+            if (Path(parent) / name).is_symlink()
+        ]
+        assert created_links, "setup: deploy must have created symlinks"
+        dangling = sorted(str(link) for link in created_links if not link.exists())
+        assert not dangling, (
+            f"{len(dangling)} of {len(created_links)} created links dangle:\n" + "\n".join(dangling)
+        )
 
     def test_dry_run_creates_no_files(self, tmp_path: Path):
         """--dry-run must not create any symlinks or files in CLAUDE_DIR."""
@@ -558,6 +709,30 @@ class TestDeployRegistrationCheck:
             "posttooluse-dispatcher.py deployed but not registered" in result.stdout
         ), result.stdout
         assert "All hooks registered." not in result.stdout, result.stdout
+
+    def test_hook_name_starting_with_a_dash_is_matched_as_plain_text(self, tmp_path: Path):
+        """A deployed entry named `-dash.py` is looked up as a literal string,
+        not handed to grep as an option: grep prints no error, and the name's
+        presence in settings.json counts as registration."""
+        claude_dir = tmp_path / "claude_dir"
+        (claude_dir / "hooks").mkdir(parents=True)
+        dash_hook = claude_dir / "hooks" / "-dash.py"
+        dash_hook.write_text("# hand-placed hook whose name starts with a dash\n")
+
+        seed_settings_json(claude_dir)
+        settings_path = claude_dir / "settings.json"
+        settings = json.loads(settings_path.read_text())
+        settings["hooks"]["PreToolUse"].append(
+            {"matcher": "", "hooks": [{"type": "command", "command": f"python3 {dash_hook}"}]}
+        )
+        settings_path.write_text(json.dumps(settings, indent=2))
+
+        result = run_deploy(claude_dir)
+        assert result.returncode == 0, result.stderr
+        grep_errors = [line for line in result.stderr.splitlines() if line.startswith("grep:")]
+        assert not grep_errors, f"grep must not read a hook name as an option:\n{result.stderr}"
+        assert "-dash.py deployed but not registered" not in result.stdout, result.stdout
+        assert "All hooks registered." in result.stdout, result.stdout
 
 
 class TestPaulReviewGateSymlinks:
