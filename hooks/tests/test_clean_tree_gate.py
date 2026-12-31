@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import engram_seam_env
+
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
 HOOK_PATH = HOOKS_DIR / "clean-tree-gate.py"
 
@@ -486,8 +488,10 @@ def test_plan_file_not_in_any_repo_allows(tmp_path):
 DISPATCHER = HOOKS_DIR / "pretooluse-dispatcher.py"
 
 
-def _run_dispatcher(event: dict, cwd: Path, env: dict) -> tuple[str, int]:
-    run_env = {**os.environ, **env}
+def _run_dispatcher(event: dict, cwd: Path, env: "dict | None" = None) -> tuple[str, int]:
+    """Run the PreToolUse dispatcher; its engram injector gets `engram_seam_env()`,
+    so no dispatch runs the real engram or appends to the real delivery log."""
+    run_env = {**os.environ, **engram_seam_env(), **(env or {})}
     result = subprocess.run(
         [sys.executable, str(DISPATCHER)], input=json.dumps(event),
         capture_output=True, text=True, timeout=10, cwd=str(cwd), env=run_env)
@@ -522,13 +526,19 @@ def test_dispatcher_allows_non_plan_edit(tmp_path):
     (repo / "src.py").write_text("v1\n")
     _commit_all(repo)
     (repo / "src.py").write_text("v2\n")
-    result = subprocess.run(
-        [sys.executable, str(DISPATCHER)],
-        input=json.dumps({"tool_name": "Edit", "tool_input": {
-            "file_path": str(repo / "src.py"), "old_string": "v1", "new_string": "v2"}}),
-        capture_output=True, text=True, timeout=10, cwd=str(repo),
+    out, rc = _run_dispatcher(
+        {"tool_name": "Edit", "tool_input": {
+            "file_path": str(repo / "src.py"), "old_string": "v1", "new_string": "v2"}},
+        repo,
     )
-    assert result.stdout.strip() == "" and result.returncode == 0
+    assert out.strip() == "" and rc == 0
+    # The injector the dispatcher chains to logged this Edit to the run's own
+    # delivery log (not the real one) and never reached a real engram.
+    delivery_log = Path(engram_seam_env()["ENGRAM_DELIVERY_LOG"])
+    assert Path(tempfile.gettempdir()) == delivery_log.parent
+    records = [json.loads(line) for line in delivery_log.read_text().splitlines()]
+    mine = [record for record in records if record["file"] == str(repo / "src.py")]
+    assert [record["reason"] for record in mine] == ["engram-error"]
 
 
 def test_dispatcher_clean_tree_precedes_write_guard_advisory(tmp_path):

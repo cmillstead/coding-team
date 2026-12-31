@@ -968,12 +968,7 @@ _PLAN_BASENAME_RE = re.compile(r"^\d+-\d+-PLAN\.md$")
 
 
 def _phase_gate_log_path() -> Path:
-    """Where phase-gate overrides are logged, resolved from HOME at call time.
-
-    A function, not a module constant: a constant froze the real HOME at
-    import, so a test that loaded this module could not redirect the log and
-    every test run appended to the real audit log.
-    """
+    """Phase-gate override log path. Resolved from HOME per call so tests can redirect it."""
     return Path.home() / ".claude" / "security" / "phase-gate-overrides.log"
 
 

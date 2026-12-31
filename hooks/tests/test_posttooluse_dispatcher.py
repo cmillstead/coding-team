@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -285,6 +286,22 @@ def _usage_log(home: Path) -> Path:
     return home / ".config" / "codesight-mcp" / "usage.log"
 
 
+def _plant_stale_ci_watch_lock(home: Path) -> Path:
+    """Put a day-old armed-lock under `home`, where ci-watch-arm.py sweeps stale ones.
+
+    Every Bash PostToolUse runs that sweep against `$HOME/.claude/ci-watch/armed`.
+    A dispatcher run that really got `home` as HOME removes this file; one that
+    ran under the real HOME leaves it (and swept the real directory instead).
+    """
+    armed_dir = home / ".claude" / "ci-watch" / "armed"
+    armed_dir.mkdir(parents=True)
+    lock = armed_dir / "planted-by-test.lock"
+    lock.write_text("stale")
+    a_day_ago = time.time() - 24 * 60 * 60
+    os.utime(lock, (a_day_ago, a_day_ago))
+    return lock
+
+
 class TestCodesightQueryLogging:
     """Test 5: mcp__codesight__query PostToolUse → usage.log TSV appended.
 
@@ -309,6 +326,7 @@ class TestCodesightQueryLogging:
             POSTTOOLUSE_DISPATCHER, query_event, env={"HOME": str(hermetic_home)}
         )
         assert rc == 0
+        assert _usage_log(hermetic_home).exists()
 
     def test_usage_log_grows(self, query_event, hermetic_home):
         usage_log = _usage_log(hermetic_home)
@@ -346,9 +364,13 @@ class TestLoopDetection:
             },
         }
 
-    def test_exits_0(self, bash_post_event, tmp_state_dir):
-        _, rc = _run_script(POSTTOOLUSE_DISPATCHER, bash_post_event)
+    def test_exits_0(self, bash_post_event, tmp_state_dir, hermetic_home):
+        stale_lock = _plant_stale_ci_watch_lock(hermetic_home)
+        _, rc = _run_script(
+            POSTTOOLUSE_DISPATCHER, bash_post_event, env={"HOME": str(hermetic_home)}
+        )
         assert rc == 0
+        assert not stale_lock.exists(), "the Bash chain did not run under the temp HOME"
 
 
 class TestLintWarningEnforcer:
@@ -366,12 +388,18 @@ class TestLintWarningEnforcer:
             },
         }
 
-    def test_exits_0(self, lint_event):
-        _, rc = _run_script(POSTTOOLUSE_DISPATCHER, lint_event)
+    def test_exits_0(self, lint_event, hermetic_home):
+        stale_lock = _plant_stale_ci_watch_lock(hermetic_home)
+        _, rc = _run_script(POSTTOOLUSE_DISPATCHER, lint_event, env={"HOME": str(hermetic_home)})
         assert rc == 0
+        assert not stale_lock.exists(), "the Bash chain did not run under the temp HOME"
 
-    def test_advisory_emitted_for_warnings(self, lint_event):
-        out, _ = _run_script(POSTTOOLUSE_DISPATCHER, lint_event)
+    def test_advisory_emitted_for_warnings(self, lint_event, hermetic_home):
+        stale_lock = _plant_stale_ci_watch_lock(hermetic_home)
+        out, _ = _run_script(
+            POSTTOOLUSE_DISPATCHER, lint_event, env={"HOME": str(hermetic_home)}
+        )
+        assert not stale_lock.exists(), "the Bash chain did not run under the temp HOME"
         assert out.strip(), "Expected advisory output for warnings"
         parsed = json.loads(out)
         assert parsed["decision"] == "allow"
@@ -544,12 +572,14 @@ class TestBuilderSelfCheck:
             POSTTOOLUSE_DISPATCHER, write_post_event, env={"HOME": str(hermetic_home)}
         )
         assert rc == 0
+        assert not _usage_log(hermetic_home).exists()
 
     def test_no_block_decision(self, write_post_event, hermetic_home):
         out, _ = _run_script(
             POSTTOOLUSE_DISPATCHER, write_post_event, env={"HOME": str(hermetic_home)}
         )
         assert '"decision": "block"' not in out
+        assert not _usage_log(hermetic_home).exists()
 
 
 class TestDisableEscapeHatch:
@@ -561,20 +591,13 @@ class TestDisableEscapeHatch:
             "tool_input": {"operation": "search-symbols", "params": {"repo": "x"}},
             "tool_result": {},
         }
-        result = subprocess.run(
-            [sys.executable, str(POSTTOOLUSE_DISPATCHER)],
-            input=json.dumps(query_event),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env={
-                **os.environ,
-                "HOME": str(hermetic_home),
-                "CT_POSTTOOLUSE_DISPATCHER_DISABLE": "1",
-            },
+        out, rc = _run_script(
+            POSTTOOLUSE_DISPATCHER,
+            query_event,
+            env={"HOME": str(hermetic_home), "CT_POSTTOOLUSE_DISPATCHER_DISABLE": "1"},
         )
-        assert result.returncode == 0
-        assert result.stdout == ""
+        assert rc == 0
+        assert out == ""
         assert not _usage_log(hermetic_home).exists()
 
 

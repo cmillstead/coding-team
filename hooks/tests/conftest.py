@@ -6,7 +6,9 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,48 +35,11 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
-    """Register custom markers and root pytest's tmp dirs outside /tmp.
+    """Register custom markers.
 
-    Root cause (task #12, now HISTORICAL — see F3 below): write-guard.py's
-    _orchestrator_exemption_category() used to treat ANY path starting with
-    the literal prefix "/tmp" as an always-allowed orchestrator scratch
-    file when no plan_root was known (by design, for real /tmp scratch
-    work). On Linux (incl. GitHub Actions ubuntu-latest), /tmp is a real,
-    non-symlinked directory, so pytest's default tmp_path base resolves to
-    a literal /tmp/pytest-of-<user>/... path — a Phase5 test repo built
-    under tmp_path then silently satisfied the /tmp exemption and the
-    guard under test never fired, regardless of active-plan detection. On
-    macOS this never reproduced because /tmp is a symlink to /private/tmp
-    and pytest resolves tmp_path through it, so local runs looked green
-    while CI was red.
-
-    F3 removed the /tmp exemption from write-guard.py entirely — it was
-    unreachable dead code in production (check_phase5 only ever calls
-    _orchestrator_exemption_category once plan_root is confirmed non-None,
-    so a /tmp-keyed branch could never return anything but None there).
-    /tmp is therefore no longer special-cased by the gate at all: a test
-    repo built directly under /tmp is now gated exactly like one anywhere
-    else, so THIS specific root cause can no longer reproduce via this
-    pathway. The rerooting below is kept anyway — it still serves a second,
-    independent purpose: rooting tmp dirs at the repo root, NOT under
-    hooks/ (write-guard.py's is_instruction_file() treats any .py under a
-    path containing a "hooks" segment as behavioral, which a
-    hooks/.pytest-tmp/ placement would have made every test .py file
-    falsely match), means no test path can start with "/tmp" or contain
-    "hooks" on any platform. Only applies when --basetemp wasn't
-    explicitly passed on the command line.
-
-    The basetemp is rooted in a PER-PROCESS subdirectory
-    (.pytest-tmp/<pid>/) rather than a single shared .pytest-tmp/.
-    Two concurrent pytest processes (e.g. concurrent agents) must not
-    share one basetemp: on startup pytest rm_rf's and recreates its
-    basetemp, so a shared fixed path lets process B wipe process A's
-    temp tree mid-test — surfacing as FileExistsError on .pytest-tmp
-    and "could not write config file .../.git/config: No such file or
-    directory" (the cwd deleted underneath a running test). Keying the
-    subdir on os.getpid() confines each process's startup rm_rf to its
-    own dir, so there is no cross-process collision (TRK-132). The
-    .pytest-tmp/ parent stays gitignore-covered.
+    pytest's tmp dirs are rooted at `<repo>/.pytest-tmp/<pid>/` by the
+    repo-root conftest.py, not here: set from this file, the option only took
+    effect when a path under hooks/tests/ was given on the command line.
     """
     config.addinivalue_line(
         "markers",
@@ -84,10 +49,6 @@ def pytest_configure(config):
         "markers",
         "smoke: Tier 1 agent smoke tests (structural validation, no LLM calls)",
     )
-    if config.option.basetemp is None:
-        base = HOOKS_DIR.parent / ".pytest-tmp" / str(os.getpid())
-        base.mkdir(parents=True, exist_ok=True)
-        config.option.basetemp = str(base)
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +107,9 @@ def pytest_collection_modifyitems(config, items):
 _WRITE_GUARD_AMBIENT_FLAGS = (
     "WRITE_GUARD_ALLOW_INSTRUCTION_EDIT",
     "WRITE_GUARD_ALLOW_MIGRATION_EDIT",
+    # Turns every expected phase-gate block into an allow, and each allow
+    # appends a line to the phase-gate override log.
+    "WRITE_GUARD_ALLOW_PHASE_SKIP",
     "GIT_SAFETY_ALLOW_COMPOUND",
     # P1-5: CODING_TEAM_MAIN_ROOT is honored only when paired with a truthy
     # CODING_TEAM_TEST_SEAM (see _lib/active_plan.py's _test_seam_root()).
@@ -160,8 +124,8 @@ _WRITE_GUARD_AMBIENT_FLAGS = (
 def scrub_write_guard_ambient_flags():
     """Pop write-guard override flags from os.environ for the duration of the session.
 
-    Removes WRITE_GUARD_ALLOW_INSTRUCTION_EDIT and WRITE_GUARD_ALLOW_MIGRATION_EDIT
-    from the process environment at session start and restores them at teardown.
+    Removes every flag in _WRITE_GUARD_AMBIENT_FLAGS from the process
+    environment at session start and restores them at teardown.
     This ensures that any ambient flag (e.g. set in settings.json or the user's
     shell) does not leak into "should block" subprocess tests.
 
@@ -192,13 +156,44 @@ _PYTEST_SESSION_ID_RE = re.compile(r"pytest-[0-9a-f]{32}")
 # Where _lib/state.py's get_state_file() puts session-keyed state.
 SESSION_STATE_DIR = Path("/tmp")
 
-# Never copied into a fake hooks dir: the tests themselves and tool caches.
-_HOOKS_COPY_IGNORE = ("tests", "__pycache__", ".ruff_cache", ".mypy_cache", ".pytest_cache")
+# Never copied into a copy of the hooks dir: the tests themselves and tool caches.
+HOOKS_COPY_IGNORE = ("tests", "__pycache__", ".ruff_cache", ".mypy_cache", ".pytest_cache")
+
+# Resolved at import, before any test points HOME somewhere else.
+_REAL_HOME = Path.home()
+
+# Real files a hook appends to when a test reaches it without a temp HOME.
+# The suite only ever READS these (see `real_log_tripwire`).
+REAL_APPEND_ONLY_LOGS = (
+    _REAL_HOME / ".claude" / "security" / "phase-gate-overrides.log",
+    _REAL_HOME / ".config" / "codesight-mcp" / "usage.log",
+    _REAL_HOME / ".claude" / "logs" / "engram-delivery.jsonl",
+)
+
+# A run's private TMPDIR is `<temp root>/coding-team-pytest-<pid>-<8 chars>`.
+RUN_TMPDIR_PREFIX = "coding-team-pytest-"
+_RUN_TMPDIR_NAME_RE = re.compile(rf"{re.escape(RUN_TMPDIR_PREFIX)}(\d+)-\w{{8}}")
 
 
 def session_state_key(session_id: str) -> str:
     """The 12-hex key _lib/state.py's get_state_file() puts in a state file name."""
     return hashlib.sha256(session_id.encode()).hexdigest()[:12]
+
+
+@contextmanager
+def _session_id_env(session_id: str):
+    """Set both session-id vars to `session_id`; put back what was there on exit."""
+    saved = {var: os.environ.get(var) for var in _SESSION_ID_VARS}
+    for var in _SESSION_ID_VARS:
+        os.environ[var] = session_id
+    try:
+        yield
+    finally:
+        for var, value in saved.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
 
 
 def remove_session_state_files(
@@ -210,7 +205,9 @@ def remove_session_state_files(
     refuses any id that is not `pytest-<32 hex>`. Such an id exists only inside
     the run that generated it, so a match can only be a file that run created;
     a live session's id can never be passed here by accident. Directories are
-    left alone.
+    left alone. A file that cannot be removed (another user's, in a sticky
+    `/tmp`) or is already gone is skipped and not reported: cleanup is best
+    effort and must not turn a green run red.
     """
     if not _PYTEST_SESSION_ID_RE.fullmatch(session_id):
         raise ValueError(
@@ -222,9 +219,128 @@ def remove_session_state_files(
     for candidate in state_dir.glob(f"*{key}*"):
         if candidate.is_dir() and not candidate.is_symlink():
             continue
-        candidate.unlink(missing_ok=True)
+        try:
+            candidate.unlink()
+        except OSError:
+            continue  # best effort, see the docstring
         removed.append(candidate)
     return removed
+
+
+def log_sizes(paths) -> dict[Path, int]:
+    """Byte size of each path right now; a missing file counts as 0."""
+    sizes = {}
+    for path in paths:
+        try:
+            sizes[path] = path.stat().st_size
+        except OSError:
+            sizes[path] = 0
+    return sizes
+
+
+def lines_leaked_into_logs(sizes_at_start: dict[Path, int], markers) -> list[str]:
+    """Lines appended to the logs since `sizes_at_start` that carry one of `markers`.
+
+    Read-only. Only the bytes past each recorded size are read, and a line
+    counts only when it names something that exists in this run alone (its
+    session id, its temp dirs). Growth by itself is not a leak: live sessions
+    append to the same files while the suite runs. A file that is now shorter
+    than recorded was rotated, so all of it is new. A missing or unreadable
+    file has nothing to report.
+    """
+    wanted = [marker for marker in markers if marker]
+    leaked = []
+    for path, size_at_start in sizes_at_start.items():
+        try:
+            with path.open("rb") as log:
+                if os.fstat(log.fileno()).st_size >= size_at_start:
+                    log.seek(size_at_start)
+                appended = log.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in appended.splitlines():
+            if any(marker in line for marker in wanted):
+                leaked.append(f"{path}: {line}")
+    return leaked
+
+
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def remove_run_tmpdirs_of_dead_runs(temp_root: Path) -> list[Path]:
+    """Remove the private TMPDIRs of pytest runs that were killed; return them.
+
+    A run that is killed outright (builder-self-check.py kills a test-file run
+    after 30 s) never reaches its teardown and leaves its dir behind. The name
+    carries the pid of the run that made it; a dir goes only when it is this
+    user's, is a real dir, and no process with that pid exists any more.
+    """
+    removed = []
+    for path in temp_root.glob(f"{RUN_TMPDIR_PREFIX}*"):
+        owner = _RUN_TMPDIR_NAME_RE.fullmatch(path.name)
+        try:
+            if owner is None or path.is_symlink() or not path.is_dir():
+                continue
+            if path.lstat().st_uid != os.getuid() or _process_exists(int(owner.group(1))):
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(path)
+    return removed
+
+
+@pytest.fixture(scope="session", autouse=True)
+def run_tmpdir():
+    """Give the whole run its own TMPDIR, outside any repo, removed at teardown.
+
+    Hooks drop files into `tempfile.gettempdir()` (one active-plan cache file
+    per repo a test builds, baseline sidecars) and nothing removes them, so a
+    full run left dozens of files in the user's real temp dir. Every hook
+    subprocess inherits TMPDIR, and `tempfile.tempdir` is reset so in-process
+    calls follow it as well. The dir is made with `mkdtemp` in the real temp
+    root, not under pytest's basetemp, because that lies inside this git repo
+    and several tests need a temp dir that is in no repo.
+    """
+    temp_root = Path(tempfile.gettempdir())
+    remove_run_tmpdirs_of_dead_runs(temp_root)
+    run_dir = Path(tempfile.mkdtemp(prefix=f"{RUN_TMPDIR_PREFIX}{os.getpid()}-", dir=temp_root))
+    saved_env = os.environ.get("TMPDIR")
+    saved_cached = tempfile.tempdir
+    os.environ["TMPDIR"] = str(run_dir)
+    tempfile.tempdir = None  # the documented override; None means "work it out again"
+    try:
+        yield run_dir
+    finally:
+        if saved_env is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = saved_env
+        tempfile.tempdir = saved_cached
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def engram_seam_env() -> dict[str, str]:
+    """Env that keeps a PreToolUse dispatch away from the real engram and its real log.
+
+    pretooluse-dispatcher.py chains every Read/Edit/Write to
+    engram-pretool-inject.py, which runs the `engram` binary and appends a line
+    to `~/.claude/logs/engram-delivery.jsonl`. With these two variables the
+    binary is one that does not exist (the injector fails open: "engram-error")
+    and the line goes to a file in the run's own TMPDIR. A test that needs a
+    working engram passes its own values on top.
+    """
+    return {
+        "ENGRAM_PRETOOL_BIN": "/nonexistent/engram",
+        "ENGRAM_DELIVERY_LOG": str(Path(tempfile.gettempdir()) / "engram-delivery.jsonl"),
+    }
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -240,18 +356,39 @@ def pinned_session_id():
     per-test id on top (it saves and restores whatever it finds).
     """
     session_id = f"pytest-{uuid.uuid4().hex}"
-    saved = {var: os.environ.get(var) for var in _SESSION_ID_VARS}
-    for var in _SESSION_ID_VARS:
-        os.environ[var] = session_id
     try:
-        yield session_id
+        with _session_id_env(session_id):
+            yield session_id
     finally:
-        for var, value in saved.items():
-            if value is None:
-                os.environ.pop(var, None)
-            else:
-                os.environ[var] = value
         remove_session_state_files(session_id)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def real_log_tripwire(pinned_session_id, run_tmpdir, tmp_path_factory):
+    """Fail the run if a test wrote one of its own lines into a real log.
+
+    Records the size of the real logs at session start and, at teardown, reads
+    only what was appended since. A line that names this run's session id or
+    one of its temp dirs can only have come from a test that reached the real
+    HOME. The logs are never written, truncated or cleaned here.
+    """
+    sizes_at_start = log_sizes(REAL_APPEND_ONLY_LOGS)
+    yield
+    markers = (
+        pinned_session_id,
+        str(tmp_path_factory.getbasetemp()),
+        ".pytest-tmp",
+        str(run_tmpdir),
+        str(run_tmpdir.resolve()),
+    )
+    leaked = lines_leaked_into_logs(sizes_at_start, markers)
+    if leaked:
+        shown = "\n".join(leaked[:20])
+        pytest.fail(
+            f"{len(leaked)} line(s) from this test run were appended to real logs "
+            f"(a test ran a hook against the real HOME):\n{shown}",
+            pytrace=False,
+        )
 
 
 @pytest.fixture
@@ -286,7 +423,7 @@ def fake_hooks_home(tmp_path):
     shutil.copytree(
         HOOKS_DIR,
         home / ".claude" / "hooks",
-        ignore=shutil.ignore_patterns(*_HOOKS_COPY_IGNORE),
+        ignore=shutil.ignore_patterns(*HOOKS_COPY_IGNORE),
     )
     return home
 
@@ -366,26 +503,13 @@ def tmp_state_dir(tmp_path):
     so that get_session_id() uses the test-controlled value in subprocess hooks.
     """
     test_session_id = f"test-{uuid.uuid4().hex[:12]}"
-    old_cc_session = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    old_session = os.environ.get("CLAUDE_SESSION_ID")
-    # Set both so the highest-priority var controls the test session
-    os.environ["CLAUDE_CODE_SESSION_ID"] = test_session_id
-    os.environ["CLAUDE_SESSION_ID"] = test_session_id
-    yield test_session_id
-    # Restore CLAUDE_CODE_SESSION_ID
-    if old_cc_session is None:
-        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
-    else:
-        os.environ["CLAUDE_CODE_SESSION_ID"] = old_cc_session
-    # Restore CLAUDE_SESSION_ID
-    if old_session is None:
-        os.environ.pop("CLAUDE_SESSION_ID", None)
-    else:
-        os.environ["CLAUDE_SESSION_ID"] = old_session
-    # Clean up state files created with this session id
-    session_hash = hashlib.sha256(test_session_id.encode()).hexdigest()[:12]
-    for f in Path("/tmp").glob(f"*{session_hash}*"):
-        try:
-            f.unlink()
-        except OSError:
-            pass
+    try:
+        with _session_id_env(test_session_id):
+            yield test_session_id
+    finally:
+        # Clean up state files created with this session id
+        for state_file in SESSION_STATE_DIR.glob(f"*{session_state_key(test_session_id)}*"):
+            try:
+                state_file.unlink()
+            except OSError:
+                continue  # best effort: a file that is gone or not ours stays

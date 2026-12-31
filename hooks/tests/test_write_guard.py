@@ -150,20 +150,11 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-@pytest.fixture
-def plain_repo_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Empty dir, unique to this test, whose path does NOT look like a test path.
+def _make_plain_repo_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """New empty numbered dir under pytest's basetemp whose path is not test-like.
 
-    For the migration-gate tests. `tmp_path` is named after the test
-    (`test_blocks_edit0/...`), which matches `is_test_file()`, and
-    `check_migration()` exempts test files, so the gate would never run and the
-    test would pass for nothing. `mktemp("ctmig")` gives a numbered dir under
-    the per-process basetemp instead: no two tests and no two concurrent runs
-    share it (a fixed `/tmp/ct_*` path let one run delete another's repo
-    mid-test).
-
-    The assertion is the fixture's contract. If it fails, the basetemp itself
-    looks like a test path on this machine; fix the basetemp, do not weaken it.
+    The assertion is the contract. If it fails, the basetemp itself looks like
+    a test path on this machine; fix the basetemp, do not weaken it.
     """
     path = tmp_path_factory.mktemp("ctmig")
     probe_path = path / "migrations" / "001_init.sql"
@@ -172,6 +163,20 @@ def plain_repo_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         f"would be skipped: {probe_path}"
     )
     return path
+
+
+@pytest.fixture
+def plain_repo_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Empty dir, unique to this test, whose path does NOT look like a test path.
+
+    For the migration-gate tests. `tmp_path` is named after the test
+    (`test_blocks_edit0/...`), which matches `is_test_file()`, and
+    `check_migration()` exempts test files, so the gate would never run and the
+    test would pass for nothing. `mktemp("ctmig")` gives a numbered dir under
+    pytest's basetemp instead: no two tests and no two concurrent runs share it
+    (a fixed `/tmp/ct_*` path let one run delete another's repo mid-test).
+    """
+    return _make_plain_repo_dir(tmp_path_factory)
 
 
 # ---------------------------------------------------------------------------
@@ -1729,31 +1734,21 @@ class TestTargetScopedRootResolution:
 # ---------------------------------------------------------------------------
 
 
-_SEEN_PLAIN_REPO_DIRS: list[Path] = []
-
-
 class TestPlainRepoDir:
-    """`plain_repo_dir` hands every test its own repo dir with a non-test-like path.
+    """`plain_repo_dir` hands every test its own repo dir with a non-test-like path."""
 
-    Two tests request the fixture; whichever runs second compares its dir with
-    the first one's.
-    """
+    def test_plain_repo_dir_is_unique_and_not_test_like(
+        self, plain_repo_dir: Path, tmp_path_factory: pytest.TempPathFactory
+    ):
+        """The fixture's dir and a second dir from the same helper differ and are usable."""
+        second_dir = _make_plain_repo_dir(tmp_path_factory)
 
-    def _check(self, plain_repo_dir: Path) -> None:
-        assert plain_repo_dir.is_dir()
-        assert list(plain_repo_dir.iterdir()) == []
-        assert plain_repo_dir not in _SEEN_PLAIN_REPO_DIRS
-        _SEEN_PLAIN_REPO_DIRS.append(plain_repo_dir)
-        migration = plain_repo_dir / "migrations" / "001_init.sql"
-        assert not _WRITE_GUARD.is_test_file(str(migration))
-
-    def test_plain_repo_dir_is_unique_and_not_test_like(self, plain_repo_dir: Path):
-        self._check(plain_repo_dir)
-
-    def test_plain_repo_dir_second_request_gets_a_different_dir(self, plain_repo_dir: Path):
-        """Needs the test above to have run first (it does in any whole-class run)."""
-        self._check(plain_repo_dir)
-        assert len(set(_SEEN_PLAIN_REPO_DIRS)) == len(_SEEN_PLAIN_REPO_DIRS) >= 2
+        assert plain_repo_dir != second_dir
+        for repo_dir in (plain_repo_dir, second_dir):
+            assert repo_dir.is_dir()
+            assert list(repo_dir.iterdir()) == []
+            migration = repo_dir / "migrations" / "001_init.sql"
+            assert not _WRITE_GUARD.is_test_file(str(migration))
 
 
 class TestMigrationGuard:
@@ -1765,7 +1760,6 @@ class TestMigrationGuard:
         which do match, and the test-file exemption in check_migration() would
         then correctly allow them).
         """
-        import shutil
         repo = plain_repo_dir
         try:
             _init_repo(repo)
@@ -1854,7 +1848,6 @@ class TestMigrationGuard:
 
         Confirms the default deny behavior (regression guard for the escape hatch).
         """
-        import shutil
         repo = plain_repo_dir
         try:
             _init_repo(repo)
@@ -1902,7 +1895,6 @@ class TestMigrationGuard:
         This is the sanctioned escape hatch for user-approved migration edits
         (e.g. adding idempotency guards), mirroring WRITE_GUARD_ALLOW_INSTRUCTION_EDIT.
         """
-        import shutil
         repo = plain_repo_dir
         try:
             _init_repo(repo)
@@ -1950,7 +1942,6 @@ class TestMigrationGuard:
         The sanctioned path must be visible in the block output so the operator
         knows how to proceed for a legitimate user-approved edit.
         """
-        import shutil
         repo = plain_repo_dir
         try:
             _init_repo(repo)
@@ -2862,13 +2853,20 @@ class TestPaulPhaseGateOverride:
             else:
                 os.environ["HOME"] = old_home
 
-    def test_override_allows_blocked_discovery_write(self, tmp_path: Path):
+    @staticmethod
+    def _override_log_lines(home: Path) -> list[str]:
+        """Lines of the override log under `home` (empty when it was never written)."""
+        override_log = home / ".claude" / "security" / "phase-gate-overrides.log"
+        return override_log.read_text().splitlines() if override_log.exists() else []
+
+    def test_override_allows_blocked_discovery_write(self, tmp_path: Path, temp_home: Path):
         """WRITE_GUARD_ALLOW_PHASE_SKIP=1 allows DISCOVERY.md write when ASSUMPTIONS absent."""
         phase_dir = _make_paul_phase_dir(tmp_path)
         file_path = str(phase_dir / "DISCOVERY.md")
         # Without override: should block
         result_no_override = _WRITE_GUARD.check_paul_phase_gate(file_path)
         assert result_no_override is not None, "Sanity: should block without override"
+        assert self._override_log_lines(temp_home) == []
         # With override: should allow
         old = os.environ.pop("WRITE_GUARD_ALLOW_PHASE_SKIP", None)
         try:
@@ -2880,8 +2878,11 @@ class TestPaulPhaseGateOverride:
             else:
                 os.environ.pop("WRITE_GUARD_ALLOW_PHASE_SKIP", None)
         assert result is None, f"WRITE_GUARD_ALLOW_PHASE_SKIP=1 must allow the write, got: {result!r}"
+        lines = self._override_log_lines(temp_home)
+        assert len(lines) == 1, f"override not logged once under the temp HOME: {lines}"
+        assert file_path in lines[0]
 
-    def test_override_allows_blocked_plan_write(self, tmp_path: Path):
+    def test_override_allows_blocked_plan_write(self, tmp_path: Path, temp_home: Path):
         """WRITE_GUARD_ALLOW_PHASE_SKIP=1 allows PLAN write when GROUND absent."""
         phase_dir = _make_paul_phase_dir(tmp_path)
         file_path = str(phase_dir / "03-01-PLAN.md")
@@ -2895,6 +2896,9 @@ class TestPaulPhaseGateOverride:
             else:
                 os.environ.pop("WRITE_GUARD_ALLOW_PHASE_SKIP", None)
         assert result is None, f"WRITE_GUARD_ALLOW_PHASE_SKIP=1 must allow PLAN write, got: {result!r}"
+        lines = self._override_log_lines(temp_home)
+        assert len(lines) == 1, f"override not logged once under the temp HOME: {lines}"
+        assert file_path in lines[0]
 
     def test_override_log_written_when_gate_would_block(
         self, tmp_path: Path, temp_home: Path
@@ -2921,9 +2925,9 @@ class TestPaulPhaseGateOverride:
         assert override_log.exists(), (
             f"override was not logged under the temp HOME: {override_log}"
         )
-        last_line = override_log.read_text().splitlines()[-1]
-        assert file_path in last_line
-        assert len(override_log.read_text().splitlines()) == 1
+        lines = override_log.read_text().splitlines()
+        assert len(lines) == 1
+        assert file_path in lines[0]
 
 
 class TestPaulPhaseGateFailOpen:

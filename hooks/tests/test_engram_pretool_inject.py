@@ -241,12 +241,19 @@ def _run_injector(tmp_path, fake_body, event_json, session_id=None,
     env["ENGRAM_PRETOOL_INJECT_TIMEOUT_S"] = "10"
     for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "SESSION_ID"):
         env.pop(var, None)
+    made_here = None  # an id nobody else knows: its dedup file is ours to remove
     if not unset_session:
-        env["CLAUDE_CODE_SESSION_ID"] = session_id or f"t-{uuid.uuid4().hex[:12]}"
+        if session_id is None:
+            made_here = session_id = f"t-{uuid.uuid4().hex[:12]}"
+        env["CLAUDE_CODE_SESSION_ID"] = session_id
     if extra_env:
         env.update(extra_env)
-    proc = subprocess.run([sys.executable, str(INJECTOR)], input=event_json,
-                          capture_output=True, text=True, timeout=20, env=env)
+    try:
+        proc = subprocess.run([sys.executable, str(INJECTOR)], input=event_json,
+                              capture_output=True, text=True, timeout=20, env=env)
+    finally:
+        if made_here is not None:
+            _dedup_file_for(made_here).unlink(missing_ok=True)
     return proc, log
 
 
@@ -273,6 +280,17 @@ def test_below_floor_suppresses_and_logs(tmp_path):
     assert proc.returncode == 0
     assert proc.stdout.strip() == ""            # nothing injected
     assert '"reason": "below-floor"' in log.read_text()
+
+
+def test_run_with_a_default_session_id_leaves_no_dedup_file(tmp_path):
+    """`_run_injector` removes the dedup file of the session id it made up itself."""
+    proc, log = _run_injector(tmp_path, _LOW, _event_json("Read", "/f.py"))
+    assert proc.returncode == 0
+    record = json.loads(log.read_text().splitlines()[-1])
+    assert record["reason"] == "below-floor"      # a path that marks the file checked
+    assert record["session_id"].startswith("t-")
+    dedup_file = _dedup_file_for(record["session_id"])
+    assert not dedup_file.exists(), f"left behind: {dedup_file}"
 
 
 def test_dedup_second_identical_call_same_session_emits_nothing(tmp_path):

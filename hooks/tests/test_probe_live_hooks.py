@@ -36,6 +36,8 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import HOOKS_COPY_IGNORE
+
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
 REPO_ROOT = HOOKS_DIR.parent
 PROBE_SCRIPT = REPO_ROOT / "scripts" / "probe-live-hooks.sh"
@@ -104,8 +106,6 @@ SOURCE_ONLY_HOOKS = {"clean-tree-gate.py", "engram-pretool-inject.py", "engram-s
 HARD_CODED_HOOKS_PREFIX = "/Users/cevin/.claude/hooks/"
 # Hooks prompt-dispatcher.py routes to that live outside this repo.
 NON_REPO_PROMPT_HOOKS = ("session-capture-check.py", "proactive-recall.py", "mid-session-recall.py")
-
-IGNORED_IN_COPIES = ("tests", "__pycache__", ".ruff_cache", ".mypy_cache", ".pytest_cache")
 
 # Variables a hook must never see when the probe runs it. The witness guard
 # below crashes if one is visible, so an unscrubbed variable turns PASS into FAIL.
@@ -479,7 +479,7 @@ def _copy_hooks(destination: Path, deployed_at: Path) -> Path:
     hooks dir to `deployed_at`, and the non-repo hooks it routes to get a silent
     stand-in, so the copy has every file production has and reads no other dir.
     """
-    shutil.copytree(HOOKS_DIR, destination, ignore=shutil.ignore_patterns(*IGNORED_IN_COPIES))
+    shutil.copytree(HOOKS_DIR, destination, ignore=shutil.ignore_patterns(*HOOKS_COPY_IGNORE))
     dispatcher = destination / "prompt-dispatcher.py"
     dispatcher.write_text(dispatcher.read_text().replace(HARD_CODED_HOOKS_PREFIX, f"{deployed_at}/"))
     for name in NON_REPO_PROMPT_HOOKS:
@@ -565,7 +565,7 @@ def test_passes_against_repo_hooks(tmp_path):
     # so does any other session that imports a hook meanwhile. That the probe
     # itself writes no __pycache__ is pinned on a copy made without caches, by
     # test_writes_no_bytecode_into_the_hooks_dir.
-    written_by_others = frozenset(IGNORED_IN_COPIES)
+    written_by_others = frozenset(HOOKS_COPY_IGNORE)
 
     state_before = _tree_state(HOOKS_DIR, written_by_others)
     (run,) = _runs(tmp_path, HOOKS_DIR)

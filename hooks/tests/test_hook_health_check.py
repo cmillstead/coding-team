@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -23,6 +25,16 @@ def load_module():
 @pytest.fixture
 def hhc():
     return load_module()
+
+
+def _local_gh_printing(tmp_path: Path, stdout: str) -> Path:
+    """Make an executable `gh` that prints `stdout`; return its dir (to put first on PATH)."""
+    bin_dir = tmp_path / "local-bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!/bin/bash\necho '{stdout}'\nexit 0\n")
+    gh.chmod(0o755)
+    return bin_dir
 
 
 class TestCheckHook:
@@ -1195,10 +1207,26 @@ class TestCheckMetrics:
         assert "feat/login" in output
         assert "45 calls" in output
 
-    def test_get_pr_throughput_returns_none_or_string(self, hhc):
-        """get_pr_throughput returns None when gh unavailable or a valid string."""
-        result = hhc.get_pr_throughput()
-        assert result is None or isinstance(result, str)
+    def test_get_pr_throughput_returns_none_or_string(self, hhc, tmp_path):
+        """get_pr_throughput formats gh's PR list and caches it under METRICS_DIR.
+
+        Hermetic: METRICS_DIR is a temp dir (the module froze the real one from
+        HOME at import) and `gh` is a local script first on PATH, so the test
+        neither calls GitHub nor writes the real `.pr-throughput-cache.json`.
+        """
+        metrics_dir = tmp_path / "metrics"
+        bin_dir = _local_gh_printing(tmp_path, '[{"number": 1, "state": "OPEN"}]')
+        hhc.METRICS_DIR = metrics_dir
+        original_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bin_dir}:{original_path}"
+        try:
+            result = hhc.get_pr_throughput()
+        finally:
+            os.environ["PATH"] = original_path
+
+        assert result == "PR throughput: 1 open, 0 merged (last 7d)"
+        cached = json.loads((metrics_dir / ".pr-throughput-cache.json").read_text())
+        assert cached["value"] == result
 
     def test_skill_failure_rates_no_dir(self, hhc, tmp_path):
         """Missing metrics directory returns None."""
@@ -1334,9 +1362,35 @@ class TestPrThroughputCache:
 
 
 class TestIntegration:
-    def test_no_output_when_hooks_healthy(self, run_hook):
-        """Full hook produces no output when all hooks are healthy."""
-        result = run_hook("hook-health-check.py", {})
+    def test_no_output_when_hooks_healthy(self, hermetic_home, tmp_path):
+        """Full hook produces no output when all hooks are healthy.
+
+        Runs under a temp HOME (the real hooks through its symlink) with one
+        metrics record and a local `gh` first on PATH, so the run reaches the PR
+        throughput cache write and that write lands under the temp HOME, never
+        in the real `~/.claude/metrics/`.
+        """
+        metrics_dir = hermetic_home / ".claude" / "metrics"
+        metrics_dir.mkdir()
+        (metrics_dir / "tool-usage-2026-12-31.jsonl").write_text(
+            json.dumps({"tool": "Read", "session": "another-session"}) + "\n"
+        )
+        bin_dir = _local_gh_printing(tmp_path, '[{"number": 1, "state": "OPEN"}]')
+        result = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "hook-health-check.py")],
+            input="{}",
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={
+                **os.environ,
+                "HOME": str(hermetic_home),
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        cached = json.loads((metrics_dir / ".pr-throughput-cache.json").read_text())
+        assert cached["value"] == "PR throughput: 1 open, 0 merged (last 7d)"
         # If all hooks in ~/.claude/hooks/ are healthy, output should be empty.
         # If some are unhealthy or MCP servers unavailable, verify valid JSON.
         if result.stdout.strip():

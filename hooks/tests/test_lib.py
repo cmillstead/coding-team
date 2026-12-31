@@ -4,14 +4,25 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import site
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
 import pytest
 
-from .conftest import remove_session_state_files, session_state_key
+from .conftest import (
+    RUN_TMPDIR_PREFIX,
+    SESSION_STATE_DIR,
+    lines_leaked_into_logs,
+    log_sizes,
+    remove_run_tmpdirs_of_dead_runs,
+    remove_session_state_files,
+    session_state_key,
+)
 
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
@@ -388,7 +399,7 @@ class TestHermeticRun:
         # Read by test_pinned_session_state_is_removed_at_teardown (run with -s).
         print(f"PINNED_SESSION_ID={session_id}")
 
-        event ={"tool_name": "Bash", "tool_input": {"command": "pytest -q"}}
+        event = {"tool_name": "Bash", "tool_input": {"command": "pytest -q"}}
         result = subprocess.run(
             [sys.executable, str(HOOKS_DIR / "git-safety-guard.py")],
             input=json.dumps(event),
@@ -398,26 +409,60 @@ class TestHermeticRun:
         )
         assert result.returncode == 0, result.stderr
 
-        session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
-        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
+        state_file = (
+            SESSION_STATE_DIR / f"claude-verification-{session_state_key(session_id)}.json"
+        )
         assert state_file.exists(), f"hook did not key its state on the pinned id: {state_file}"
         recorded = json.loads(state_file.read_text())["verifications"]
         assert recorded[-1]["command"] == "pytest -q"
 
-    def test_pinned_session_state_is_removed_at_teardown(self):
-        """A whole run leaves none of its own state files behind in /tmp.
+    def test_run_has_a_private_tmpdir(self):
+        """TMPDIR is this run's own dir, for in-process code and for hook subprocesses."""
+        run_dir = Path(os.environ["TMPDIR"])
+        assert run_dir.is_dir()
+        assert re.fullmatch(rf"{RUN_TMPDIR_PREFIX}{os.getpid()}-\w{{8}}", run_dir.name)
+        assert Path(tempfile.gettempdir()) == run_dir
+        # Read by test_pinned_session_state_is_removed_at_teardown (run with -s).
+        print(f"RUN_TMPDIR={run_dir}")
 
-        Runs the pin test above in a child pytest (which makes its own id and
-        proves the state file existed mid-run), then checks that the child's
-        teardown removed every file carrying that id's key.
+        seen_by_a_subprocess = subprocess.run(
+            [sys.executable, "-c", "import tempfile; print(tempfile.gettempdir())"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert Path(seen_by_a_subprocess.stdout.strip()) == run_dir
+
+        # A hook's active-plan cache file lands in it, not in the user's temp dir.
+        repo = Path(tempfile.mkdtemp(prefix="repo-"))
+        (repo / "docs" / "plans").mkdir(parents=True)
+        (repo / "docs" / "plans" / "plan.md").write_text("---\nstatus: in-progress\n---\n# Plan\n")
+        result = run_python(
+            "from pathlib import Path\n"
+            "from _lib.active_plan import find_active_plan_cached\n"
+            f"print(find_active_plan_cached(plan_root=Path({str(repo)!r})))\n"
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip().endswith("plan.md"), result.stdout
+        caches = sorted(run_dir.glob("coding-team-active-plan-cache-*.json"))
+        assert caches, f"no active-plan cache file was written under {run_dir}"
+
+    def test_pinned_session_state_is_removed_at_teardown(self):
+        """A whole run leaves none of its own state files or temp files behind.
+
+        Runs the two tests above in a child pytest (which makes its own id and
+        its own TMPDIR, and proves the state file and a cache file existed
+        mid-run), then checks that the child's teardown removed every file
+        carrying that id's key and the whole TMPDIR.
         """
+        this_file = Path(__file__).resolve()
         result = subprocess.run(
             [
                 sys.executable, "-m", "pytest", "-q", "-s",
                 "-p", "no:cacheprovider",
                 "--rootdir", str(HOOKS_DIR.parent),
-                f"{Path(__file__).resolve()}::TestHermeticRun"
-                "::test_session_id_is_pinned_for_the_run",
+                f"{this_file}::TestHermeticRun::test_session_id_is_pinned_for_the_run",
+                f"{this_file}::TestHermeticRun::test_run_has_a_private_tmpdir",
             ],
             capture_output=True,
             text=True,
@@ -429,15 +474,178 @@ class TestHermeticRun:
         assert len(ids) == 1, result.stdout
         child_id = ids[0]
         assert child_id != os.environ["CLAUDE_CODE_SESSION_ID"]
-        leftovers = sorted(Path("/tmp").glob(f"*{session_state_key(child_id)}*"))
+        leftovers = sorted(SESSION_STATE_DIR.glob(f"*{session_state_key(child_id)}*"))
         assert leftovers == [], f"child run left state files behind: {leftovers}"
+
+        tmpdirs = re.findall(r"RUN_TMPDIR=(.+)", result.stdout)
+        assert len(tmpdirs) == 1, result.stdout
+        child_tmpdir = Path(tmpdirs[0])
+        assert child_tmpdir.parent == Path(os.environ["TMPDIR"])
+        assert not child_tmpdir.exists(), f"child run left its TMPDIR behind: {child_tmpdir}"
+
+    def test_tmpdirs_of_killed_runs_are_removed_by_the_next_run(self, tmp_path):
+        """Only a dir named for a pid that no longer exists is removed."""
+        finished = subprocess.Popen([sys.executable, "-c", "pass"])
+        finished.wait()
+        of_a_killed_run = tmp_path / f"{RUN_TMPDIR_PREFIX}{finished.pid}-abcd1234"
+        of_a_live_run = tmp_path / f"{RUN_TMPDIR_PREFIX}{os.getpid()}-abcd1234"
+        no_pid_in_name = tmp_path / f"{RUN_TMPDIR_PREFIX}leftover-abcd1234"
+        longer_name = tmp_path / f"{RUN_TMPDIR_PREFIX}{finished.pid}-abcd1234-keep"
+        unrelated = tmp_path / f"other-{finished.pid}-abcd1234"
+        for path in (of_a_killed_run, of_a_live_run, no_pid_in_name, longer_name, unrelated):
+            (path / "inner").mkdir(parents=True)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "kept.txt").write_text("kept")
+        link_named_like_a_killed_run = tmp_path / f"{RUN_TMPDIR_PREFIX}{finished.pid}-link0000"
+        link_named_like_a_killed_run.symlink_to(outside, target_is_directory=True)
+
+        removed = remove_run_tmpdirs_of_dead_runs(tmp_path)
+
+        assert removed == [of_a_killed_run]
+        assert not of_a_killed_run.exists()
+        for path in (of_a_live_run, no_pid_in_name, longer_name, unrelated):
+            assert (path / "inner").is_dir()
+        assert link_named_like_a_killed_run.is_symlink()
+        assert (outside / "kept.txt").read_text() == "kept"
+
+    def test_basetemp_is_inside_the_repo_whatever_path_pytest_is_given(self):
+        """The repo-root conftest.py roots tmp dirs at `<repo>/.pytest-tmp/<pid>/`.
+
+        A child pytest is given a test file that hooks/tests/conftest.py does not
+        cover, as in the full-suite command (`pytest -q <repo>`). Its tmp_path
+        must still be inside the repo and not shared with this process.
+        """
+        repo_root = HOOKS_DIR.parent
+        probe_dir = repo_root / ".pytest-tmp" / f"basetemp-probe-{uuid.uuid4().hex}"
+        probe_dir.mkdir(parents=True)
+        probe_file = probe_dir / "test_where_tmp_path_is.py"
+        probe_file.write_text(
+            "def test_where_tmp_path_is(tmp_path):\n"
+            "    print(f'CHILD_TMP_PATH={tmp_path}')\n"
+        )
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable, "-m", "pytest", "-q", "-s",
+                    "-p", "no:cacheprovider",
+                    "--rootdir", str(repo_root),
+                    str(probe_file),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=str(repo_root),
+            )
+        finally:
+            shutil.rmtree(probe_dir, ignore_errors=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        found = re.findall(r"CHILD_TMP_PATH=(.+)", result.stdout)
+        assert len(found) == 1, result.stdout
+        child_tmp_path = Path(found[0])
+        child_base = child_tmp_path.relative_to(repo_root / ".pytest-tmp").parts[0]
+        assert child_base.isdigit(), child_tmp_path
+        assert child_base != str(os.getpid())
+        shutil.rmtree(repo_root / ".pytest-tmp" / child_base, ignore_errors=True)
+
+    def test_tripwire_reports_only_lines_this_run_appended(self, tmp_path):
+        """A planted line naming the run trips it; growth from someone else does not."""
+        session_id = f"pytest-{uuid.uuid4().hex}"
+        log = tmp_path / "usage.log"
+        missing_log = tmp_path / "never-written.log"
+        log.write_text(f"old line that names {session_id} from before the run\n")
+        sizes_at_start = log_sizes([log, missing_log])
+        assert sizes_at_start == {log: log.stat().st_size, missing_log: 0}
+        markers = (session_id, str(tmp_path / "basetemp"), ".pytest-tmp")
+
+        with log.open("a") as handle:
+            handle.write("2026-12-31 live session line about /Users/someone/project\n")
+        assert lines_leaked_into_logs(sizes_at_start, markers) == []
+
+        planted = [
+            f'{{"session_id": "{session_id}", "tool": "Write"}}',
+            f"Edit {tmp_path / 'basetemp' / 'test_x0' / 'file.py'}",
+            "Edit /repo/.pytest-tmp/123/test_y0/file.py",
+        ]
+        with log.open("a") as handle:
+            handle.write("\n".join(planted) + "\n")
+        missing_log.write_text(f"first line ever, from {session_id}\n")
+
+        assert lines_leaked_into_logs(sizes_at_start, markers) == [
+            *(f"{log}: {line}" for line in planted),
+            f"{missing_log}: first line ever, from {session_id}",
+        ]
+
+    def test_tripwire_reads_a_rotated_log_from_its_start(self, tmp_path):
+        """A log that is shorter than at session start was rotated: all of it is new."""
+        log = tmp_path / "usage.log"
+        log.write_text("x" * 500 + "\n")
+        sizes_at_start = log_sizes([log])
+        log.write_text("Edit /repo/.pytest-tmp/9/a.py\n")
+
+        assert lines_leaked_into_logs(sizes_at_start, (".pytest-tmp",)) == [
+            f"{log}: Edit /repo/.pytest-tmp/9/a.py"
+        ]
+
+    def test_tripwire_fails_a_run_that_writes_its_own_line_to_a_watched_log(self, tmp_path):
+        """End to end: a child run whose test appends its session id to a watched log ends red.
+
+        The child's HOME is a temp dir, so the "real" logs it watches are files
+        under that dir. One child test appends a line naming the pinned id; a
+        second child run appends an unrelated line and must stay green.
+        """
+        home = tmp_path / "home"
+        watched_log = home / ".config" / "codesight-mcp" / "usage.log"
+        watched_log.parent.mkdir(parents=True)
+        watched_log.write_text("line from before the run\n")
+        repo_root = HOOKS_DIR.parent
+        outcomes = {}
+        for line_kind in ("names-the-run", "unrelated"):
+            result = subprocess.run(
+                [
+                    sys.executable, "-m", "pytest", "-q",
+                    "-p", "no:cacheprovider",
+                    "--rootdir", str(repo_root),
+                    f"{Path(__file__).resolve()}::TestHermeticRun"
+                    "::test_appends_a_line_to_the_log_named_in_the_environment",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=str(repo_root),
+                env={
+                    **os.environ,
+                    "HOME": str(home),
+                    "PYTHONUSERBASE": site.getuserbase(),
+                    "TRIPWIRE_TEST_LOG": str(watched_log),
+                    "TRIPWIRE_TEST_LINE_KIND": line_kind,
+                },
+            )
+            outcomes[line_kind] = result
+        leak, no_leak = outcomes["names-the-run"], outcomes["unrelated"]
+        assert no_leak.returncode == 0, no_leak.stdout + no_leak.stderr
+        assert "1 passed" in no_leak.stdout, no_leak.stdout
+        assert leak.returncode != 0, leak.stdout + leak.stderr
+        assert "were appended to real logs" in leak.stdout + leak.stderr
+        assert "1 passed" in leak.stdout, leak.stdout
+        assert len(watched_log.read_text().splitlines()) == 3
+
+    def test_appends_a_line_to_the_log_named_in_the_environment(self):
+        """Writer for the test above; writes nothing in a normal run."""
+        log_path = os.environ.get("TRIPWIRE_TEST_LOG")
+        if not log_path:
+            return
+        if os.environ["TRIPWIRE_TEST_LINE_KIND"] == "names-the-run":
+            line = f"written by session {os.environ['CLAUDE_CODE_SESSION_ID']}"
+        else:
+            line = "an unrelated live-session line"
+        with Path(log_path).open("a") as handle:
+            handle.write(f"{line}\n")
 
     def test_state_cleanup_removes_only_files_carrying_the_full_key(self, tmp_path):
         """Teardown cleanup matches the whole 12-hex key of this run's id, nothing shorter."""
         session_id = f"pytest-{uuid.uuid4().hex}"
         key = session_state_key(session_id)
-        assert len(key) == 12
-        assert key == hashlib.sha256(session_id.encode()).hexdigest()[:12]
 
         other_key = session_state_key(f"pytest-{uuid.uuid4().hex}")
         ours_a = tmp_path / f"claude-verification-{key}.json"
@@ -463,7 +671,8 @@ class TestHermeticRun:
     @pytest.mark.parametrize(
         "session_id",
         ["", "pytest-", "pytest-abc", "test-0123456789ab", "live-session-id",
-         "pytest-" + "g" * 32, "x-pytest-" + "0" * 32],
+         "pytest-" + "g" * 32, "x-pytest-" + "0" * 32,
+         "pytest-" + "0" * 33, "pytest-" + "0" * 32 + "\n", "pytest-" + "A" * 32],
     )
     def test_state_cleanup_refuses_an_id_this_suite_did_not_make(self, tmp_path, session_id):
         """Only a `pytest-<32 hex>` id may drive a delete, so a live id never can."""
@@ -473,6 +682,89 @@ class TestHermeticRun:
         with pytest.raises(ValueError):
             remove_session_state_files(session_id, state_dir=tmp_path)
         assert survivor.exists()
+
+    def test_state_cleanup_unlinks_a_symlink_to_a_directory_not_its_target(self, tmp_path):
+        """A key-named symlink is removed as a link; what it points at is left whole."""
+        session_id = f"pytest-{uuid.uuid4().hex}"
+        key = session_state_key(session_id)
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        kept_file = target_dir / "kept.txt"
+        kept_file.write_text("kept")
+        link = state_dir / f"link-{key}"
+        link.symlink_to(target_dir, target_is_directory=True)
+
+        removed = remove_session_state_files(session_id, state_dir=state_dir)
+
+        assert removed == [link]
+        assert not link.is_symlink()
+        assert kept_file.read_text() == "kept"
+
+    def test_state_cleanup_of_files_already_gone_removes_nothing(self, tmp_path):
+        """A second cleanup of the same id finds nothing, reports nothing, raises nothing."""
+        session_id = f"pytest-{uuid.uuid4().hex}"
+        state_file = tmp_path / f"claude-verification-{session_state_key(session_id)}.json"
+        state_file.write_text("{}")
+
+        assert remove_session_state_files(session_id, state_dir=tmp_path) == [state_file]
+        assert remove_session_state_files(session_id, state_dir=tmp_path) == []
+
+    def test_state_cleanup_survives_a_file_it_cannot_remove(self, tmp_path):
+        """A file that cannot be unlinked is skipped and is not reported as removed."""
+        session_id = f"pytest-{uuid.uuid4().hex}"
+        key = session_state_key(session_id)
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        stuck_files = [state_dir / f"claude-verification-{key}.json", state_dir / f"dedup-{key}.json"]
+        for path in stuck_files:
+            path.write_text("{}")
+        state_dir.chmod(0o555)  # entries of a read-only dir cannot be unlinked
+        try:
+            removed = remove_session_state_files(session_id, state_dir=state_dir)
+        finally:
+            state_dir.chmod(0o755)
+
+        assert removed == []
+        assert all(path.exists() for path in stuck_files)
+        # Once the dir is writable again the same call removes both.
+        assert sorted(remove_session_state_files(session_id, state_dir=state_dir)) == sorted(
+            stuck_files
+        )
+
+    def test_ambient_phase_skip_flag_does_not_reach_the_tests(self, tmp_path):
+        """WRITE_GUARD_ALLOW_PHASE_SKIP in the caller's environment is scrubbed for the run.
+
+        A child run of two phase-gate tests starts with the flag set. Unscrubbed,
+        the flag turns their expected blocks into allows and each allow appends a
+        line to the override log. HOME is a temp dir, so that log is never the
+        real one.
+        """
+        home = tmp_path / "home"
+        home.mkdir()
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "-q",
+                "-p", "no:cacheprovider",
+                "--rootdir", str(HOOKS_DIR.parent),
+                f"{HOOKS_DIR / 'tests' / 'test_write_guard.py'}::TestPaulPhaseGateCrossPhase",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(HOOKS_DIR.parent),
+            env={
+                **os.environ,
+                "HOME": str(home),
+                # pytest may be installed in the user site, which is found through HOME.
+                "PYTHONUSERBASE": site.getuserbase(),
+                "WRITE_GUARD_ALLOW_PHASE_SKIP": "1",
+            },
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "2 passed" in result.stdout, result.stdout
+        assert not (home / ".claude" / "security" / "phase-gate-overrides.log").exists()
 
     def test_hermetic_home_resolves_hooks_to_the_repo(self, hermetic_home):
         """`hermetic_home` gives dispatchers the real hooks under a temp HOME."""
@@ -484,19 +776,29 @@ class TestHermeticRun:
 
     def test_fake_hooks_home_is_isolated(self, fake_hooks_home):
         """Writes into `fake_hooks_home` can never reach the live hooks."""
-        guard_before = (HOOKS_DIR / "write-guard.py").read_bytes()
-        output_before = (HOOKS_DIR / "_lib" / "output.py").read_bytes()
         fake_hooks = fake_hooks_home / ".claude" / "hooks"
-
-        (fake_hooks / "write-guard.py").write_text("raise RuntimeError('planted')\n")
-        (fake_hooks / "_lib" / "output.py").write_text("raise RuntimeError('planted')\n")
-        (fake_hooks / "probe.py").write_text("print('planted')\n")
-
-        assert (HOOKS_DIR / "write-guard.py").read_bytes() == guard_before
-        assert (HOOKS_DIR / "_lib" / "output.py").read_bytes() == output_before
-        assert not (HOOKS_DIR / "probe.py").exists()
+        # Checked BEFORE any write: a symlink here would send the writes below
+        # into the live hooks.
         symlinks = [path for path in fake_hooks_home.rglob("*") if path.is_symlink()]
         assert symlinks == []
+        assert HOOKS_DIR not in fake_hooks.resolve().parents
+        assert fake_hooks.resolve() != HOOKS_DIR
+
+        repo_files = (HOOKS_DIR / "write-guard.py", HOOKS_DIR / "_lib" / "output.py")
+        recorded = {path: path.read_bytes() for path in repo_files}
+        probe_existed = (HOOKS_DIR / "probe.py").exists()
+        try:
+            (fake_hooks / "write-guard.py").write_text("raise RuntimeError('planted')\n")
+            (fake_hooks / "_lib" / "output.py").write_text("raise RuntimeError('planted')\n")
+            (fake_hooks / "probe.py").write_text("print('planted')\n")
+
+            changed = [path for path, before in recorded.items() if path.read_bytes() != before]
+            assert changed == [], f"a write into the fixture reached the live hooks: {changed}"
+            assert (HOOKS_DIR / "probe.py").exists() == probe_existed
+        finally:
+            for path, before in recorded.items():
+                if path.read_bytes() != before:
+                    path.write_bytes(before)
         assert not (fake_hooks / "tests").exists()
         assert (fake_hooks / "_lib" / "state.py").is_file()
 
