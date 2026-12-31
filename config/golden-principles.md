@@ -28,7 +28,7 @@ NEVER claim work is complete without running verification commands. Evidence bef
 
 ## 8. Bounded Iteration
 If the same fix fails 3 times, STOP. Escalate to human with context: what you tried, what failed, what you think the problem is. Doom loops waste tokens, money, and context window.
-- **Enforcement**: `loop-detection.py` IS registered as a PostToolUse/Bash hook (MAX_RETRIES=3) but is currently NON-FUNCTIONAL — it reads the wrong event key (`tool_result` at :142; the real key is `tool_response`) and PostToolUse never fires on a non-zero exit, so it observes no failures; honest repair is tracked as a deferred loop-detection finding (the mechanism fix is out of scope here)
+- **Enforcement**: instruction only (`rules/interaction-mandatory.md` rule 3). No hook enforces this; `loop-detection.py` was removed on 2026-12-30 because PostToolUse never fires for a failed command.
 
 ## 9. Ask Before High-Impact Changes
 Adding dependencies, modifying schemas, changing public APIs, deleting shared files — these affect the team and the project's long-term direction. Pause and confirm before proceeding.

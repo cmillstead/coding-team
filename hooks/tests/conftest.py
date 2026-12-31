@@ -386,8 +386,8 @@ def engram_seam_env() -> dict[str, str]:
 def pinned_session_id():
     """Give the whole run its own session id, so no test shares state with a live session.
 
-    Hooks key their `/tmp` state files (verification record, loop detection,
-    engram dedup) on the session id. Under Claude Code the ambient id is the
+    Hooks key their `/tmp` state files (verification record, engram dedup) on
+    the session id. Under Claude Code the ambient id is the
     LIVE session's, so any test that ran a hook without `tmp_state_dir` wrote
     into the state the real commit gate reads. Both id vars are set to
     `pytest-<uuid4 hex>` for the run and restored at teardown, and the state

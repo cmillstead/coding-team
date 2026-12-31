@@ -5,7 +5,7 @@ Consolidates the per-tool PostToolUse entries from settings.json into a single
 matcher="" entry that routes internally by tool_name.
 
 Current PostToolUse topology (before consolidation):
-  - Bash                   → loop-detection.py, lint-warning-enforcer.py, ci-watch-arm.py
+  - Bash                   → lint-warning-enforcer.py, ci-watch-arm.py
   - Skill                  → coding-team-lifecycle.py
   - Write|Edit             → codesight-hooks.py (reindex)
   - mcp__codesight__query  → codesight-hooks.py (usage logging)
@@ -13,13 +13,13 @@ Current PostToolUse topology (before consolidation):
 Why subprocess (not runpy):
   - coding-team-lifecycle.py can emit BLOCKING decisions. Subprocessing it preserves
     its stdout verbatim so the block payload reaches Claude Code unchanged.
-  - loop-detection.py and lint-warning-enforcer.py use sys.path.insert(__file__-relative)
-    that is safest subprocessed.
+  - lint-warning-enforcer.py uses sys.path.insert(__file__-relative) that is
+    safest subprocessed.
   - codesight-hooks.py is side-effect-only for PostToolUse; subprocessing it
     provides full isolation.
 
 Output merging contract (multiple-handler case):
-  When multiple handlers match one tool_name (currently Bash: loop-detection +
+  When multiple handlers match one tool_name (currently Bash:
   lint-warning-enforcer + ci-watch-arm):
     1. Run handlers in registration order.
     2. Exit-code 2 block (mechanism b): if a handler exits 2, write its stderr to
@@ -46,7 +46,6 @@ HOME = Path(os.path.expanduser("~"))
 HOOKS = HOME / ".claude" / "hooks"
 
 # Canonical handler paths.
-LOOP_DETECTION = str(HOOKS / "loop-detection.py")
 LINT_WARNING_ENFORCER = str(HOOKS / "lint-warning-enforcer.py")
 CODING_TEAM_LIFECYCLE = str(HOOKS / "coding-team-lifecycle.py")
 CODESIGHT_HOOKS = str(HOOKS / "codesight-hooks.py")
@@ -54,8 +53,8 @@ CI_WATCH_ARM = str(HOOKS / "ci-watch-arm.py")
 
 # Bash PostToolUse handler chain (registration order). ci-watch-arm.py is
 # side-effect-only (arms the detached CI watcher; emits no decision), so it runs
-# last, after the loop/lint handlers that may emit advisories or block.
-BASH_HANDLERS = [LOOP_DETECTION, LINT_WARNING_ENFORCER, CI_WATCH_ARM]
+# last, after the lint handler that may emit an advisory.
+BASH_HANDLERS = [LINT_WARNING_ENFORCER, CI_WATCH_ARM]
 
 
 def _skip_names() -> set[str]:

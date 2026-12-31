@@ -2,12 +2,13 @@
 
 Acceptance tests that verify the consolidation invariants:
   1. codesight query logging: mcp__codesight__query → TSV line appended to usage.log.
-  2. loop-detection: Bash PostToolUse passes through without crash.
+  2. Bash route: a Bash PostToolUse starts lint-warning-enforcer.py and
+     ci-watch-arm.py and no other hook file.
   3. lint-warning-enforcer: Bash with lint warnings → advisory emitted.
   4. coding-team-lifecycle: non-coding-team Skill passes through silently.
-  5. Write route: Write PostToolUse no crash; only codesight-hooks.py runs.
-  6. Multiple-handler merging: both loop-detection and lint-warning-enforcer
-     advisories are combined into one response.
+  5. Write route: Write or Edit PostToolUse no crash; only codesight-hooks.py runs.
+  6. Multiple-handler merging: the advisories of two handlers (stand-in scripts
+     in TestRunAndEmit) are combined into one response.
   7. Disable escape hatch: CT_POSTTOOLUSE_DISPATCHER_DISABLE=1 → exit 0 no output.
   8. Unknown tool name: exits 0 silently.
 """
@@ -350,30 +351,6 @@ class TestCodesightQueryLogging:
         assert "search-symbols" in last
 
 
-class TestLoopDetection:
-    """Test 7a: loop-detection — Bash PostToolUse no crash."""
-
-    @pytest.fixture
-    def bash_post_event(self):
-        return {
-            "tool_name": "Bash",
-            "tool_input": {"command": "npm test"},
-            "tool_result": {
-                "exit_code": 1,
-                "stdout": "FAIL: test failed",
-                "stderr": "Error: test failed",
-            },
-        }
-
-    def test_exits_0(self, bash_post_event, tmp_state_dir, hermetic_home):
-        stale_lock = _plant_stale_ci_watch_lock(hermetic_home)
-        _, rc = _run_script(
-            POSTTOOLUSE_DISPATCHER, bash_post_event, env={"HOME": str(hermetic_home)}
-        )
-        assert rc == 0
-        assert not stale_lock.exists(), "the Bash chain did not run under the temp HOME"
-
-
 class TestLintWarningEnforcer:
     """Test 7b: lint-warning-enforcer — advisory on lint warnings."""
 
@@ -564,6 +541,64 @@ sys.stdin.read()
 """
 
 
+def _run_with_recording_handlers(
+    fake_hooks_home: Path, tmp_path: Path, event: dict
+) -> tuple[str, int, list[str]]:
+    """Run the copied dispatcher on `event`; return (stdout, returncode, hook files run).
+
+    Every hook file in a real copy of the hooks dir is replaced by a handler
+    that records its own name, so whichever files the dispatcher starts for
+    the event are the files that leave a record.
+    """
+    hooks = fake_hooks_home / ".claude" / "hooks"
+    dispatcher = hooks / POSTTOOLUSE_DISPATCHER.name
+    for hook_file in hooks.glob("*.py"):
+        if hook_file != dispatcher:
+            hook_file.write_text(_RECORDING_HANDLER)
+    runs_dir = tmp_path / "handler-runs"
+    runs_dir.mkdir()
+
+    out, rc = _run_script(
+        dispatcher,
+        event,
+        env={"HOME": str(fake_hooks_home), "CT_TEST_HANDLER_RUNS_DIR": str(runs_dir)},
+    )
+    return out, rc, sorted(path.name for path in runs_dir.iterdir())
+
+
+class TestBashRoute:
+    """A Bash PostToolUse starts exactly the registered Bash handlers."""
+
+    def test_bash_route_runs_only_the_lint_and_ci_watch_handlers(
+        self, fake_hooks_home, tmp_path
+    ):
+        """A Bash event starts the lint and CI-watch handlers and no other hook file."""
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {"command": "npm test"},
+            "tool_response": {"stdout": "3 passed, 0 failed", "stderr": ""},
+        }
+
+        out, rc, ran = _run_with_recording_handlers(fake_hooks_home, tmp_path, event)
+
+        assert rc == 0
+        assert out == ""
+        assert ran == ["ci-watch-arm.py", "lint-warning-enforcer.py"]
+
+
+_WRITE_EDIT_TOOL_INPUTS = {
+    "Write": {
+        "file_path": "/tmp/test_acceptance_builder.py",
+        "content": "def foo(): pass\n",
+    },
+    "Edit": {
+        "file_path": "/tmp/test_acceptance_builder.py",
+        "old_string": "def foo(): pass\n",
+        "new_string": "def bar(): pass\n",
+    },
+}
+
+
 class TestWriteRoute:
     """Test 7d: Write PostToolUse — no crash, and only the codesight handler runs."""
 
@@ -571,40 +606,28 @@ class TestWriteRoute:
     def write_post_event(self):
         return {
             "tool_name": "Write",
-            "tool_input": {
-                "file_path": "/tmp/test_acceptance_builder.py",
-                "content": "def foo(): pass\n",
-            },
+            "tool_input": _WRITE_EDIT_TOOL_INPUTS["Write"],
             "tool_result": {"success": True},
         }
 
-    def test_write_route_runs_only_codesight(self, write_post_event, fake_hooks_home, tmp_path):
-        """A Write event starts codesight-hooks.py and no other hook file.
+    @pytest.mark.parametrize("tool_name", ["Write", "Edit"])
+    def test_write_route_runs_only_codesight(self, tool_name, fake_hooks_home, tmp_path):
+        """A Write or Edit event starts codesight-hooks.py and no other hook file."""
+        event = {
+            "tool_name": tool_name,
+            "tool_input": _WRITE_EDIT_TOOL_INPUTS[tool_name],
+            "tool_result": {"success": True},
+        }
 
-        Every hook file in a real copy of the hooks dir is replaced by a
-        handler that records its own name, so whichever files the dispatcher
-        starts for a Write event are the files that leave a record.
-        """
-        hooks = fake_hooks_home / ".claude" / "hooks"
-        dispatcher = hooks / POSTTOOLUSE_DISPATCHER.name
-        for hook_file in hooks.glob("*.py"):
-            if hook_file != dispatcher:
-                hook_file.write_text(_RECORDING_HANDLER)
-        runs_dir = tmp_path / "handler-runs"
-        runs_dir.mkdir()
-
-        out, rc = _run_script(
-            dispatcher,
-            write_post_event,
-            env={"HOME": str(fake_hooks_home), "CT_TEST_HANDLER_RUNS_DIR": str(runs_dir)},
-        )
+        out, rc, ran = _run_with_recording_handlers(fake_hooks_home, tmp_path, event)
 
         assert rc == 0
         assert out == ""
-        assert sorted(path.name for path in runs_dir.iterdir()) == ["codesight-hooks.py"]
+        assert ran == ["codesight-hooks.py"]
 
-    # HOME is a temp home in both tests so that whatever the Write|Edit handlers
-    # write under HOME, now or after a later change, stays out of the real one.
+    # HOME is a temp home in the two tests below so that whatever the Write|Edit
+    # handlers write under HOME, now or after a later change, stays out of the
+    # real one. (The test above runs a copy of the hooks dir under its own HOME.)
     def test_exits_0(self, write_post_event, hermetic_home):
         _, rc = _run_script(
             POSTTOOLUSE_DISPATCHER, write_post_event, env={"HOME": str(hermetic_home)}
