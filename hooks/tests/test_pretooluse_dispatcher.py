@@ -41,7 +41,13 @@ def _run_script(
     cwd: str | None = None,
 ) -> tuple[str, int]:
     """Run hook script via subprocess with event on stdin. Return (stdout, returncode)."""
-    merged_env = {**os.environ, **(env or {})}
+    # Scrub the engram injector's ambient tunables BEFORE merging the caller's env: a live
+    # session can export its own tuning (settings.json `env.ENGRAM_PRETOOL_SCORE_FLOOR=0.60`),
+    # which would turn the 0.48 fixture hit into a below-floor suppression. The injector
+    # under test runs on its shipped defaults unless a test passes a value explicitly.
+    ambient = {k: v for k, v in os.environ.items()
+               if k not in ("ENGRAM_PRETOOL_SCORE_FLOOR", "ENGRAM_PRETOOL_MAX_ITEMS")}
+    merged_env = {**ambient, **(env or {})}
     # Ensure write-guard override flags are absent to get clean guard behaviour.
     merged_env.pop("WRITE_GUARD_ALLOW_INSTRUCTION_EDIT", None)
     merged_env.pop("WRITE_GUARD_ALLOW_MIGRATION_EDIT", None)

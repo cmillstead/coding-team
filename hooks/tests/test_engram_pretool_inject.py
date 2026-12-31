@@ -204,6 +204,11 @@ def test_smoke_real_engram_returns_dict_or_none():
     assert out is None or isinstance(out, dict)
 
 
+# Injector tunables a live session may export (settings.json `env`); scrubbed from every
+# subprocess env so the tests never inherit the operator's tuning.
+_AMBIENT_TUNABLES = ("ENGRAM_PRETOOL_SCORE_FLOOR", "ENGRAM_PRETOOL_MAX_ITEMS")
+
+
 def _event_json(tool: str, file_path: str) -> str:
     return json.dumps({"tool_name": tool, "tool_input": {"file_path": file_path}})
 
@@ -222,6 +227,13 @@ def _run_injector(tmp_path, fake_body, event_json, session_id=None,
     fake = _fake_engram(tmp_path, "engram", fake_body)
     log = tmp_path / "delivery.jsonl"
     env = {**os.environ, "ENGRAM_PRETOOL_BIN": str(fake), "ENGRAM_DELIVERY_LOG": str(log)}
+    # The fixtures (0.48 hit / 0.416 noise) are written against the SHIPPED defaults
+    # (floor 0.45, cap 5). A live session can export its own tuning — e.g. settings.json
+    # `env.ENGRAM_PRETOOL_SCORE_FLOOR=0.60` — which would silently turn every 0.48 "hit"
+    # into a below-floor suppression. Scrub the ambient tunables so the injector under
+    # test always runs on its defaults; a test that wants a value passes it via extra_env.
+    for var in _AMBIENT_TUNABLES:
+        env.pop(var, None)
     # The fake engram is a Python one-liner; its cold-start can exceed the production
     # 2.0s inner timeout under full-suite load, spuriously yielding "engram-error".
     # Raise the injector's inner engram-call timeout for the test harness only. Set
