@@ -1,0 +1,250 @@
+# Handoff — coding-team tune-up step 1 "Repair or Remove" (TRK-268), mid-execution
+
+Written 2026-12-30 (session clock ~2026-12-31 UTC) because the user asked to compact.
+Resume by reading this file, then the plan. Do not trust this file for mutable state:
+re-run the Step "Verify state first" commands.
+
+## Task
+
+Bring coding-team up to date for current models. User-chosen order (2026-12-30):
+"tune-up first, then rebuild". Three steps, tracked under epic TRK-267:
+
+1. **TRK-268 — repair or remove broken guards (THIS work, in progress).**
+2. TRK-269 — rewrite instructions for current models (not started).
+3. TRK-270 — move the build-and-review loop into a Workflow script (not started).
+
+Spec for step 1: `docs/reports/2026-12-30-modernization-review.md` section 3 (12 findings).
+Plan (19 tasks, strictly serial, `status: in-progress`):
+`/Users/cevin/.claude/skills/coding-team/docs/plans/2026-12-30-tune-up-repair-or-remove.md`
+**`docs/plans/` is gitignored — the plan exists on disk only. `git status` will never show it.**
+
+## Acceptance criteria
+
+- All 19 plan tasks have a commit (or an explicit user-approved skip); the plan's
+  "Project-Specific Eval Criteria" section holds.
+- Full suite green and `ruff check` clean on the branch.
+- Phase 5 exit gates run: QA reviewer on the whole diff, doc-drift scan, Codex whole-diff
+  review (`/second-opinion review`), and the plan's `- [ ] Second-opinion review` line ticked.
+- User picks a completion option; `/release` ships; plan frontmatter flipped to `status: complete`.
+- Then a `~/.claude` session does the submodule-pointer bump (two-repo ship flow) and TRK-271.
+
+## Repo state (verified by command at handoff time)
+
+- Repo: `/Users/cevin/.claude/skills/coding-team` (GitHub `cmillstead/coding-team`), branch
+  `chore/tune-up-repair-or-remove`, not pushed, no open PR (`gh -R cmillstead/coding-team pr list` → empty).
+- `git status --short` → clean before this handoff commit.
+- Commits on the branch above `main` (`fd7102e`):
+  - `bd3ae6a` docs: coding-team modernization review (2026-12-30)
+  - `d6f86d2` fix: make engram injector tests deterministic (baseline fix, see "Looks broken but isn't")
+  - `6451bcf` test: add re-runnable hook output contract probe and record results (plan Task 1)
+  - `ae0c400` docs: record agent name probe result (plan Task 2)
+  - plus the commit that adds this handoff and `docs/reports/2026-12-30-hooks-survey.md`
+- `~/.claude` (parent repo, coding-team is its submodule) is untouched by this work and must stay so.
+
+## Files touched so far
+
+- `docs/reports/2026-12-30-modernization-review.md` (new) — the review / spec
+- `docs/reports/2026-12-30-hooks-survey.md` (new) — raw per-hook notes the review cites
+- `docs/reports/2026-12-30-hook-contract-probe.md` (new) — probe results + "Agent name probe"
+- `scripts/hook-contract-probe/probe_hook.py`, `scripts/hook-contract-probe/run.sh` (new)
+- `hooks/tests/test_engram_pretool_inject.py`, `hooks/tests/test_pretooluse_dispatcher.py` (baseline fix)
+- `docs/plans/2026-12-30-tune-up-repair-or-remove.md` (ignored, on disk)
+
+## Plan progress
+
+| Task | State |
+|---|---|
+| 1 hook-contract probe | Built and committed (`6451bcf`). **Audit round 1 not finished** — see Remaining action 1 |
+| 2 agent `name` probe | Done (`ae0c400`). Outcome: **Variant B** for Task 7 |
+| 3–19 | Not started |
+
+## Decisions and their canonical homes
+
+| Decision | Home |
+|---|---|
+| Order: tune-up, then rebuild | Tracker: TRK-267 epic body; TRK-268/269/270 |
+| D2: block `git rebase` while on main (user ruled 2026-12-30) | Plan, "User decisions" + Task 15 |
+| D3/D4: `git reset --hard` and non-main force-push stay ungated (user said "yes" 2026-12-30) | Plan "User decisions"; follow-up TRK-280 |
+| D1 (delete C1 path advisory, return C1 to Codex review), D5 (delete loop-detection), D6 (plain pull on main blocked, `--ff-only` allowed), D7 (remove sentences pointing at uninstalled skills) | Plan "User decisions" — planner defaults I told the user about; user did not object; NOT explicit rulings |
+| Work in place, no worktree | Memory `project_worktree-isolation-design` + `reference_absolute-symlinks-alias-live-tree` (worktrees unsafe here); stated to user |
+| Named Agent dispatch spawns a teammate that never exits; omit `name` for plain dispatch | `docs/reports/2026-12-30-hook-contract-probe.md` "Agent name probe"; memory `feedback-agent-idle-without-report.md` (updated 2026-12-30) |
+| Out-of-repo fixes (`~/.claude` CLAUDE.md pull wording, `GIT_SAFETY_ALLOW_COMPOUND` in settings.json, dangling hook symlinks after deletions, stale `~/.claude/commands/*.md`) | Tracker TRK-271; plan "Out-of-repo follow-ups" |
+| Plan review is closed: reviewer cap (3 rounds) and Codex cap (2 rounds) both reached; last revision was read by the orchestrator (Tasks 14–17) but not re-reviewed | This file only — it is history, not a rule |
+
+## Blockers / open risks
+
+1. **Full suite gets auto-backgrounded at ~180 s (OPEN, must be resolved before plan Task 17).**
+   The Task 1 implementer ran the suite with Bash `timeout: 600000` and the harness still moved it
+   to the background at about 180 s (it then finished green). Plan Task 17 makes the commit gate
+   refuse any test run whose `PostToolUse` carries `backgroundTaskId` / `timedOutAfterMs`. If the
+   suite (≈185 s) can never finish in the foreground, no commit could pass the gate after Task 17.
+   **Reproduced by the Task 1 harden auditor (a subagent):** with `timeout: 600000` the tool result
+   was "Command was moved to the background (ID: …) after running for 180s. Output is being written
+   to: …/tasks/<id>.output. You will be notified when it completes." It later completed with exit 0;
+   wall time under 359 s. Two independent subagents saw it, so treat it as a fact of this
+   environment for subagents; whether the MAIN session is also cut at 180 s is not yet measured.
+   To do before Task 16/17: measure it in the main session; then choose and write into the plan one of — (a) find the setting that controls
+   auto-backgrounding and document the foreground invocation, (b) make the suite finish under the
+   limit (e.g. split into two invocations each under ~150 s; `pytest-xdist` would be a new
+   dependency → ask the user first), (c) define an honest pass signal for a backgrounded run
+   (needs design + a plan amendment). Do not "solve" it by having implementers run a narrower
+   pytest after the full one — that is the dodge the gate exists to stop.
+2. **Verification buffer eviction:** the Task 1 implementer's commit was blocked once ("linting not
+   run") because the long suite run pushed the earlier ruff run out. Until Task 17 lands, tell every
+   implementer: run `ruff check` LAST, right before `git commit`.
+3. **Secrets in a subagent transcript (user informed, user's call):** the baseline-fix implementer
+   ran a bare `env`; six live secrets are in that subagent's local transcript. Not written to any
+   file or commit. Every brief since says "never print the whole environment".
+4. **A parallel session is active on the same repo's tracker:** TRK-272 ("Lighten coding-team
+   pipeline + instruction sc…"), TRK-278, TRK-279, TRK-282 appeared in `track list` during this
+   session and were NOT created here. TRK-272 may overlap TRK-269. Check with the user before
+   starting TRK-269, and `git fetch` + re-check branch state before every push.
+
+## Remaining actions
+
+### 0. Verify state first (always)
+
+```
+git -C /Users/cevin/.claude/skills/coding-team fetch
+git -C /Users/cevin/.claude/skills/coding-team branch --show-current     # expect chore/tune-up-repair-or-remove
+git -C /Users/cevin/.claude/skills/coding-team status --short            # expect empty
+git -C /Users/cevin/.claude/skills/coding-team log --oneline -8
+grep -n "^status:" /Users/cevin/.claude/skills/coding-team/docs/plans/2026-12-30-tune-up-repair-or-remove.md   # expect status: in-progress
+```
+
+Then `/coding-team continue` (routes through `phases/session-resume.md`), or drive Phase 5 by hand
+from `phases/execution.md` + `phases/audit-loop.md`.
+
+- Looks broken but isn't: the SessionStart banner lists a stale local branch
+  `feat/engram-delivery-hooks` and "3 instruction files over 200 lines" — both pre-existing, not ours.
+- While the plan is `in-progress`, `hooks/write-guard.py` blocks Edit/Write to `agents/`, `phases/`,
+  `skills/**/SKILL.md`, `commands/`, `hooks/**`, `SKILL.md` unless the path is listed under
+  `instruction_files:` in the plan frontmatter (65 entries). A block on an unlisted file is correct:
+  add the path to the frontmatter (the orchestrator edits plan frontmatter; the Edit must replace the
+  whole `---` block in one call), never use the env override.
+
+### 1. Finish Task 1's audit round
+
+- Spec reviewer result (in hand): Spec PASS; one medium finding to fix — in
+  `scripts/hook-contract-probe/run.sh` cases **c1 and c5b pass on an empty answer file**
+  (judge near `:156-157`, `:178-179`); fix = require the literal `NONE-VISIBLE` in the answer for
+  c1 and c5b, and require `claude` exit 0 for every case. Low findings to fix in the same round:
+  header comment at `run.sh:10-12` overstates "every file goes to <out-dir>"; three report sentences
+  in `docs/reports/2026-12-30-hook-contract-probe.md` overreach (`:164` "at once" → fires when the
+  call is handed to the background / timeout elapses; `:44-45` "none of the user's own hooks…take
+  part" is an inference from flags, say so; `:152-153` scope to "a Bash call that exits non-zero").
+  Low finding 2 (t1/t2 FAIL/INCONCLUSIVE judge branches never exercised): orchestrator ruling =
+  fix cheaply if the judge can be fed a hand-written `events.jsonl`; otherwise record as accepted.
+- Harden-auditor result (in hand; 0 critical, 0 high, 2 medium, 4 low; its verification run was
+  green: status clean, `bash -n` clean, ruff clean, three refusal paths exit 2 and create nothing,
+  suite `1687 passed, 0 failed, 18 skipped, 1 xfailed`). All six get fixed in the round:
+  1. MEDIUM `run.sh:40-53` (`is_inside`, `check_out_dir`): the out-dir refusal compares path
+     components case-sensitively on a case-insensitive volume — `/Users/cevin/.CLAUDE/x` and
+     `/Users/cevin/.Claude/skills/Coding-Team/x` are ACCEPTED. Fix: decide containment by file
+     identity (`os.path.samefile` / `st_dev`+`st_ino` of each existing ancestor vs each forbidden
+     root); keep the component check as a second layer. Also correct the header claim at
+     `run.sh:10` and report line 22.
+  2. MEDIUM `run.sh:290-298, 151-164, 178-179`: same defect the spec reviewer found — `claude_exit`
+     never feeds the verdict; c1, c5b and c3's "nonce absent" half pass on an empty answer. Fix:
+     pass `claude_exit` to the judge (non-zero → FAIL/INCONCLUSIVE) and require a non-empty answer,
+     with the literal `NONE-VISIBLE` for c1 and c5b.
+  3. LOW `run.sh:54-60, 228`: an existing empty out-dir is accepted without an owner check. Fix:
+     create the leaf dir in the script with mode 700 and fail if it exists (or require
+     `st_uid == getuid()` and no group/other write bit).
+  4. LOW `run.sh:274-288`: `--allowedTools Bash` is unrestricted; a wandering model could read
+     `settings-<case>.json` (holds the nonces). Fix: scope the permission to the case's command
+     (`--allowedTools "Bash(<cmd>)"`) or pass nonces to the hook by env var, not a readable file.
+  5. LOW `probe_hook.py:8-29`: validate argv and `PROBE_OUT` up front with a one-line stderr
+     message; cap the stdin read (1 MB). NOTE: the plan gives this file's content as "exact" —
+     the fix changes it on purpose; say so in the commit message.
+  6. LOW report `:24`, `:67`: replace the machine-specific scratch path with `<out-dir>`.
+  (The empty `## Agent name probe` heading it mentions is already filled by `ae0c400`.)
+  Scratch leftovers: `/private/tmp/claude-501/s/565825594765/scratchpad/harden-audit/` holds two
+  empty dirs; the "added working directory" notice for `…/links/to-claude-home` was the auditor's
+  refusal test and that path is already removed. Not damage.
+- Then dispatch ONE implementer with all findings from both auditors, re-audit with FRESH auditors
+  (max 3 rounds, stop-lines in the plan "Review-loop stop-lines"), mark Task 1 complete.
+- Re-running the probe costs ~11 short `claude -p --model haiku` calls and needs a fresh out-dir:
+  `bash /Users/cevin/.claude/skills/coding-team/scripts/hook-contract-probe/run.sh <new-empty-dir-outside-repo-and-~/.claude>`
+  → expect `hook-contract-probe: ALL PASS (11 cases)`, exit 0.
+
+### 2. Tasks 3 → 19, one at a time, in order
+
+For each task: record BASE sha → dispatch implementer → completeness check (count plan steps vs
+report) → `git status --short` clean check → audit (spec reviewer + harden auditor always; simplify
+auditor when the task adds non-trivial code; `Coding Team Harness Engineer` when `hooks/*` or
+`agents/*.md` change; `Coding Team Prompt-Craft Auditor` for Task 7) → fix round(s) → next task.
+
+- Gate commands (verified this session): full suite
+  `python3 -m pytest -q /Users/cevin/.claude/skills/coding-team --rootdir /Users/cevin/.claude/skills/coding-team`
+  → `1687 passed, 18 skipped, 1 xfailed` (the xfail is `test_clean_tree_gate.py::test_baseline_dirty_file_reedited_is_known_leak`,
+  expected). Lint: `ruff check /Users/cevin/.claude/skills/coding-team` → `Ruff: No issues found`
+  (output is rtk-wrapped; that line is the pass).
+- From Task 3 on, after every hook edit: `bash /Users/cevin/.claude/skills/coding-team/scripts/probe-live-hooks.sh`
+  → last line `probe-live-hooks: PASS` (script is created by Task 3; it does not exist yet).
+- Hooks are LIVE: `~/.claude/hooks/*` are symlinks into this repo's `hooks/`. A syntax error in
+  `hooks/_lib/output.py`, `_lib/__init__.py` or `_lib/event.py` blocks every Edit/Write/Bash.
+  If a tool call returns `HOOK CRASH`: STOP, do not repair through another tool, hand the user the
+  plan's "Wedge recovery" command (plan section "Live-hook safety protocol"):
+  `git -C /Users/cevin/.claude/skills/coding-team stash push --include-untracked -m "wedge-rescue" -- hooks/`
+  (tested by the planner in a scratch clone only, never on the live checkout).
+- Task 7 input: Variant B wording (see probe report). Task 2 is already done.
+- Looks broken but isn't:
+  - A guard may block a Bash command that merely CONTAINS the text of a broad `git add` (e.g. in a
+    heredoc). Known, errs toward block; write such files with the Write tool.
+  - `rtk` rewrites many Bash commands (`grep` → `rtk grep`); auto mode may ask you to re-issue the
+    rewritten call. zsh needs `--include=*.md` quoted (`"--include=*.md"`).
+  - `ENGRAM_PRETOOL_SCORE_FLOOR=0.60` is in the session env (from `~/.claude/settings.json`); tests
+    that spawn the injector must scrub it — `d6f86d2` did that for two helpers. Other test helpers
+    still start from `{**os.environ}`; plan Task 4 (hermetic tests) is the place to generalise it.
+  - Running the suite appends rows to `~/.claude/security/phase-gate-overrides.log` and
+    `~/.config/codesight-mcp/usage.log` until Task 4 lands. Expected, not a regression.
+  - `codex exec` hangs without `< /dev/null`; `-o <file>` DOES exist now (the skill text says it
+    does not); `-C <dir>` sets the repo; use `-s read-only` for reviews.
+
+### 3. Phase 5 exit gates, then Phase 6
+
+Follow `phases/execution.md` "Plan Completeness Verification" onward, `phases/doc-drift-scan.md`,
+`phases/post-execution-review.md`, `phases/completion.md`. Codex whole-diff review is REQUIRED
+(tier Large). Its pre-flight means reading `skills/second-opinion/codex-learnings.d/_header.md`
+plus every top-level entry (36 live entries at handoff; C1 returns to the live set in Task 11).
+Ship through `/release` only on the user's word; return-to-base is
+`git fetch origin main:main` → `git checkout main` → `git branch -d chore/tune-up-repair-or-remove`.
+After Task 15 lands, a plain `git pull` on main is blocked by design; use `--ff-only`.
+
+### 4. After the branch merges
+
+- `~/.claude` session: submodule pointer bump via branch + PR (memory
+  `feedback_coding-team-two-repo-ship-flow`), run `scripts/deploy.sh` once to prune the dangling
+  hook symlinks the deletions leave, then TRK-271.
+- Update memory notes the plan lists under "Out-of-repo follow-ups" item 5
+  (`feedback_verification-buffer-eviction-blocks-pushes`, `project_compound-allow-no-autoallow-surface`,
+  `feedback_tee-masks-exit-codes`). `feedback-agent-idle-without-report` is already updated.
+- `track move TRK-268 done` only when merged AND live.
+
+## Dispatch templates (what worked this session)
+
+- **Never pass `name`** to the Agent tool. Agents run async; the report arrives as a hand-back
+  message. One implementer at a time.
+- Implementer (`subagent_type: "Coding Team Implementer"`): tell it to READ the task from the plan
+  by line range (re-derive ranges with `grep -nE "^### Task " <plan>` — numbers shift when the plan
+  is edited) plus plan sections "Context Brief", "Live-hook safety protocol", "Execution order";
+  give the baseline counts; require: one command per Bash call, no `cd`, no pipes to tail/tee,
+  never print the whole environment, stage by explicit file name, never `git commit -a`,
+  `ruff check` last before commit, commit message ends with
+  `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`, STOP on `HOOK CRASH`, report with
+  per-step evidence + pre-fix RED output verbatim + `git status --short`.
+- Spec reviewer (`"Coding Team Spec Reviewer"`, no shell): give task line range, the implementer's
+  report pasted, `git log --oneline BASE..HEAD` pasted, and ask specifically for vacuous
+  verdicts/tests.
+- Harden auditor (`"Coding Team Harden Auditor"`, has Bash): security/robustness review of the
+  changed files PLUS the independent verification run (status, lint, full suite, task-specific
+  both-ways checks). Report only.
+
+## Scratch material (volatile — `/private/tmp/claude-501/s/565825594765/scratchpad/`, lost on reboot)
+
+`codex-plan-review-r1.txt`, `codex-plan-review-r2.txt` (Codex's two plan reviews; all findings are
+already folded into the plan), `rev/plan-before-r6.md` (plan before the last revision),
+`hook-probe/` and `hook-probe-task1/` (probe run artifacts; results are recorded in the probe
+report), `metrics.py` (summary of `~/.claude/harness-metrics.jsonl`). Nothing here is needed to
+finish; the repo copies are authoritative.
