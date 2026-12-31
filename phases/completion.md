@@ -141,7 +141,7 @@ Fill values from this session's actual data. Use `null` for values you can't det
 
 When `second_opinion` is `"ran"`, ALSO set `second_opinion_outcome` to the terminal state: `completed-with-changes` (fixes applied), `completed-no-changes` (no fixes needed), or `declined` (user stopped it). When `second_opinion` is `"skipped"` or `"unavailable"`, set `second_opinion_outcome` to `"n/a"` — the catch-all. Always emit `second_opinion_outcome`; never leave it absent, because an absent value reads downstream as "unknown".
 
-**Why:** This data feeds `/harness-retro` for evidence-based pipeline optimization. See Meta-Harness (arXiv:2603.28052) — raw execution data enables causal reasoning about harness failures. Summaries don't.
+**Why:** This data feeds `/harness-pulse` for evidence-based pipeline optimization. See Meta-Harness (arXiv:2603.28052) — raw execution data enables causal reasoning about harness failures. Summaries don't.
 
 ## Wiki Article Generation
 
@@ -156,7 +156,7 @@ If the gate is not skipped, read `phases/wiki-generation.md` and follow its inst
 
 ## Decision Log
 
-Read `phases/completion-reference.md` and follow its Decision Log instructions — the tier gate, the decision-record template, the ContextKeep persistence step, and the memory-nudge hand-off.
+Read `phases/completion-reference.md` and follow its Decision Log instructions — the tier gate, the decision-record template, and the memory-nudge hand-off.
 
 ---
 
@@ -176,7 +176,7 @@ After the user chooses a completion option and it's been executed, print this bl
 >
 > **Recommended next steps:**
 >
-> 1. `/retrospective` — engineering retrospective (commit patterns, test health, shipping velocity, what to improve). Saves to `docs/retros/` with eval feed-forward to `docs/project-evals.md`. Use coding-team's `/retrospective`, NOT gstack's `/retro` — they are different skills.
+> 1. `/retrospective` — engineering retrospective (commit patterns, test health, shipping velocity, what to improve). Saves to `docs/retros/` with eval feed-forward to `docs/project-evals.md`.
 > 2. `/doc-sync` — update README, ARCHITECTURE, CLAUDE.md to match the shipped code
 > 3. `/prompt-craft audit` — if this feature changed any skills, prompts, or CLAUDE.md, verify they still trigger correctly
 >

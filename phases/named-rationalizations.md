@@ -59,7 +59,7 @@ These rationalizations apply when the user has asked you to FIX or REMEDIATE fin
 
 ## Skill routing
 
-Always suggest `/release` not `/ship`, `/retrospective` not `/retro`, `/doc-sync` not `/document-release`. Coding-team has its own equivalents for gstack skills.
+Always suggest `/release` not `/ship`. For retrospectives suggest `/retrospective`; for doc updates suggest `/doc-sync`.
 
 ## Known limitations of the plan-file gate
 

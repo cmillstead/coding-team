@@ -189,11 +189,10 @@ class TestCrossSkillConsistency:
 
         # External skills referenced but not part of this repo
         external_skills = {
-            "/prompt-engineer", "/design-review", "/review",
+            "/prompt-engineer", "/code-review",
             "/agency-testing-accessibility-auditor",
-            "/brainstorming", "/scan-code", "/scan-security",
+            "/scan-code", "/scan-security",
             "/scan-product", "/scan-adversarial",
-            "/ship", "/freeze", "/unfreeze", "/retro",
         }
 
         broken_refs: list[str] = []

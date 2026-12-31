@@ -18,7 +18,7 @@ The Team Leader then:
 2. Maps skills to workers (see skill advisory block format below).
 3. Creates tasks for each specialist via `TaskCreate` on the shared task list.
    - Each teammate gets: full context, sibling task IDs, explicit out-of-scope statement, skill advisory block.
-4. Spawns each specialist as a teammate via the Task tool with `team_name`.
+4. Spawns each specialist as a teammate via the Agent tool with `team_name`.
 5. Monitors `TaskList` for completion. Checks inbox for messages.
 6. Quality check — if a worker's output is off-scope, thin, or low quality: respawn with a tighter prompt. Don't patch bad output — scrap and rerun. Maximum 1 respawn per worker. If the second attempt is still thin, use what was returned.
 7. Cross-review pass — broadcasts to all teammates to read sibling outputs and flag cross-domain concerns. Workers message each other directly.
@@ -39,7 +39,7 @@ The Team Leader then:
 3. Creates workers simultaneously via the Agent tool.
 4. Waits for all workers.
 5. Quality check — respawn bad output.
-6. Cross-review pass — creates follow-up tasks where workers read sibling outputs via `TaskOutput(sibling_id)`.
+6. Cross-review pass — workers read sibling outputs and flag cross-domain concerns.
 7. Synthesizes into a design doc. Returns it.
 
 ---
@@ -113,14 +113,6 @@ Start with the smallest team that covers all required dimensions. More workers =
 - Resolve conflicts between workers
 - Produce design doc covering: architecture, components, data flow, error handling, testing strategy, security considerations
 - Flag unresolved trade-offs for user decision
-
-## Skill Taxonomy Maintenance
-
-coding-team reads `~/.claude/skills/skill-taxonomy.yml` to map skills to workers.
-
-- **Installing a skill:** Add it to the appropriate category. If no category fits, create a new one with role mappings.
-- **Removing a skill:** Remove its entry from the taxonomy.
-- **The taxonomy is advisory** — workers decide which skills to actually invoke based on the task.
 
 ## Coordination Mode
 

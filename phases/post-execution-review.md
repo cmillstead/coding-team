@@ -11,7 +11,7 @@ After all tasks are executed and verified:
    b. If count is 5+, note for framing.
    c. Check for security-sensitive files: `git diff $(git merge-base HEAD main) --name-only | grep -iE "auth|payment|encrypt|session|token|cors|csp"`
    d. If any output, note for framing.
-   e. Check for CC instruction files: `git diff $(git merge-base HEAD main) --name-only | grep -iE "phases/|agents/|skills/|prompts/|CLAUDE.md|SKILL.md"`
+   e. Check for CC instruction files: `git diff $(git merge-base HEAD main) --name-only | grep -iE "phases/|agents/|skills/|CLAUDE.md|SKILL.md"`
    f. If any output, note for framing.
 
 2. Run: `command -v codex >/dev/null 2>&1` to check if Codex CLI is available.
@@ -50,7 +50,7 @@ After all tasks are executed and verified:
 > **Continuing to Phase 6** — completion.
 >
 > **Preview — offered again in Phase 6:**
-> - `/retrospective` — engineering retrospective (coding-team's, not gstack's `/retro`)
+> - `/retrospective` — engineering retrospective
 > - `/doc-sync` — update docs to match shipped code
 > - `/prompt-craft audit` — if this feature changed any skills or prompts
 >

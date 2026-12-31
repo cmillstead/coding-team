@@ -9,7 +9,6 @@ When invoked standalone:
 - Create a new skill: start at **Create**
 - Fix a behavioral issue ("CC keeps doing X"): start at **Diagnose**
 - Improve an existing skill or prompt: start at **Audit**
-- Update the skill taxonomy: start at **Taxonomy**
 
 When invoked from /coding-team Phase 2: the Team Leader provides scope. Read `skills/prompt-craft/phase2-worker.md` for the Phase 2 lens.
 
@@ -147,9 +146,3 @@ PASS: [what's working well]
 ISSUES: [severity] [issue]: [current text] -> [suggested fix]
 CONTEXT: Current N lines, Recommended N lines (move X to on-demand)
 ```
-
----
-
-## Taxonomy — Skill Discovery Maintenance
-
-For taxonomy operations (adding/removing skills, auditing the taxonomy), read `skills/prompt-craft/taxonomy.md`.

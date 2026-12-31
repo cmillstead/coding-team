@@ -7,8 +7,6 @@ description: Use when starting any code task — new features, refactors, signif
 
 End-to-end skill for code work: design, plan, execute, verify, ship. A specialist team collaboratively designs your feature, a planning worker produces an implementation plan, then execution runs task-by-task with two-stage review.
 
-Use `/brainstorming` for business ideas, strategy, and non-code exploration.
-
 ---
 
 ## Session Start: Skill Router
@@ -20,7 +18,8 @@ When invoked at the start of a conversation (or when the user asks for help with
 ```
 AGENT_TEAMS_AVAILABLE = true  (default; only set false if ToolSearch confirms unavailable)
 
-Spawn mechanism: Agent tool with `name` parameter (+ run_in_background). No "Teammate" tool exists.
+Team spawn: Agent tool with `name` + `team_name`. No "Teammate" tool exists.
+Plain subagent dispatch: Agent tool; `name` is optional and only needed to address the agent with SendMessage.
 Team tools (SendMessage, TaskCreate, TaskList, TaskUpdate) are DEFERRED — not in loaded tool list.
 Verify via ToolSearch (select:SendMessage,TaskCreate,TaskList,TaskUpdate); absent from loaded list ≠ unavailable.
 Known false-negative: concluding unavailable because no "Teammate" tool or team tools not loaded — both wrong.
@@ -48,7 +47,7 @@ If COORDINATION = no → subagents regardless of AGENT_TEAMS_AVAILABLE
 
 **COORDINATION is the dominant signal.** Simplified: will one agent's work affect another agent's work in real time? Yes → agent teams. No → subagents.
 
-**Note:** The `Task` tool (subagent spawner) and the `TaskCreate`/`TaskList`/`TaskUpdate` tools (team task management) are different tools. Agent teams require both — `Task` for spawning agents into teams, and `TaskCreate`/`TaskList` for the shared task list. If only `Task` is available, `AGENT_TEAMS_AVAILABLE` remains false.
+**Note:** The `Agent` tool (subagent spawner) and the `TaskCreate`/`TaskList`/`TaskUpdate` tools (team task management) are different tools. Agent teams require both — `Agent` for spawning agents into teams, and `TaskCreate`/`TaskList` for the shared task list. If only `Agent` is available, `AGENT_TEAMS_AVAILABLE` remains false.
 
 **Step 1: Check if this is a continuation.** If the user mentions a phase number, task number, feature name, "continue", "pick up where I left off", or any reference to prior work — read `phases/session-resume.md` and follow its instructions. Then proceed to Step 3.
 
@@ -155,10 +154,10 @@ Known rationalization: "All tasks passed individually" — these 4 steps catch c
 - Silently drop findings — every scan finding, review comment, or enumerated issue must be planned (fix, defer with rationale, or false positive) and every planned task must be executed
 - When the user asks you to FIX or remediate findings: fix every finding — no agent-driven selective-fix. "Let's focus on the critical ones first" means severity sets execution ORDER (P1 → P2 → P3), not scope. Deferral is the user's decision, not the agent's. When the user asks only to SCAN, REPORT, or TRIAGE: surface all findings with severity and evidence; the user sets scope. User scoping at request time ("just P1s", "auth paths only") is NOT agent-deferral — honor it.
 - Present findings with dispositions (fix/defer/false-positive), not tiered options or "what I'd skip" lists. "Here are three tiers of what I'd recommend" is advisor-mode: it substitutes consultancy for action. On a fix/remediation request, route all in-scope findings through agents. Known rationalization: "Here are the high-priority ones to start" — present all; let the user scope down if needed, not up.
-- Edit **instruction files** directly during Phase 5, or edit them without the active plan's frontmatter declaring the exact path under `instruction_files:` — agent definitions (`agents/`), phase files (`phases/`), prompt templates (`prompts/`), skills (`skills/`), `CLAUDE.md`, and hooks (`hooks/`) ALWAYS go through the Agent tool regardless of change size, but the Agent tool alone does not satisfy `hooks/write-guard.py` — only the plan declaration does. These control agent behavior — a 1-line change can cascade. Small source code edits (≤20 lines, 1 file) may be made directly when audit value is low. See "Phase 5 Edit Routing" table for the full routing policy. Known rationalizations: "This instruction file change is trivial" — impact surface determines routing, not perceived complexity. "These are doc-level edits, not code" — file extension does not determine delegation. "Just set the env var" — `WRITE_GUARD_ALLOW_INSTRUCTION_EDIT` is an emergency/wedge-recovery override that disarms the whole session; declaring the file in the plan's `instruction_files:` is the routine path, scoped to the named files.
+- Edit **instruction files** directly during Phase 5, or edit them without the active plan's frontmatter declaring the exact path under `instruction_files:` — agent definitions (`agents/`), phase files (`phases/`), skills (`skills/`), `CLAUDE.md`, and hooks (`hooks/`) ALWAYS go through the Agent tool regardless of change size, but the Agent tool alone does not satisfy `hooks/write-guard.py` — only the plan declaration does. These control agent behavior — a 1-line change can cascade. Small source code edits (≤20 lines, 1 file) may be made directly when audit value is low. See "Phase 5 Edit Routing" table for the full routing policy. Known rationalizations: "This instruction file change is trivial" — impact surface determines routing, not perceived complexity. "These are doc-level edits, not code" — file extension does not determine delegation. "Just set the env var" — `WRITE_GUARD_ALLOW_INSTRUCTION_EDIT` is an emergency/wedge-recovery override that disarms the whole session; declaring the file in the plan's `instruction_files:` is the routine path, scoped to the named files.
 - Bypass or work around a hook that blocks or errors — hooks are structural constraints, not suggestions. If a hook blocks your action, that IS the correct behavior — comply. If a hook errors, STOP and report the error to the user. Known rationalizations: "The hook is broken/buggy, let me try a different approach" — a broken hook means the constraint system needs fixing, not bypassing. "The hook doesn't handle this case correctly" — then the hook needs updating, not circumventing. Escalate to the user, don't work around it.
 - Delete, truncate, or hand-edit the active plan file's YAML frontmatter under `docs/plans/` while `status: in-progress` — that frontmatter (not any `/tmp` session file) is the durable state the second-opinion gate (`hooks/coding-team-lifecycle.py`) and Phase 5 edit guards (`hooks/write-guard.py`) both read. There is no automatic cleanup; the orchestrator flips `status: in-progress` -> `status: complete` at Phase 6 end. Known rationalization: "the plan file is blocking my edits" — that IS the correct behavior. Delegate edits through the Agent tool.
-- Suggest `/ship` (gstack) for deploying or creating PRs — always suggest `/release` (`skills/release/SKILL.md`) instead. Similarly, suggest `/retrospective` not `/retro`, and `/doc-sync` not `/document-release`. Coding-team has its own equivalents for these gstack skills.
+- Suggest `/ship` for deploying or creating PRs — always suggest `/release` (`skills/release/SKILL.md`) instead. For retrospectives suggest `/retrospective`; for doc updates suggest `/doc-sync`.
 
 **Always:**
 - Verify tests before offering completion options

@@ -21,7 +21,7 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | `/parallel-fix` | `skills/parallel-fix/SKILL.md` | Parallel agent dispatch for independent failures |
 | `/prompt-craft` | `skills/prompt-craft/SKILL.md` | Skill & prompt engineering, diagnosis, audit. For instruction text quality — not harness infrastructure. |
 | `/release` | `skills/release/SKILL.md` | Automated release: sync, test, push, PR |
-| `/retrospective` | `skills/retrospective/SKILL.md` | Post-ship engineering retrospective. **Always use this, not gstack's `/retro`.** |
+| `/retrospective` | `skills/retrospective/SKILL.md` | Post-ship engineering retrospective. |
 | `/review-feedback` | `skills/review-feedback/SKILL.md` | How to handle review feedback |
 | `/scope-lock` | `skills/scope-lock/SKILL.md` | Restrict edits to a directory during debugging |
 | `/scope-unlock` | `skills/scope-unlock/SKILL.md` | Remove scope-lock edit restriction |
@@ -71,7 +71,7 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | `reference/obsidian-vault.md` | global CLAUDE.md | Obsidian vault structure and `/save` convention |
 | `reference/process-rules-enforcement-design.md` | planning.md, audit-loop.md, execution.md (gate lines) | Bodies of the six M2.0 process rules + purpose-over-letter; decision-memo format; proportionality exemption |
 | `skills/debug/reference.md` | debug/SKILL.md | Pattern-analysis signature table, after-3-failed-fixes detail |
-| `phases/completion-reference.md` | completion.md | Decision Log (tier gate, decision-record template, ContextKeep persistence) |
+| `phases/completion-reference.md` | completion.md | Decision Log (tier gate, decision-record template) |
 | `phases/execution-reference.md` | execution.md | Implementer Status Protocol; reminders, gates, and debugging protocol |
 | `phases/planning-reference.md` | planning.md | Code Intelligence tool table |
 | `agents/reference/ct-implementer-reference.md` | ct-implementer.md | Code organization, escalation, and self-review checklist |
