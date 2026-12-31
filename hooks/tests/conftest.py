@@ -548,10 +548,16 @@ def run_hook(hooks_dir):
 
 @pytest.fixture
 def make_event():
-    """Return a callable that builds hook event dicts."""
+    """Return a callable that builds hook event dicts.
+
+    `hook_event_name` and `tool_response` are what a real event carries (see
+    docs/reports/2026-12-30-hook-contract-probe.md); `tool_result` builds the
+    older hand-made shape. Any other keyword goes into the tool input.
+    """
     def _make(tool_name: str, *, command: str = "", file_path: str = "",
               new_string: str = "", content: str = "", skill: str = "",
-              prompt: str = "", tool_result=None, **kwargs) -> dict:
+              prompt: str = "", tool_result=None, tool_response=None,
+              hook_event_name: str = "", **kwargs) -> dict:
         tool_input = {}
         if tool_name == "Bash" and command:
             tool_input["command"] = command
@@ -569,6 +575,10 @@ def make_event():
         tool_input.update(kwargs)
 
         event = {"tool_name": tool_name, "tool_input": tool_input}
+        if hook_event_name:
+            event["hook_event_name"] = hook_event_name
+        if tool_response is not None:
+            event["tool_response"] = tool_response
         if tool_result is not None:
             event["tool_result"] = tool_result
         return event

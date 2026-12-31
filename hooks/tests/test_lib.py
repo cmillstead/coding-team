@@ -112,6 +112,38 @@ class TestParseEvent:
 
 
 # ---------------------------------------------------------------------------
+# is_post_tool_use
+# ---------------------------------------------------------------------------
+
+class TestIsPostToolUse:
+    @pytest.mark.parametrize(
+        ("event", "expected"),
+        [
+            ({"hook_event_name": "PostToolUse", "tool_response": {}}, True),
+            ({"hook_event_name": "PostToolUse"}, True),
+            # The name wins: a PreToolUse event with a stray result key stays Pre.
+            ({"hook_event_name": "PreToolUse", "tool_response": {}}, False),
+            ({"hook_event_name": "PreToolUse"}, False),
+            # No name (hand-built or older payload): any result key says Post.
+            ({"tool_response": {}}, True),
+            ({"tool_result": "done"}, True),
+            ({"tool_output": "done"}, True),
+            ({"tool_name": "Bash", "tool_input": {"command": "ls"}}, False),
+            ({}, False),
+        ],
+    )
+    def test_truth_table(self, event, expected):
+        result = run_python(
+            "import json, sys\n"
+            "from _lib import is_post_tool_use\n"
+            "print(json.dumps(is_post_tool_use(json.loads(sys.stdin.read()))))",
+            stdin_data=json.dumps(event),
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is expected
+
+
+# ---------------------------------------------------------------------------
 # get_state_file
 # ---------------------------------------------------------------------------
 

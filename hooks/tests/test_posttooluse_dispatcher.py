@@ -357,13 +357,16 @@ class TestCodesightQueryLogging:
 
     @pytest.fixture
     def query_event(self):
+        # The shape a real event has: it names itself and carries
+        # `tool_response`, not `tool_result`.
         return {
+            "hook_event_name": "PostToolUse",
             "tool_name": "mcp__codesight__query",
             "tool_input": {
                 "operation": "search-symbols",
                 "params": {"repo": CODESIGHT_TEST_REPO, "query": "dispatcher"},
             },
-            "tool_result": {},
+            "tool_response": {"content": [{"type": "text", "text": "1 symbol"}]},
         }
 
     def test_dispatcher_exits_0(self, query_event, hermetic_home):

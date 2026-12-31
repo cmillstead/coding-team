@@ -12,7 +12,13 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-from _lib.event import parse_event, get_tool_name, get_tool_input, get_tool_result
+from _lib.event import (
+    parse_event,
+    get_tool_name,
+    get_tool_input,
+    get_tool_result,
+    is_post_tool_use,
+)
 from _lib.output import update_input
 
 USAGE_LOG = os.path.expanduser("~/.config/codesight-mcp/usage.log")
@@ -138,13 +144,17 @@ def handle_post_write(event: dict) -> None:
     if not binary:
         return
 
-    log_dir = "/private/tmp/claude"
-    os.makedirs(log_dir, exist_ok=True)
+    log_dir = os.path.join(tempfile.gettempdir(), "claude")
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        log_file = open(os.path.join(log_dir, "codesight-reindex.log"), "a")
+    except OSError:
+        return  # nowhere to send the indexer's output: skip this reindex
 
     env = os.environ.copy()
     env["IRONMUNCH_ALLOWED_ROOTS"] = os.path.expanduser("~/src")
 
-    with open(os.path.join(log_dir, "codesight-reindex.log"), "a") as log_file:
+    with log_file:
         subprocess.Popen(
             [binary, "index", project_root, "--no-ai"],
             stdout=log_file,
@@ -199,7 +209,7 @@ def main() -> None:
         return
 
     tool_name = get_tool_name(event)
-    is_post = "tool_result" in event
+    is_post = is_post_tool_use(event)
 
     if not is_post and tool_name == "Agent":
         handle_pre_agent(event)

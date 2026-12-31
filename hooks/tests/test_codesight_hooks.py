@@ -3,10 +3,14 @@
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
+
+import pytest
 
 from .conftest import CODESIGHT_TEST_REPO
 
@@ -224,6 +228,192 @@ class TestHandlePostQuery:
         fields = self._last_tsv_fields(tmp_path)
         assert len(fields) == 5, f"Expected 5 TSV fields, got {len(fields)}: {fields}"
         assert fields[3] == "MyClass.my_method"
+
+    def test_real_event_shape_appends_exactly_one_line(self, tmp_path):
+        """A real PostToolUse event names itself and carries `tool_response`,
+        never `tool_result` (docs/reports/2026-12-30-hook-contract-probe.md)."""
+        event = {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__codesight__query",
+            "tool_input": {
+                "operation": "search-text",
+                "params": {"repo": CODESIGHT_TEST_REPO, "query": "is_post_tool_use"},
+            },
+            "tool_response": {"content": [{"type": "text", "text": "2 matches"}]},
+        }
+        result = self._run_hook(event, tmp_path)
+        assert result.returncode == 0
+        assert result.stderr == ""
+        usage_log = self._usage_log(tmp_path)
+        assert usage_log.exists(), "the usage-log handler did not run for a real event shape"
+        lines = usage_log.read_text().splitlines()
+        assert len(lines) == 1
+        assert lines[0].split("\t")[1:] == [
+            "search-text", CODESIGHT_TEST_REPO, "is_post_tool_use", "ok",
+        ]
+
+
+REINDEX_WAIT_SECONDS = 10
+ABSENCE_WAIT_SECONDS = 1.5
+POLL_SECONDS = 0.05
+
+
+def _wait_until(condition, seconds: float) -> bool:
+    """Poll `condition` until it is true or `seconds` have passed; return its last value."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(POLL_SECONDS)
+    return bool(condition())
+
+
+def _process_is_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+class ReindexSandbox:
+    """A temp HOME with one project under `src/`, a private TMPDIR, and a
+    stand-in `codesight-mcp` first on PATH.
+
+    The stand-in is a real executable: it writes its pid and its arguments to
+    `marker` and exits. The real binary is never started, and the real HOME is
+    never read: `~/src/` and the usage log both resolve under `home`.
+    """
+
+    def __init__(self, root: Path):
+        self.home = root / "home"
+        self.project = self.home / "src" / "proj"
+        self.tmpdir = root / "hook-tmp"
+        self.marker = root / "stand-in-ran.txt"
+        self.reindex_log = self.tmpdir / "claude" / "codesight-reindex.log"
+        self.project.mkdir(parents=True)
+        self.tmpdir.mkdir()
+        (self.project / "pyproject.toml").write_text('[project]\nname = "proj"\n')
+        self.written_file = self.project / "module.py"
+        self.written_file.write_text("VALUE = 1\n")
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "codesight-mcp"
+        marker = shlex.quote(str(self.marker))
+        # Written under another name and renamed, so a reader never sees half a file.
+        stand_in.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n%s\\n' \"$$\" \"$*\" > {marker}.partial\n"
+            f"mv {marker}.partial {marker}\n"
+        )
+        stand_in.chmod(0o755)
+        self.env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "TMPDIR": str(self.tmpdir),
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        }
+
+    def write_event(self, hook_event_name: str = "PostToolUse") -> dict:
+        return {
+            "hook_event_name": hook_event_name,
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(self.written_file), "content": "VALUE = 1\n"},
+            "tool_response": {"type": "create", "filePath": str(self.written_file)},
+        }
+
+    def run_hook(self, event: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(CODESIGHT_HOOKS)],
+            input=json.dumps(event), capture_output=True, text=True,
+            timeout=10, env=self.env, cwd=str(self.home),
+        )
+
+    def debounce_files(self) -> list[Path]:
+        return sorted(self.tmpdir.glob("codesight-reindex-*"))
+
+    def wait_for_stand_in_to_finish(self) -> list[str]:
+        """The stand-in's argument line, once it has run AND its process is gone."""
+        assert _wait_until(self.marker.exists, REINDEX_WAIT_SECONDS), (
+            "the stand-in codesight-mcp was never started"
+        )
+        pid_line, arguments = self.marker.read_text().splitlines()
+        assert _wait_until(lambda: _process_is_gone(int(pid_line)), REINDEX_WAIT_SECONDS), (
+            f"the stand-in process {pid_line} is still running"
+        )
+        return arguments.split(" ")
+
+
+@pytest.fixture
+def reindex_sandbox(tmp_path):
+    return ReindexSandbox(tmp_path)
+
+
+class TestPostWriteReindex:
+    """A PostToolUse Write/Edit under `~/src/<project>/` starts a background reindex."""
+
+    def test_real_write_event_starts_the_reindex(self, reindex_sandbox):
+        result = reindex_sandbox.run_hook(reindex_sandbox.write_event())
+        assert result.returncode == 0
+        assert result.stderr == ""
+        assert result.stdout.strip() == ""
+        arguments = reindex_sandbox.wait_for_stand_in_to_finish()
+        assert arguments == ["index", str(reindex_sandbox.project), "--no-ai"]
+        assert reindex_sandbox.reindex_log.is_file(), (
+            "the reindex log is not under the system temp dir (TMPDIR)"
+        )
+
+    def test_second_write_within_the_debounce_window_starts_nothing(self, reindex_sandbox):
+        assert reindex_sandbox.run_hook(reindex_sandbox.write_event()).returncode == 0
+        reindex_sandbox.wait_for_stand_in_to_finish()
+        reindex_sandbox.marker.unlink()
+        result = reindex_sandbox.run_hook(reindex_sandbox.write_event())
+        assert result.returncode == 0
+        assert result.stderr == ""
+        assert not _wait_until(reindex_sandbox.marker.exists, ABSENCE_WAIT_SECONDS)
+
+    def test_pre_tool_use_write_with_a_stray_response_key_starts_nothing(self, reindex_sandbox):
+        result = reindex_sandbox.run_hook(reindex_sandbox.write_event("PreToolUse"))
+        assert result.returncode == 0
+        assert result.stderr == ""
+        assert reindex_sandbox.debounce_files() == [], "the reindex handler ran for a PreToolUse event"
+        assert not reindex_sandbox.marker.exists()
+
+    def test_unwritable_log_dir_skips_the_reindex_without_a_traceback(self, reindex_sandbox):
+        blocker = reindex_sandbox.tmpdir / "claude"
+        blocker.write_text("a regular file where the log dir should be\n")
+        result = reindex_sandbox.run_hook(reindex_sandbox.write_event())
+        assert result.returncode == 0
+        assert result.stderr == ""
+        # The handler got as far as the log dir: it recorded the debounce stamp.
+        assert len(reindex_sandbox.debounce_files()) == 1
+        assert not _wait_until(reindex_sandbox.marker.exists, ABSENCE_WAIT_SECONDS), (
+            "the reindex was started although its log could not be opened"
+        )
+        assert blocker.read_text() == "a regular file where the log dir should be\n"
+
+
+class TestPreToolUseAgentWithEventName:
+    """The Agent prompt injection is unchanged for events that name themselves."""
+
+    def test_real_pre_tool_use_event_gets_the_injection(self, make_event, tmp_path):
+        event = make_event(
+            "Agent", prompt="Implement the login feature", hook_event_name="PreToolUse",
+        )
+        result = _run_agent_hook(event, home=tmp_path, cwd=tmp_path)
+        assert result.parsed is not None
+        assert "code-style.md" in result.parsed["hookSpecificOutput"]["updatedInput"]["prompt"]
+
+    def test_stray_response_key_does_not_turn_it_into_a_post_event(self, make_event, tmp_path):
+        event = make_event(
+            "Agent", prompt="Implement the login feature", hook_event_name="PreToolUse",
+            tool_response={"status": "completed"},
+        )
+        result = _run_agent_hook(event, home=tmp_path, cwd=tmp_path)
+        assert result.parsed is not None
+        assert "code-style.md" in result.parsed["hookSpecificOutput"]["updatedInput"]["prompt"]
 
 
 def _load_module():
