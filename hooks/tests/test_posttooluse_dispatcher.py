@@ -5,7 +5,7 @@ Acceptance tests that verify the consolidation invariants:
   2. loop-detection: Bash PostToolUse passes through without crash.
   3. lint-warning-enforcer: Bash with lint warnings → advisory emitted.
   4. coding-team-lifecycle: non-coding-team Skill passes through silently.
-  5. builder-self-check: Write PostToolUse no crash.
+  5. Write route: Write PostToolUse no crash; only codesight-hooks.py runs.
   6. Multiple-handler merging: both loop-detection and lint-warning-enforcer
      advisories are combined into one response.
   7. Disable escape hatch: CT_POSTTOOLUSE_DISPATCHER_DISABLE=1 → exit 0 no output.
@@ -554,8 +554,18 @@ class TestLifecycleDeadKeyEndToEnd:
         assert str(plan) in reason
 
 
-class TestBuilderSelfCheck:
-    """Test 7d: builder-self-check — Write PostToolUse no crash."""
+_RECORDING_HANDLER = """\
+import os
+import sys
+from pathlib import Path
+
+sys.stdin.read()
+(Path(os.environ["CT_TEST_HANDLER_RUNS_DIR"]) / Path(__file__).name).write_text("ran")
+"""
+
+
+class TestWriteRoute:
+    """Test 7d: Write PostToolUse — no crash, and only the codesight handler runs."""
 
     @pytest.fixture
     def write_post_event(self):
@@ -567,6 +577,31 @@ class TestBuilderSelfCheck:
             },
             "tool_result": {"success": True},
         }
+
+    def test_write_route_runs_only_codesight(self, write_post_event, fake_hooks_home, tmp_path):
+        """A Write event starts codesight-hooks.py and no other hook file.
+
+        Every hook file in a real copy of the hooks dir is replaced by a
+        handler that records its own name, so whichever files the dispatcher
+        starts for a Write event are the files that leave a record.
+        """
+        hooks = fake_hooks_home / ".claude" / "hooks"
+        dispatcher = hooks / POSTTOOLUSE_DISPATCHER.name
+        for hook_file in hooks.glob("*.py"):
+            if hook_file != dispatcher:
+                hook_file.write_text(_RECORDING_HANDLER)
+        runs_dir = tmp_path / "handler-runs"
+        runs_dir.mkdir()
+
+        out, rc = _run_script(
+            dispatcher,
+            write_post_event,
+            env={"HOME": str(fake_hooks_home), "CT_TEST_HANDLER_RUNS_DIR": str(runs_dir)},
+        )
+
+        assert rc == 0
+        assert out == ""
+        assert sorted(path.name for path in runs_dir.iterdir()) == ["codesight-hooks.py"]
 
     # HOME is a temp home in both tests so that whatever the Write|Edit handlers
     # write under HOME, now or after a later change, stays out of the real one.

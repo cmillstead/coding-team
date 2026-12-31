@@ -321,8 +321,8 @@ def lines_leaked_into_logs(positions_at_start: dict[Path, LogPosition], markers)
 def remove_run_tmpdirs_of_dead_runs(temp_root: Path) -> list[Path]:
     """Remove the private TMPDIRs of pytest runs that were killed; return them.
 
-    A run that is killed outright (builder-self-check.py kills a test-file run
-    after 30 s) never reaches its teardown and leaves its dir behind. The name
+    A run that is killed outright (SIGKILL, a timeout in whatever started it)
+    never reaches its teardown and leaves its dir behind. The name
     carries the pid of the run that made it; a dir goes only when it is this
     user's, is a real dir, and no process with that pid exists any more. The
     rule is the repo-root conftest.py's, which sweeps `<repo>/.pytest-tmp/`

@@ -975,7 +975,7 @@ class TestHermeticRun:
         ours_b = tmp_path / f"engram-dedup-{key}.json"
         other_session = tmp_path / f"claude-verification-{other_key}.json"
         shorter_key = tmp_path / f"claude-verification-{key[:11]}.json"
-        unrelated = tmp_path / "builder-self-check.log"
+        unrelated = tmp_path / "some-other-hook.log"
         key_named_dir = tmp_path / f"dir-{key}"
         key_named_dir.mkdir()
         for path in (ours_a, ours_b, other_session, shorter_key, unrelated):

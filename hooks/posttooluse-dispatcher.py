@@ -7,7 +7,7 @@ matcher="" entry that routes internally by tool_name.
 Current PostToolUse topology (before consolidation):
   - Bash                   → loop-detection.py, lint-warning-enforcer.py, ci-watch-arm.py
   - Skill                  → coding-team-lifecycle.py
-  - Write|Edit             → codesight-hooks.py (reindex), builder-self-check.py
+  - Write|Edit             → codesight-hooks.py (reindex)
   - mcp__codesight__query  → codesight-hooks.py (usage logging)
 
 Why subprocess (not runpy):
@@ -15,12 +15,12 @@ Why subprocess (not runpy):
     its stdout verbatim so the block payload reaches Claude Code unchanged.
   - loop-detection.py and lint-warning-enforcer.py use sys.path.insert(__file__-relative)
     that is safest subprocessed.
-  - codesight-hooks.py and builder-self-check.py are side-effect-only for PostToolUse;
-    subprocessing them provides full isolation.
+  - codesight-hooks.py is side-effect-only for PostToolUse; subprocessing it
+    provides full isolation.
 
 Output merging contract (multiple-handler case):
   When multiple handlers match one tool_name (currently Bash: loop-detection +
-  lint-warning-enforcer; Write|Edit: codesight-hooks + builder-self-check):
+  lint-warning-enforcer + ci-watch-arm):
     1. Run handlers in registration order.
     2. Exit-code 2 block (mechanism b): if a handler exits 2, write its stderr to
        real stderr and sys.exit(2) immediately — first such handler wins and no
@@ -50,7 +50,6 @@ LOOP_DETECTION = str(HOOKS / "loop-detection.py")
 LINT_WARNING_ENFORCER = str(HOOKS / "lint-warning-enforcer.py")
 CODING_TEAM_LIFECYCLE = str(HOOKS / "coding-team-lifecycle.py")
 CODESIGHT_HOOKS = str(HOOKS / "codesight-hooks.py")
-BUILDER_SELF_CHECK = str(HOOKS / "builder-self-check.py")
 CI_WATCH_ARM = str(HOOKS / "ci-watch-arm.py")
 
 # Bash PostToolUse handler chain (registration order). ci-watch-arm.py is
@@ -219,7 +218,7 @@ def main() -> None:
         _run_and_emit([CODING_TEAM_LIFECYCLE], payload, skip)
 
     elif tool_name in ("Write", "Edit"):
-        _run_and_emit([CODESIGHT_HOOKS, BUILDER_SELF_CHECK], payload, skip)
+        _run_and_emit([CODESIGHT_HOOKS], payload, skip)
 
     elif tool_name == "mcp__codesight__query":
         _run_and_emit([CODESIGHT_HOOKS], payload, skip)
