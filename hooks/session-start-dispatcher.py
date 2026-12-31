@@ -58,10 +58,9 @@ CLAUDE_HOOKS = HOME / ".claude" / "hooks"
 # the moment written (no deploy step), mirroring pretooluse-dispatcher's _SRC_HOOKS.
 _SRC_HOOKS = Path(__file__).resolve().parent
 
-# Interpreter resolution for the two pyenv-pinned checks. We resolve the pinned
-# interpreters but degrade to a sane fallback if the exact path is absent, so a
+# Interpreter resolution for the pyenv-pinned check. We resolve the pinned
+# interpreter but degrade to a sane fallback if the exact path is absent, so a
 # pyenv reshuffle cannot silently drop a check.
-_PYENV_SHIM = Path("/Users/cevin/.pyenv/shims/python3")
 _PYENV_3_11 = Path("/Users/cevin/.pyenv/versions/3.11.14/bin/python3")
 
 
@@ -77,15 +76,13 @@ def _checks() -> list[tuple[list[str], int]]:
     return [
         # 1. hook-health-check.py — structural hook health + metrics analysis.
         ([sys.executable, str(CLAUDE_HOOKS / "hook-health-check.py")], 15),
-        # 2. deploy-drift-check.py — source<->deployed hook drift.
-        ([sys.executable, str(CLAUDE_HOOKS / "deploy-drift-check.py")], 10),
-        # 3. ci-orphan-detector.sh — bash: orphan PRs + stale branches.
+        # 2. ci-orphan-detector.sh — bash: orphan PRs + stale branches.
         (["bash", str(CLAUDE_HOOKS / "ci-orphan-detector.sh")], 30),
-        # context-staleness-check.py — stale _context.md + active-projects sync.
+        # 3. context-staleness-check.py — stale _context.md + active-projects sync.
         ([sys.executable, str(CLAUDE_HOOKS / "context-staleness-check.py")], 10),
-        # 6. weekly-synthesis-check.py — pyenv 3.11.14; weekly-synthesis reminder.
+        # 4. weekly-synthesis-check.py — pyenv 3.11.14; weekly-synthesis reminder.
         ([_interp(_PYENV_3_11), str(CLAUDE_HOOKS / "weekly-synthesis-check.py")], 10),
-        # 7. engram-session-start.py — engram briefing + per-session dedup clear.
+        # 5. engram-session-start.py — engram briefing + per-session dedup clear.
         #    Source-dir reference (live on write); plain-text output only.
         ([sys.executable, str(_SRC_HOOKS / "engram-session-start.py")], 10),
     ]
@@ -167,7 +164,7 @@ def main() -> None:
     skip_names = {n.strip() for n in skip_env.split(",") if n.strip()}
 
     # Drain stdin once (the hook contract passes a JSON event; sub-checks each get
-    # a fresh "{}" — none of the six reads meaningful fields from the event).
+    # a fresh "{}" — none of them reads meaningful fields from the event).
     try:
         sys.stdin.read()
     except OSError:

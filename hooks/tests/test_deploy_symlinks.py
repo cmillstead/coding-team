@@ -428,6 +428,89 @@ class TestDeploySymlinks:
             "prune must not alter the content of a real file"
         )
 
+    def test_prunes_dangling_hook_symlink_it_created(self, tmp_path: Path):
+        """A hook symlink that points into REPO_ROOT/hooks at a file that is gone
+        (a deleted hook) is pruned on the next deploy, for *.py and *.sh, and a
+        name with a space in it is handled. Links to hooks that still exist stay."""
+        claude_dir = tmp_path / "claude_dir"
+        claude_dir.mkdir()
+
+        result1 = run_deploy(claude_dir)
+        assert result1.returncode == 0, f"first deploy failed:\n{result1.stderr}"
+
+        hooks_dir = claude_dir / "hooks"
+        current_hook = hooks_dir / "git-safety-guard.py"
+        assert current_hook.is_symlink(), "expected git-safety-guard.py to be deployed"
+
+        # The same relative form deploy.sh itself writes.
+        relative_repo_hooks = os.path.relpath(REPO_ROOT / "hooks", hooks_dir)
+        stale_names = ["gone.py", "gone.sh", "gone with space.py"]
+        for name in stale_names:
+            assert not (REPO_ROOT / "hooks" / name).exists(), f"setup: {name} must not exist"
+            (hooks_dir / name).symlink_to(Path(relative_repo_hooks) / name)
+            assert (hooks_dir / name).is_symlink(), "setup: stale symlink must exist"
+
+        result2 = run_deploy(claude_dir)
+        assert result2.returncode == 0, f"second deploy failed:\n{result2.stderr}"
+
+        for name in stale_names:
+            assert not (hooks_dir / name).is_symlink(), f"stale {name} symlink must be pruned"
+            assert f"pruned: {hooks_dir / name}" in result2.stdout.splitlines(), result2.stdout
+        assert current_hook.is_symlink() and current_hook.exists(), (
+            "prune must not remove a symlink whose repo source still exists"
+        )
+        assert (hooks_dir / "_lib").is_symlink(), "prune must not remove the _lib link"
+
+    def test_does_not_prune_foreign_or_real_hook_files(self, tmp_path: Path):
+        """A real file and a dangling symlink that points outside REPO_ROOT/hooks
+        both survive a deploy; --dry-run reports a prunable link and removes nothing."""
+        claude_dir = tmp_path / "claude_dir"
+        claude_dir.mkdir()
+
+        result1 = run_deploy(claude_dir)
+        assert result1.returncode == 0, f"first deploy failed:\n{result1.stderr}"
+
+        hooks_dir = claude_dir / "hooks"
+        real_file = hooks_dir / "mine.py"
+        original_content = "# hand-authored hook, not a repo symlink\n"
+        real_file.write_text(original_content)
+
+        foreign_target = tmp_path / "elsewhere" / "foreign.py"
+        foreign = hooks_dir / "foreign.py"
+        foreign.symlink_to(foreign_target)
+
+        # Dangling, and its path merely STARTS like the repo hooks dir: a prefix
+        # test without the trailing slash would take it for one of ours.
+        sibling_target = REPO_ROOT / "hooks-elsewhere" / "sibling.py"
+        assert not sibling_target.exists(), "setup: sibling target must not exist"
+        sibling = hooks_dir / "sibling.py"
+        sibling.symlink_to(sibling_target)
+
+        stale = hooks_dir / "gone.py"
+        stale.symlink_to(REPO_ROOT / "hooks" / "gone.py")
+
+        dry = run_deploy(claude_dir, dry_run=True)
+        assert dry.returncode == 0, f"dry-run deploy failed:\n{dry.stderr}"
+        assert f"[dry-run] rm {stale}" in dry.stdout.splitlines(), dry.stdout
+        assert stale.is_symlink(), "--dry-run must not remove the stale symlink"
+        assert foreign.is_symlink() and sibling.is_symlink() and real_file.exists()
+
+        result2 = run_deploy(claude_dir)
+        assert result2.returncode == 0, f"second deploy failed:\n{result2.stderr}"
+
+        assert not stale.is_symlink(), "the stale link is the one thing that goes"
+        assert real_file.exists() and not real_file.is_symlink(), "mine.py must stay a real file"
+        assert real_file.read_text() == original_content, "prune must not alter a real file"
+        assert foreign.is_symlink() and os.readlink(foreign) == str(foreign_target), (
+            "a dangling symlink pointing outside the repo must never be pruned"
+        )
+        assert sibling.is_symlink() and os.readlink(sibling) == str(sibling_target), (
+            "a dangling symlink into a sibling of REPO_ROOT/hooks must never be pruned"
+        )
+        for name in ("mine.py", "foreign.py", "sibling.py"):
+            assert f"pruned: {hooks_dir / name}" not in result2.stdout, result2.stdout
+            assert f"rm {hooks_dir / name}" not in dry.stdout, dry.stdout
+
     def test_dry_run_creates_no_files(self, tmp_path: Path):
         """--dry-run must not create any symlinks or files in CLAUDE_DIR."""
         claude_dir = tmp_path / "claude_dir"

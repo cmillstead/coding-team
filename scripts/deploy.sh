@@ -36,6 +36,33 @@ for f in "$REPO_ROOT"/hooks/*.py "$REPO_ROOT"/hooks/*.sh; do
     deploy "$f" "$CLAUDE_DIR/hooks/$(basename "$f")"
 done
 
+# Prune orphaned hook symlinks: a *.py or *.sh symlink in CLAUDE_DIR/hooks whose
+# repo source was deleted (a hook removed from hooks/) is left dangling by the
+# loop above, since it only ever adds/updates links. Same safety rules as the
+# agent and rule prunes below: only ever remove a symlink that (a) resolves INTO
+# this repo's hooks/ dir (i.e. one we created) and (b) whose target no longer
+# exists. A real file, or a foreign symlink pointing elsewhere, is never touched.
+for f in "$CLAUDE_DIR"/hooks/*.py "$CLAUDE_DIR"/hooks/*.sh; do
+    [[ -L "$f" ]] || continue
+
+    # Resolve the symlink target to an absolute path (macOS has no
+    # `readlink -f`; reuse python3, as the rest of the script already does).
+    target_abs=$(python3 -c "import os,sys; d=os.path.dirname(sys.argv[1]); print(os.path.normpath(os.path.join(d, os.readlink(sys.argv[1]))))" "$f")
+    case "$target_abs" in
+        "$REPO_ROOT/hooks/"*) ;;   # ours — eligible for prune
+        *) continue ;;             # foreign symlink — never touch
+    esac
+
+    [[ -e "$target_abs" ]] && continue
+
+    if $DRY_RUN; then
+        echo "[dry-run] rm $f"
+    else
+        rm -f "$f"
+        echo "pruned: $f"
+    fi
+done
+
 # Shared library: symlink the whole _lib/ directory as one unit.
 # Remove a real (non-symlink) directory first so ln can create the link.
 if [[ -d "$REPO_ROOT/hooks/_lib" ]]; then
