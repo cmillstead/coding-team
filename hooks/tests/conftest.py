@@ -189,6 +189,11 @@ TEST_SESSION_ID_LOG_MARKERS = (
     '"session_id": "disp-',
 )
 
+# The two logs with a rule of their own in `_line_is_from_a_test_run`, by file name.
+USAGE_LOG_NAME = "usage.log"
+DELIVERY_LOG_NAME = "engram-delivery.jsonl"
+_USAGE_LOG_REPO_COLUMN = 2
+
 
 def session_state_key(session_id: str) -> str:
     """The 12-hex key _lib/state.py's get_state_file() puts in a state file name."""
@@ -261,11 +266,36 @@ def log_positions(paths) -> dict[Path, LogPosition]:
     return positions
 
 
+def _line_is_from_a_test_run(log_name: str, line: str, markers) -> bool:
+    """Whether one appended line of the log named `log_name` was written by a test.
+
+    `markers` count anywhere in the line, in every log. The suite's fixed
+    values count only where the owning hook puts them, so a live session that
+    merely mentions one (a codesight search for `ct-pytest-repo`, a query that
+    quotes `"session_id": "t-…`) does not trip a clean run:
+
+    - usage.log: the repo column is exactly `CODESIGHT_TEST_REPO`;
+    - engram-delivery.jsonl: the line carries a `TEST_SESSION_ID_LOG_MARKERS` entry.
+    """
+    if any(marker in line for marker in markers):
+        return True
+    if log_name == USAGE_LOG_NAME:
+        columns = line.split("\t")
+        return (
+            len(columns) > _USAGE_LOG_REPO_COLUMN
+            and columns[_USAGE_LOG_REPO_COLUMN] == CODESIGHT_TEST_REPO
+        )
+    if log_name == DELIVERY_LOG_NAME:
+        return any(marker in line for marker in TEST_SESSION_ID_LOG_MARKERS)
+    return False
+
+
 def lines_leaked_into_logs(positions_at_start: dict[Path, LogPosition], markers) -> list[str]:
-    """Lines appended to the logs since `positions_at_start` that carry one of `markers`.
+    """Lines appended to the logs since `positions_at_start` that a test run wrote.
 
     Read-only. Only the bytes past each recorded size are read, and a line
-    counts only when it carries a marker. Growth by itself is not a leak: live
+    counts only when it carries one of `markers` or meets the rule of the log
+    it is in (`_line_is_from_a_test_run`). Growth by itself is not a leak: live
     sessions append to the same files while the suite runs. A log that was
     rotated is read from its start, because all of it is new: that is a path
     that now names another file (the inode changed) or a file that is shorter
@@ -283,7 +313,7 @@ def lines_leaked_into_logs(positions_at_start: dict[Path, LogPosition], markers)
         except OSError:
             continue
         for line in appended.splitlines():
-            if any(marker in line for marker in wanted):
+            if _line_is_from_a_test_run(path.name, line, wanted):
                 leaked.append(f"{path}: {line}")
     return leaked
 
@@ -373,15 +403,18 @@ def pinned_session_id():
 
 
 def tripwire_markers(session_id: str, basetemp: Path, run_dir: Path) -> tuple[str, ...]:
-    """What marks a log line as written by a run with this id and these temp dirs."""
+    """What marks a line, in any log, as written by a run with this id and these temp dirs.
+
+    The values that are the same in every run (`CODESIGHT_TEST_REPO`,
+    `TEST_SESSION_ID_LOG_MARKERS`) are not here: `_line_is_from_a_test_run`
+    looks for each only in the log, and the place, its hook writes it.
+    """
     return (
         session_id,
         # With the separator: `…/.pytest-tmp/123` is also how `…/.pytest-tmp/1234/` starts.
         f"{basetemp}{os.sep}",
         str(run_dir),
         str(run_dir.resolve()),
-        CODESIGHT_TEST_REPO,
-        *TEST_SESSION_ID_LOG_MARKERS,
     )
 
 
@@ -397,12 +430,15 @@ def real_log_tripwire(pinned_session_id, run_tmpdir, tmp_path_factory):
     the line count of each log before and after the run. It sees a line only
     when the line carries one of these markers:
 
-    - this run's session id, its basetemp path or its private TMPDIR path
-      (phase-gate lines name the file that was edited; engram-delivery lines
-      name the file and the session id);
-    - `CODESIGHT_TEST_REPO`, the `repo` of the suite's codesight query events
-      (a usage-log line has no id and no path);
-    - a session id a test made for itself (`TEST_SESSION_ID_LOG_MARKERS`).
+    - in any of the logs: this run's session id, its basetemp path or its
+      private TMPDIR path (phase-gate lines name the file that was edited;
+      engram-delivery lines name the file and the session id);
+    - in usage.log only: a repo column that is exactly `CODESIGHT_TEST_REPO`,
+      the `repo` of the suite's codesight query events (a usage-log line has
+      no id and no path). The same text in the query column is a live
+      session's search and is not a leak;
+    - in engram-delivery.jsonl only: a session id a test made for itself
+      (`TEST_SESSION_ID_LOG_MARKERS`).
 
     What it cannot see:
 

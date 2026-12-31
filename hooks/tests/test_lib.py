@@ -592,6 +592,17 @@ class TestHermeticRun:
         found = re.findall(r"CHILD_TMPDIR=(.+)", result.stdout)
         assert len(found) == 1, result.stdout + result.stderr
         child_tmpdir = Path(found[0])
+        # The path came from a child's stdout and the `finally` below deletes
+        # it. Before the `try`, so that nothing is removed when either fails:
+        # it must lie directly in this run's TMPDIR (the temp root the child
+        # was given), must not be that TMPDIR itself, and must carry the name
+        # a run gives its private TMPDIR (so `<TMPDIR>/..` does not pass).
+        own_tmpdir = Path(os.environ["TMPDIR"])
+        assert child_tmpdir.parent == own_tmpdir, f"not a dir of the child run: {child_tmpdir}"
+        assert child_tmpdir != own_tmpdir
+        assert re.fullmatch(
+            rf"{RUN_TMPDIR_PREFIX}\d+-{RUN_TMPDIR_SUFFIX_PATTERN}", child_tmpdir.name
+        ), child_tmpdir
         try:
             assert result.returncode == 0, result.stdout + result.stderr
             assert "private TMPDIR could not be removed" in result.stdout, result.stdout
@@ -768,18 +779,33 @@ class TestHermeticRun:
         }),
     }
 
-    # What live sessions append while the suite runs: none of it is this run's.
-    # They work on files another pytest process left behind, and search for the name.
+    # What live sessions append while the suite runs, as (log, line): none of it
+    # is this run's. They work on files another pytest process left behind, and
+    # search (the query column of usage.log) for the suite's own names.
     LIVE_LINES = (
-        "2026-12-31T10:00:01.000000+00:00\t"
-        "OTHER-RUN-BASETEMP/test_y0/.paul/phases/01-a/DISCOVERY.md\tASSUMPTIONS.md",
-        "2026-12-31 10:00:01\tsearch-symbols\tcoding-team\t.pytest-tmp\tok",
-        json.dumps({
-            "ts": "2026-12-31T10:00:01Z", "hook": "pretool",
-            "session_id": "0b0f6f7e-6c1c-4c57-9d0a-3f2f0a4d9a11",
-            "file": "OTHER-RUN-BASETEMP/test_y0/a.py",
-            "event": "suppressed", "reason": "empty", "top_score": None,
-        }),
+        (
+            "phase-gate-overrides.log",
+            "2026-12-31T10:00:01.000000+00:00\t"
+            "OTHER-RUN-BASETEMP/test_y0/.paul/phases/01-a/DISCOVERY.md\tASSUMPTIONS.md",
+        ),
+        ("usage.log", "2026-12-31 10:00:01\tsearch-symbols\tcoding-team\t.pytest-tmp\tok"),
+        (
+            "usage.log",
+            f"2026-12-31 10:00:02\tsearch-text\tcoding-team\t{CODESIGHT_TEST_REPO}\tok",
+        ),
+        (
+            "usage.log",
+            '2026-12-31 10:00:03\tsearch-text\tcoding-team\t"session_id": "t-abc"\tok',
+        ),
+        (
+            "engram-delivery.jsonl",
+            json.dumps({
+                "ts": "2026-12-31T10:00:01Z", "hook": "pretool",
+                "session_id": "0b0f6f7e-6c1c-4c57-9d0a-3f2f0a4d9a11",
+                "file": "OTHER-RUN-BASETEMP/test_y0/a.py",
+                "event": "suppressed", "reason": "empty", "top_score": None,
+            }),
+        ),
     )
 
     def _markers_of_a_run(self, tmp_path):
@@ -814,18 +840,36 @@ class TestHermeticRun:
         """A clean run stays green while live sessions log `.pytest-tmp` paths of other runs.
 
         The other run's basetemp is `…/.pytest-tmp/4242`, this run's is
-        `…/.pytest-tmp/424`: the same text up to the last digit.
+        `…/.pytest-tmp/424`: the same text up to the last digit. Each line is
+        in a copy of the log a live session writes it to; two usage.log lines
+        carry the suite's own names in the query column.
         """
         markers, basetemp, _session_id = self._markers_of_a_run(tmp_path)
         other_basetemp = basetemp.parent / f"{basetemp.name}2"
-        log = tmp_path / "engram-delivery.jsonl"
+        logs = sorted({tmp_path / log_name for log_name, _line in self.LIVE_LINES})
+        for log in logs:
+            log.write_text("a line from before the run\n")
+        positions_at_start = log_positions(logs)
+
+        for log_name, line in self.LIVE_LINES:
+            with (tmp_path / log_name).open("a") as handle:
+                handle.write(f"{line.replace('OTHER-RUN-BASETEMP', str(other_basetemp))}\n")
+        written = "".join(log.read_text() for log in logs)
+        assert ".pytest-tmp" in written
+        assert CODESIGHT_TEST_REPO in written
+        assert '"session_id": "t-' in written
+
+        assert lines_leaked_into_logs(positions_at_start, markers) == []
+
+    def test_tripwire_ignores_a_usage_line_too_short_to_have_a_repo_column(self, tmp_path):
+        """A usage.log line with fewer than three columns is not a leak, and not an error."""
+        markers, _basetemp, _session_id = self._markers_of_a_run(tmp_path)
+        log = tmp_path / "usage.log"
         log.write_text("a line from before the run\n")
         positions_at_start = log_positions([log])
 
         with log.open("a") as handle:
-            for line in self.LIVE_LINES:
-                handle.write(f"{line.replace('OTHER-RUN-BASETEMP', str(other_basetemp))}\n")
-        assert ".pytest-tmp" in log.read_text()
+            handle.write(f"{CODESIGHT_TEST_REPO}\n\n2026-12-31 10:00:04\t{CODESIGHT_TEST_REPO}\n")
 
         assert lines_leaked_into_logs(positions_at_start, markers) == []
 
