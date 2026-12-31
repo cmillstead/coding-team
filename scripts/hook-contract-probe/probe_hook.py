@@ -1,31 +1,77 @@
 #!/usr/bin/env python3
 """Probe hook: append the event it received to $PROBE_OUT/events.jsonl, then
-print one output shape chosen by argv[1] carrying the nonce in argv[2]."""
+print one output shape chosen by argv[1] carrying the nonce in argv[2].
+
+A bad invocation (missing or unknown mode, surplus arguments, PROBE_OUT unset
+or not a directory) prints one line on stderr and exits 1 without logging. At
+most MAX_STDIN_BYTES of the event are read.
+"""
 import json
 import os
 import sys
+from pathlib import Path
 
-mode = sys.argv[1]
-nonce = sys.argv[2] if len(sys.argv) > 2 else ""
-raw = sys.stdin.read()
-try:
-    event = json.loads(raw)
-except ValueError:
-    event = {"_unparsed": raw[:500]}
-with open(os.path.join(os.environ["PROBE_OUT"], "events.jsonl"), "a") as fh:
-    fh.write(json.dumps({"mode": mode, "event": event}) + "\n")
+MAX_STDIN_BYTES = 1024 * 1024
+USAGE_EXIT = 1
 
-SHAPES = {
-    "log-only": None,
-    "legacy-allow": {"decision": "allow", "reason": nonce},
-    "legacy-block": {"decision": "block", "reason": nonce},
-    "pre-context": {"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "additionalContext": nonce}},
-    "post-context": {"hookSpecificOutput": {
-        "hookEventName": "PostToolUse", "additionalContext": nonce}},
-    "fail-context": {"hookSpecificOutput": {
-        "hookEventName": "PostToolUseFailure", "additionalContext": nonce}},
-}
-shape = SHAPES[mode]
-if shape is not None:
-    print(json.dumps(shape))
+
+def shapes_for(nonce):
+    return {
+        "log-only": None,
+        "legacy-allow": {"decision": "allow", "reason": nonce},
+        "legacy-block": {"decision": "block", "reason": nonce},
+        "pre-context": {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "additionalContext": nonce}},
+        "post-context": {"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": nonce}},
+        "fail-context": {"hookSpecificOutput": {
+            "hookEventName": "PostToolUseFailure", "additionalContext": nonce}},
+    }
+
+
+def invocation_error(argv, probe_out):
+    """One-line reason the invocation is unusable, or "" if it is fine."""
+    modes = sorted(shapes_for(""))
+    if len(argv) not in (2, 3):
+        return f"usage: probe_hook.py <mode> [nonce]; modes: {', '.join(modes)}"
+    if argv[1] not in modes:
+        return f"unknown mode {argv[1]!r}; modes: {', '.join(modes)}"
+    if not probe_out:
+        return "PROBE_OUT is not set"
+    if not Path(probe_out).is_dir():
+        return f"PROBE_OUT is not a directory: {probe_out}"
+    return ""
+
+
+def read_event(stream):
+    """Parse the event from at most MAX_STDIN_BYTES of the stream."""
+    raw = stream.read(MAX_STDIN_BYTES + 1)
+    if len(raw) > MAX_STDIN_BYTES:
+        return {"_truncated_at_bytes": MAX_STDIN_BYTES,
+                "_unparsed": raw[:500].decode("utf-8", errors="replace")}
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {"_unparsed": text[:500]}
+
+
+def main(argv):
+    probe_out = os.environ.get("PROBE_OUT", "")
+    error = invocation_error(argv, probe_out)
+    if error:
+        print(f"probe_hook: {error}", file=sys.stderr)
+        return USAGE_EXIT
+    mode = argv[1]
+    nonce = argv[2] if len(argv) > 2 else ""
+    event = read_event(sys.stdin.buffer)
+    with open(Path(probe_out) / "events.jsonl", "a") as log_file:
+        log_file.write(json.dumps({"mode": mode, "event": event}) + "\n")
+    shape = shapes_for(nonce)[mode]
+    if shape is not None:
+        print(json.dumps(shape))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

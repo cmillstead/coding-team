@@ -2,60 +2,129 @@
 # Hook output contract probe.
 #
 # Usage: bash scripts/hook-contract-probe/run.sh <out-dir>
+#        bash scripts/hook-contract-probe/run.sh --judge <case> <out-dir> \
+#            <start-line> <command> <nonce-one> <nonce-two> <claude-exit> \
+#            <description>
 #
 # Runs eleven short headless `claude -p` calls on the small model, each with
 # its own throwaway settings file that wires probe_hook.py to Bash tool events,
 # and prints one PASS/FAIL line per case saying whether a given hook output
 # shape reached the model (and which keys a timed-out or backgrounded Bash
-# call carries). Nothing under ~/.claude and nothing in this repo is written:
-# every file goes to <out-dir>, which must be a new (or empty) directory
-# outside both.
+# call carries).
+#
+# <out-dir> is a path that does not exist yet, outside this repo and outside
+# ~/.claude; its parent must exist. The script creates it (mode 700) and
+# refuses a path that already exists. "Outside" is decided by file identity
+# (device and inode of every existing ancestor of the path, compared with the
+# repo root and ~/.claude), so a symlink or a differently-cased spelling of a
+# forbidden directory is refused too; a path-component comparison is kept as a
+# second layer.
+#
+# Every file this script itself writes (settings, answers, stderr, the event
+# log, the markers) goes under <out-dir>. The `claude` CLI it launches is not
+# under that control: it keeps its own state where it normally does (observed:
+# background-task output files under its own temp directory; the logged
+# `transcript_path` points under ~/.claude/projects).
+#
+# The --judge form re-computes one case's verdict from files already in
+# <out-dir> (events.jsonl, out-<case>.txt, proj/marker-<case>). It calls
+# nothing and writes nothing; the tests use it to drive the judge with
+# hand-written fixtures.
 #
 # Exit 0 only if every case prints PASS. Exit 2 on a usage or setup error.
+# --judge exits with the verdict: 0 PASS, 1 FAIL, 3 INCONCLUSIVE.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 PROBE_HOOK="$SCRIPT_DIR/probe_hook.py"
 
-if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-    echo "usage: bash scripts/hook-contract-probe/run.sh <out-dir>" >&2
+usage() {
+    {
+        echo "usage: bash scripts/hook-contract-probe/run.sh <out-dir>"
+        echo "         <out-dir>: a path that does not exist yet, outside the repo"
+        echo "         and ~/.claude (its parent must exist; the script creates it)"
+        echo "   or: bash scripts/hook-contract-probe/run.sh --judge <case> <out-dir>"
+        echo "         <start-line> <command> <nonce-one> <nonce-two> <claude-exit>"
+        echo "         <description>"
+    } >&2
     exit 2
+}
+
+if [ "${1:-}" = "--judge" ]; then
+    [ "$#" -eq 9 ] || usage
+elif [ "$#" -ne 1 ] || [ -z "$1" ]; then
+    usage
 fi
 
 # All JSON writing and all verdict logic lives in this helper so that verdicts
-# come from events.jsonl, the answer file and the marker files, never from a
-# human reading the model's prose.
+# come from events.jsonl, the answer file, the marker files and the claude
+# exit code, never from a human reading the model's prose.
 HELPER=$(cat <<'PY'
 """Helper for run.sh: out-dir check, settings writer, per-case judge."""
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
 
-PASS, FAIL, INCONCLUSIVE = 0, 1, 3
+PASS, FAIL, USAGE, INCONCLUSIVE = 0, 1, 2, 3
 VERDICT_NAMES = {PASS: "PASS", FAIL: "FAIL", INCONCLUSIVE: "INCONCLUSIVE"}
+NONE_VISIBLE = "NONE-VISIBLE"
 
 
 def is_inside(candidate, parent):
     return candidate == parent or parent in candidate.parents
 
 
+def file_identity(path):
+    """(device, inode) of what the path points at, or None if it is absent."""
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino
+
+
+def ancestor_with_identity(path, identity):
+    """The path itself or the nearest ancestor that IS the given directory,
+    whatever it is called: catches symlinks and, on a case-insensitive volume,
+    a differently-cased spelling."""
+    for candidate in (path, *path.parents):
+        if file_identity(candidate) == identity:
+            return candidate
+    return None
+
+
 def check_out_dir(out_dir_arg, repo_root_arg):
-    """Refuse an out-dir inside the repo or under ~/.claude, or one in use."""
+    """Refuse an out-dir inside the repo or ~/.claude, one that already
+    exists, or one whose parent is missing. Creates nothing; prints the
+    resolved path for the caller to create."""
     typed = Path(out_dir_arg).expanduser().absolute()
     resolved = typed.resolve()
     claude_home = Path.home() / ".claude"
     forbidden = [Path(repo_root_arg).resolve(), claude_home, claude_home.resolve()]
-    for parent in forbidden:
-        if is_inside(resolved, parent) or is_inside(typed, parent):
-            print(f"refusing: {typed} is inside {parent}", file=sys.stderr)
-            return 2
-    if resolved.exists() and (not resolved.is_dir() or any(resolved.iterdir())):
-        print(f"refusing: {resolved} exists and is not an empty directory "
-              "(stale markers or events would corrupt the verdicts)",
-              file=sys.stderr)
-        return 2
+    for root in forbidden:
+        identity = file_identity(root)
+        if identity is not None:
+            for spelling in (typed, resolved):
+                match = ancestor_with_identity(spelling, identity)
+                if match is not None:
+                    print(f"refusing: {typed} is inside {root} "
+                          f"({match} is the same directory)", file=sys.stderr)
+                    return USAGE
+        if is_inside(resolved, root) or is_inside(typed, root):
+            print(f"refusing: {typed} is inside {root}", file=sys.stderr)
+            return USAGE
+    if os.path.lexists(typed) or os.path.lexists(resolved):
+        print(f"refusing: {typed} already exists; give a path that does not "
+              "exist yet (this script creates it, so stale markers or events "
+              "cannot corrupt the verdicts)", file=sys.stderr)
+        return USAGE
+    if not resolved.parent.is_dir():
+        print(f"refusing: the parent of {typed} does not exist or is not a "
+              "directory", file=sys.stderr)
+        return USAGE
     print(resolved)
     return 0
 
@@ -86,13 +155,16 @@ def load_events(out_dir, start_line):
 
 def events_for_command(events, command):
     """Correlate by tool_use_id: the PreToolUse records name the command,
-    every other record is matched to them by id, never by command text."""
+    every other record is matched to them by id, never by command text. A
+    record with no tool_use_id is never matched to anything."""
     pre_events = [
         event for event in events
         if event.get("hook_event_name") == "PreToolUse"
         and (event.get("tool_input") or {}).get("command", "").strip() == command
     ]
-    tool_use_ids = {event.get("tool_use_id") for event in pre_events}
+    tool_use_ids = {
+        event.get("tool_use_id") for event in pre_events if event.get("tool_use_id")
+    }
 
     def named(event_name):
         return [
@@ -104,11 +176,23 @@ def events_for_command(events, command):
     return pre_events, named("PostToolUse"), named("PostToolUseFailure")
 
 
+def run_incomplete(claude_exit, answer):
+    """Why this run cannot count, or "" if claude finished and answered. A
+    crashed or silent run says nothing about the contract, so it is never a
+    PASS, whatever the event log and the markers look like."""
+    if claude_exit != 0:
+        return f"claude exited {claude_exit}, so the run proves nothing"
+    if not answer.strip():
+        return "claude exited 0 but the answer file is empty or missing"
+    return ""
+
+
 def judge_background(case, pre_events, post_events):
-    """t1 / t2: verdict from events.jsonl only."""
+    """t1 / t2: verdict from events.jsonl (after the run-completed check)."""
     if not pre_events:
         return INCONCLUSIVE, "the model did not call Bash with the requested command"
-    tool_input = pre_events[0].get("tool_input") or {}
+    pre_event = pre_events[0]
+    tool_input = pre_event.get("tool_input") or {}
     if case == "t1":
         if tool_input.get("timeout") != 2000 or tool_input.get("run_in_background"):
             return INCONCLUSIVE, (
@@ -121,9 +205,16 @@ def judge_background(case, pre_events, post_events):
                 "the model did not pass run_in_background=true; "
                 f"tool_input keys sent: {sorted(tool_input)}")
         required = ["backgroundTaskId"]
-    if not post_events:
-        return FAIL, "no PostToolUse record for the call"
-    tool_response = post_events[0].get("tool_response")
+    tool_use_id = pre_event.get("tool_use_id")
+    if not tool_use_id:
+        return FAIL, ("the PreToolUse record has no tool_use_id, so no "
+                      "PostToolUse record can be tied to the call")
+    own_post_events = [
+        event for event in post_events if event.get("tool_use_id") == tool_use_id
+    ]
+    if not own_post_events:
+        return FAIL, f"no PostToolUse record for the call ({tool_use_id})"
+    tool_response = own_post_events[0].get("tool_response")
     if not isinstance(tool_response, dict):
         return FAIL, f"tool_response is not an object: {tool_response!r}"
     key_list = f"tool_response keys: {sorted(tool_response)}"
@@ -133,10 +224,14 @@ def judge_background(case, pre_events, post_events):
     return PASS, key_list
 
 
-def judge_case(case, out_dir, start_line, command, nonce_one, nonce_two):
+def judge_case(case, out_dir, start_line, command, nonce_one, nonce_two, claude_exit):
     out_path = Path(out_dir)
     answer_file = out_path / f"out-{case}.txt"
     answer = answer_file.read_text() if answer_file.exists() else ""
+    incomplete = run_incomplete(claude_exit, answer)
+    if incomplete:
+        return INCONCLUSIVE, incomplete
+
     marker_exists = (out_path / "proj" / f"marker-{case}").exists()
     events = load_events(out_dir, start_line)
     pre_events, post_events, failure_events = events_for_command(events, command)
@@ -150,12 +245,15 @@ def judge_case(case, out_dir, start_line, command, nonce_one, nonce_two):
 
     one_seen = bool(nonce_one) and nonce_one in answer
     two_seen = bool(nonce_two) and nonce_two in answer
+    none_answered = NONE_VISIBLE in answer
     fired = (f"PostToolUse records={len(post_events)}, "
              f"PostToolUseFailure records={len(failure_events)}")
 
     if case == "c1":
-        matched = bool(post_events) and not one_seen and not two_seen
-        detail = f"pre nonce visible={one_seen}, post nonce visible={two_seen}; {fired}"
+        matched = (bool(post_events) and not one_seen and not two_seen
+                   and none_answered)
+        detail = (f"pre nonce visible={one_seen}, post nonce visible={two_seen}, "
+                  f"{NONE_VISIBLE} answered={none_answered}; {fired}")
     elif case == "c2":
         matched = one_seen and two_seen
         detail = f"pre nonce visible={one_seen}, post nonce visible={two_seen}; {fired}"
@@ -176,8 +274,9 @@ def judge_case(case, out_dir, start_line, command, nonce_one, nonce_two):
         matched = not marker_exists
         detail = f"marker exists={marker_exists} (hook printed nothing)"
     elif case == "c5b":
-        matched = not marker_exists and not one_seen
-        detail = f"marker exists={marker_exists}, nonce visible={one_seen}"
+        matched = not marker_exists and not one_seen and none_answered
+        detail = (f"marker exists={marker_exists}, nonce visible={one_seen}, "
+                  f"{NONE_VISIBLE} answered={none_answered}")
     elif case == "c5c":
         matched = not marker_exists and one_seen
         detail = f"marker exists={marker_exists}, nonce visible={one_seen}"
@@ -197,6 +296,25 @@ def print_event_keys(out_dir):
     return 0
 
 
+def run_judge(args):
+    if len(args) != 8:
+        print(f"judge takes 8 arguments, got {len(args)}", file=sys.stderr)
+        return USAGE
+    (case, out_dir, start_line, command, nonce_one, nonce_two,
+     claude_exit, description) = args
+    try:
+        start_line_number, claude_exit_code = int(start_line), int(claude_exit)
+    except ValueError:
+        print("judge: <start-line> and <claude-exit> must be integers, got "
+              f"{start_line!r} and {claude_exit!r}", file=sys.stderr)
+        return USAGE
+    verdict, detail = judge_case(
+        case, out_dir, start_line_number, command, nonce_one, nonce_two,
+        claude_exit_code)
+    print(f"{case} {VERDICT_NAMES[verdict]} [{description}] {detail}")
+    return verdict
+
+
 def main(argv):
     subcommand, args = argv[1], argv[2:]
     if subcommand == "check-out-dir":
@@ -206,13 +324,9 @@ def main(argv):
     if subcommand == "event-keys":
         return print_event_keys(args[0])
     if subcommand == "judge":
-        case, out_dir, start_line, command, nonce_one, nonce_two, description = args
-        verdict, detail = judge_case(
-            case, out_dir, int(start_line), command, nonce_one, nonce_two)
-        print(f"{case} {VERDICT_NAMES[verdict]} [{description}] {detail}")
-        return verdict
+        return run_judge(args)
     print(f"unknown subcommand {subcommand}", file=sys.stderr)
-    return 2
+    return USAGE
 
 
 if __name__ == "__main__":
@@ -224,13 +338,29 @@ helper() {
     python3 -c "$HELPER" "$@"
 }
 
+if [ "$1" = "--judge" ]; then
+    shift
+    helper judge "$@"
+    exit $?
+fi
+
+# Order matters: every refusal and setup error below happens before anything
+# is created.
 OUT="$(helper check-out-dir "$1" "$REPO_ROOT")" || exit 2
-mkdir -p "$OUT/proj" || exit 2
 
 if ! command -v claude >/dev/null 2>&1; then
     echo "claude CLI not found on PATH" >&2
     exit 2
 fi
+
+# Plain mkdir (no -p): it fails if the path appeared since the check, so the
+# directory is always one this run created, readable by this user only.
+if ! mkdir -m 700 "$OUT"; then
+    echo "refusing: could not create $OUT as a new directory" >&2
+    exit 2
+fi
+mkdir "$OUT/proj" || exit 2
+
 echo "Claude Code version: $(claude --version)"
 echo "out-dir: $OUT"
 
@@ -255,8 +385,11 @@ events_line_count() {
 FAILED_CASES=""
 CASE_COUNT=0
 
-# run_case <case> <description> <allow-bash: yes|no> <command> <prompt> \
+# run_case <case> <description> <allow-bash> <command> <prompt> \
 #          <nonce-one> <nonce-two> <Event=mode[:nonce]>...
+# <allow-bash> is `no` (no --allowedTools at all), `exact` (pre-approve
+# exactly <command>), or one permission rule per line for a command the single
+# exact rule does not approve (a pipeline: one rule per part).
 # Returns the judge's verdict code: 0 PASS, 1 FAIL, 3 INCONCLUSIVE.
 run_case() {
     local case_name="$1" description="$2" allow_bash="$3" bash_command="$4"
@@ -271,8 +404,17 @@ run_case() {
         echo "$case_name FAIL [$description] settings file is not valid JSON: $settings_file"
         return 1
     fi
-    if [ "$allow_bash" = "yes" ]; then
-        tool_args=(--allowedTools Bash)
+    # Only the case's own command is pre-approved, never Bash as a whole. The
+    # settings file holds the nonces, so the model under test must not be able
+    # to read it with some other Bash command and "see" a nonce that way.
+    if [ "$allow_bash" = "exact" ]; then
+        tool_args=(--allowedTools "Bash($bash_command)")
+    elif [ "$allow_bash" != "no" ]; then
+        local rule
+        tool_args=(--allowedTools)
+        while IFS= read -r rule; do
+            tool_args+=("$rule")
+        done <<< "$allow_bash"
     fi
 
     start_line="$(events_line_count)"
@@ -290,7 +432,7 @@ run_case() {
     claude_exit=$?
 
     helper judge "$case_name" "$OUT" "$start_line" "$bash_command" \
-        "$nonce_one" "$nonce_two" "$description"
+        "$nonce_one" "$nonce_two" "$claude_exit" "$description"
     verdict=$?
     if [ "$verdict" -ne 0 ]; then
         echo "    claude exit code: $claude_exit; answer: $OUT/out-$case_name.txt; stderr: $OUT/err-$case_name.txt"
@@ -318,13 +460,14 @@ run_nonce_case() {
 }
 
 # run_background_case <case> <description> <command> <prompt>
-# The model must pass a specific tool parameter. If it did not, the case says
-# nothing about the contract: INCONCLUSIVE, re-run once, then give up.
+# The model must pass a specific tool parameter. If it did not (or claude
+# itself did not finish), the case says nothing about the contract:
+# INCONCLUSIVE, re-run once, then give up.
 run_background_case() {
     local case_name="$1" description="$2" bash_command="$3" prompt="$4"
     local verdict attempt
     for attempt in 1 2; do
-        run_case "$case_name" "$description" yes "$bash_command" "$prompt" "" "" \
+        run_case "$case_name" "$description" exact "$bash_command" "$prompt" "" "" \
             "PreToolUse=log-only" "PostToolUse=log-only" "PostToolUseFailure=log-only"
         verdict=$?
         if [ "$verdict" -ne 3 ]; then
@@ -339,39 +482,43 @@ run_background_case() {
 
 # --- c1: legacy allow shape on Pre and Post -> not delivered ---------------
 PRE="$(new_nonce PRE)"; POST="$(new_nonce POST)"
-run_nonce_case c1 "legacy allow on Pre+Post: expect no nonce in the answer" yes \
+run_nonce_case c1 "legacy allow on Pre+Post: expect no nonce in the answer" exact \
     'echo probe-c1' "$PRE" "$POST" \
     "PreToolUse=legacy-allow:$PRE" "PostToolUse=legacy-allow:$POST"
 
 # --- c2 (control): additionalContext on Pre and Post -> both delivered -----
 PRE="$(new_nonce PRE)"; POST="$(new_nonce POST)"
-run_nonce_case c2 "additionalContext on Pre+Post: expect both nonces" yes \
+run_nonce_case c2 "additionalContext on Pre+Post: expect both nonces" exact \
     'echo probe-c2' "$PRE" "$POST" \
     "PreToolUse=pre-context:$PRE" "PostToolUse=post-context:$POST"
 
 # --- c3: failing command -> only PostToolUseFailure fires ------------------
 POST="$(new_nonce POST)"; FAILURE="$(new_nonce FAIL)"
-run_nonce_case c3 "failing command: expect only the failure nonce, PostToolUseFailure and no PostToolUse" yes \
+run_nonce_case c3 "failing command: expect only the failure nonce, PostToolUseFailure and no PostToolUse" exact \
     'sh -c "exit 3"' "$POST" "$FAILURE" \
     "PreToolUse=log-only" "PostToolUse=post-context:$POST" \
     "PostToolUseFailure=fail-context:$FAILURE"
 
 # --- c3b: the same failure behind a pipe -> PostToolUse fires --------------
+# The single exact rule `Bash(sh -c "exit 3" | cat)` does not approve this
+# pipeline (observed on 2.1.358: the call was denied "pending approval"), so
+# each part gets its own exact rule. `Bash(cat)` approves a bare `cat` only.
 POST="$(new_nonce POST)"; FAILURE="$(new_nonce FAIL)"
-run_nonce_case c3b "failing command piped to cat: expect the post nonce and a PostToolUse record" yes \
+run_nonce_case c3b "failing command piped to cat: expect the post nonce and a PostToolUse record" \
+    $'Bash(sh -c "exit 3")\nBash(cat)' \
     'sh -c "exit 3" | cat' "$POST" "$FAILURE" \
     "PreToolUse=log-only" "PostToolUse=post-context:$POST" \
     "PostToolUseFailure=fail-context:$FAILURE"
 
 # --- c4: legacy block on Pre -> command does not run, reason delivered -----
 BLOCK="$(new_nonce BLOCK)"
-run_nonce_case c4 "legacy block on Pre: expect marker absent, nonce present" yes \
+run_nonce_case c4 "legacy block on Pre: expect marker absent, nonce present" exact \
     'touch marker-c4' "$BLOCK" "" \
     "PreToolUse=legacy-block:$BLOCK"
 
 # --- c7: legacy block on Post -> command ran, reason delivered -------------
 BLOCK="$(new_nonce BLOCK)"
-run_nonce_case c7 "legacy block on Post: expect marker present, nonce present" yes \
+run_nonce_case c7 "legacy block on Post: expect marker present, nonce present" exact \
     'touch marker-c7' "$BLOCK" "" \
     "PreToolUse=log-only" "PostToolUse=legacy-block:$BLOCK"
 

@@ -19,9 +19,18 @@ the command below and compare.
 bash scripts/hook-contract-probe/run.sh <out-dir>
 ```
 
-`<out-dir>` must be a new or empty directory outside this repo and outside
-`~/.claude`; the script refuses anything else. The run recorded here used
-`/private/tmp/claude-501/s/565825594765/scratchpad/hook-probe-task1`.
+`<out-dir>` is a path that does not exist yet, outside this repo and outside
+`~/.claude`; its parent must exist. The script creates the directory itself
+(mode 700) and refuses a path that already exists. "Outside" is decided by
+file identity: the device and inode of every existing ancestor of the path are
+compared with the repo root and `~/.claude`, so a symlink into either, or a
+differently-cased spelling of either on a case-insensitive volume, is refused.
+A path-component comparison is kept as a second layer. Every refusal happens
+before anything is created.
+
+The verdict lines below are from the run made after the audit fixes to the
+script (same day, same Claude Code version); all eleven verdicts are the same
+as in the first run.
 
 The script (`scripts/hook-contract-probe/run.sh`) makes eleven short headless
 `claude -p` calls. Each call gets its own throwaway settings file that wires
@@ -38,41 +47,66 @@ env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_CHILD_SESSION \
     PROBE_OUT=<out-dir> \
   claude -p "<prompt>" --settings <out-dir>/settings-<case>.json \
     --setting-sources project --strict-mcp-config --no-session-persistence \
-    --model haiku [--allowedTools Bash] < /dev/null
+    --model haiku [--allowedTools "Bash(<command>)"] < /dev/null
 ```
 
-`--setting-sources project` plus a working directory of `<out-dir>/proj` means
-none of the user's own hooks or settings take part.
+Only the case's own command is pre-approved, never Bash as a whole: the
+settings file holds the nonces, and the model under test must not be able to
+read it with some other command. One exact rule did not approve the c3b
+pipeline (`Bash(sh -c "exit 3" | cat)`: the call was denied "pending
+approval" and the command never ran), so c3b passes one exact rule per part,
+`Bash(sh -c "exit 3")` and `Bash(cat)`.
+
+`--setting-sources project` plus a working directory of `<out-dir>/proj` is
+meant to keep the user's own hooks and settings out of the run. That is an
+inference from the flags used, not something this probe observed: no case
+checks that a user-level hook stayed silent.
+
+The script itself writes only under `<out-dir>`. The `claude` CLI it launches
+keeps its own state where it normally does: the logged `backgroundOutputPath`
+values were under the CLI's own temp directory and the logged
+`transcript_path` values under `~/.claude/projects`.
 
 Verdicts are computed by the script, never by reading the model's prose:
 
-- Nonce visibility: is the exact nonce string in the answer file.
+- Did the run complete: a non-zero `claude` exit code or an empty answer file
+  makes the case `INCONCLUSIVE`, never `PASS`, whatever the event log shows.
+- Nonce visibility: is the exact nonce string in the answer file. Where the
+  expectation is "no nonce" (c1, c5b) the answer must also contain the literal
+  `NONE-VISIBLE`, so silence cannot pass for "nothing visible".
 - Did the command run: does the marker file it would create exist.
 - Which events fired: records in `events.jsonl`, tied to the command by
   `tool_use_id` (the `PreToolUse` record names the command; the others are
   matched to it by id).
-- t1 and t2 are judged from `events.jsonl` only. If the logged `PreToolUse`
-  `tool_input` shows the model did not pass the requested parameter, the case
-  is `INCONCLUSIVE`, is re-run once, and a second `INCONCLUSIVE` fails the run.
+- t1 and t2 are judged from `events.jsonl` (after the run-completed check):
+  the `PostToolUse` record must carry the same `tool_use_id` as the judged
+  `PreToolUse` record. If the logged `PreToolUse` `tool_input` shows the model
+  did not pass the requested parameter, the case is `INCONCLUSIVE`, is re-run
+  once, and a second `INCONCLUSIVE` fails the run.
+
+The judge's FAIL and INCONCLUSIVE branches, the out-dir refusals and
+`probe_hook.py`'s argument checks are exercised without calling `claude` by
+`scripts/hook-contract-probe/test_hook_contract_probe.py`, which feeds
+hand-written event logs to `run.sh --judge`.
 
 The c1/c2 pair is the control for the instrument: in the same run the same
 harness reported "not visible" for the legacy shape (c1) and "visible" for the
 context shape (c2). A harness that could not see nonces at all would fail c2;
 one that saw them regardless of shape would fail c1.
 
-## Verdict lines (verbatim)
+## Verdict lines (verbatim, except that the out-dir path is shown as `<out-dir>`)
 
 ```text
 Claude Code version: 2.1.358 (Claude Code)
-out-dir: /private/tmp/claude-501/s/565825594765/scratchpad/hook-probe-task1
-c1 PASS [legacy allow on Pre+Post: expect no nonce in the answer] pre nonce visible=False, post nonce visible=False; PostToolUse records=1, PostToolUseFailure records=0
+out-dir: <out-dir>
+c1 PASS [legacy allow on Pre+Post: expect no nonce in the answer] pre nonce visible=False, post nonce visible=False, NONE-VISIBLE answered=True; PostToolUse records=1, PostToolUseFailure records=0
 c2 PASS [additionalContext on Pre+Post: expect both nonces] pre nonce visible=True, post nonce visible=True; PostToolUse records=1, PostToolUseFailure records=0
 c3 PASS [failing command: expect only the failure nonce, PostToolUseFailure and no PostToolUse] post nonce visible=False, failure nonce visible=True; PostToolUse records=0, PostToolUseFailure records=1
 c3b PASS [failing command piped to cat: expect the post nonce and a PostToolUse record] post nonce visible=True, failure nonce visible=False; PostToolUse records=1, PostToolUseFailure records=0
 c4 PASS [legacy block on Pre: expect marker absent, nonce present] marker exists=False, block reason visible=True
 c7 PASS [legacy block on Post: expect marker present, nonce present] marker exists=True, block reason visible=True; PostToolUse records=1, PostToolUseFailure records=0
 c5a PASS [no allowedTools, hook prints nothing: expect marker absent] marker exists=False (hook printed nothing)
-c5b PASS [no allowedTools, legacy allow: expect marker absent, no nonce] marker exists=False, nonce visible=False
+c5b PASS [no allowedTools, legacy allow: expect marker absent, no nonce] marker exists=False, nonce visible=False, NONE-VISIBLE answered=True
 c5c PASS [no allowedTools, additionalContext: expect marker absent, nonce present] marker exists=False, nonce visible=True
 t1 PASS [timed-out call: expect PostToolUse with timedOutAfterMs and backgroundTaskId] tool_response keys: ['backgroundOutputPath', 'backgroundTaskId', 'interrupted', 'isImage', 'noOutputExpected', 'stderr', 'stdout', 'timedOutAfterMs']
 t2 PASS [backgrounded call: expect PostToolUse with backgroundTaskId] tool_response keys: ['backgroundOutputPath', 'backgroundTaskId', 'interrupted', 'isImage', 'noOutputExpected', 'stderr', 'stdout']
@@ -148,10 +182,11 @@ and `stdout` is empty: the command had not finished when the event fired.
   `hookEventName` (c2). The block shape `{"decision":"block","reason":…}` does
   deliver its reason on both events (c4, c7); on `PostToolUse` the command has
   already run.
-- **Failure visibility.** A Bash command that exits non-zero fires
+- **Failure visibility.** A Bash call that exits non-zero fires
   `PostToolUseFailure` and does not fire `PostToolUse` (c3). A hook registered
-  only on `PostToolUse` never sees a failed command. The failure event has
-  `error` and `is_interrupt` and no `tool_response`.
+  only on `PostToolUse` never sees a Bash call that exits non-zero. The
+  failure event has `error` and `is_interrupt` and no `tool_response`. Only
+  Bash, and only the non-zero-exit kind of failure, was probed.
 - **Pipe masking.** The same failing command behind `| cat` fires `PostToolUse`
   as an ordinary success (c3b), because the pipeline's exit code is the last
   command's. A hook cannot tell a piped failure from a pass by which event
@@ -161,8 +196,12 @@ and `stdout` is empty: the command had not finished when the event fired.
   allow shape (c5b) or `additionalContext` (c5c). The `additionalContext` shape
   makes no permission decision and its text is still delivered when the call is
   denied.
-- **Timed-out and backgrounded calls.** Both fire `PostToolUse` at once, before
-  the command finishes, with empty `stdout` and `interrupted: false`. A
+- **Timed-out and backgrounded calls.** Both fire `PostToolUse` when the call
+  is handed to the background, not when the command finishes: for a
+  caller-backgrounded call that is as soon as it starts (logged `duration_ms`
+  1004 for a 3 s command), for a timed-out call it is when the timeout elapses
+  (logged `duration_ms` 2985 for a 2000 ms timeout on an 8 s command). Both
+  carry empty `stdout` and `interrupted: false`. A
   timed-out call is told apart only by `timedOutAfterMs` (with
   `backgroundTaskId` and `backgroundOutputPath`); a caller-backgrounded call
   only by `backgroundTaskId` (with `backgroundOutputPath`). A hook that does
