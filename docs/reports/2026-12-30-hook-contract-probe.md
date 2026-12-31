@@ -86,7 +86,7 @@ Verdicts are computed by the script, never by reading the model's prose:
 
 The judge's FAIL and INCONCLUSIVE branches, the out-dir refusals and
 `probe_hook.py`'s argument checks are exercised without calling `claude` by
-`scripts/hook-contract-probe/test_hook_contract_probe.py`, which feeds
+`hooks/tests/test_hook_contract_probe.py`, which feeds
 hand-written event logs to `run.sh --judge`.
 
 The c1/c2 pair is the control for the instrument: in the same run the same

@@ -11,13 +11,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
 import pytest
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SCRIPT_DIR.parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]  # hooks/tests/ -> repo root
+SCRIPT_DIR = REPO_ROOT / "scripts" / "hook-contract-probe"
 RUN_SH = SCRIPT_DIR / "run.sh"
 PROBE_HOOK = SCRIPT_DIR / "probe_hook.py"
 
@@ -258,12 +259,29 @@ class TestRunMustComplete:
 # --- out-dir check ---------------------------------------------------------
 
 @pytest.fixture
-def probe_env(tmp_path):
+def outside_tmp():
+    """A fresh directory outside the repo, for the out-dir check tests.
+
+    hooks/tests/conftest.py roots pytest's tmp_path at <repo>/.pytest-tmp, and
+    run.sh refuses every out-dir inside the repo, so under tmp_path each
+    refusal test would see the "inside the repo" refusal instead of the one it
+    is about, and the accepted-path test could not pass at all.
+    """
+    with tempfile.TemporaryDirectory(prefix="hook-contract-probe-") as name:
+        directory = Path(name).resolve()
+        if directory == REPO_ROOT or REPO_ROOT in directory.parents:
+            pytest.fail(f"the system temp dir {directory} is inside the repo; "
+                        "the out-dir check tests need a directory outside it")
+        yield directory
+
+
+@pytest.fixture
+def probe_env(outside_tmp):
     """HOME points at a tmp home with a .claude dir; PATH holds no `claude`,
     so an accepted out-dir can never start a real probe run from a test."""
-    home = tmp_path / "home"
+    home = outside_tmp / "home"
     (home / ".claude").mkdir(parents=True)
-    bin_dir = tmp_path / "bin"
+    bin_dir = outside_tmp / "bin"
     bin_dir.mkdir()
     (bin_dir / "python3").symlink_to(sys.executable)
     search_path = f"{bin_dir}:/usr/bin:/bin"
@@ -280,9 +298,9 @@ def run_probe(out_dir_arg, env):
 
 class TestOutDirCheck:
     def test_good_path_passes_the_check_and_stops_at_missing_claude(
-            self, tmp_path, probe_env):
+            self, outside_tmp, probe_env):
         env, _home = probe_env
-        out_dir = tmp_path / "fresh-out"
+        out_dir = outside_tmp / "fresh-out"
         result = run_probe(out_dir, env)
         assert result.returncode == USAGE
         assert "claude CLI not found" in result.stderr
@@ -327,18 +345,18 @@ class TestOutDirCheck:
         assert "refusing" in result.stderr
         assert not (REPO_ROOT / leaf).exists()
 
-    def test_refuses_symlink_into_claude_home(self, tmp_path, probe_env):
+    def test_refuses_symlink_into_claude_home(self, outside_tmp, probe_env):
         env, home = probe_env
-        link = tmp_path / "link-to-claude-home"
+        link = outside_tmp / "link-to-claude-home"
         link.symlink_to(home / ".claude")
         result = run_probe(link / "probe-x", env)
         assert result.returncode == USAGE
         assert "refusing" in result.stderr
         assert os.listdir(home / ".claude") == []
 
-    def test_refuses_existing_empty_directory(self, tmp_path, probe_env):
+    def test_refuses_existing_empty_directory(self, outside_tmp, probe_env):
         env, _home = probe_env
-        out_dir = tmp_path / "already-here"
+        out_dir = outside_tmp / "already-here"
         out_dir.mkdir()
         result = run_probe(out_dir, env)
         assert result.returncode == USAGE
@@ -346,13 +364,13 @@ class TestOutDirCheck:
         assert "already exists" in result.stderr
         assert os.listdir(out_dir) == []
 
-    def test_refuses_when_parent_is_missing(self, tmp_path, probe_env):
+    def test_refuses_when_parent_is_missing(self, outside_tmp, probe_env):
         env, _home = probe_env
-        out_dir = tmp_path / "no-such-parent" / "out"
+        out_dir = outside_tmp / "no-such-parent" / "out"
         result = run_probe(out_dir, env)
         assert result.returncode == USAGE
         assert "refusing" in result.stderr
-        assert not (tmp_path / "no-such-parent").exists()
+        assert not (outside_tmp / "no-such-parent").exists()
 
 
 # --- probe_hook.py ---------------------------------------------------------
