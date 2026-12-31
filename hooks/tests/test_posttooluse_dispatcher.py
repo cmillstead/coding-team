@@ -25,7 +25,6 @@ from .test_coding_team_lifecycle import _active_plan, _init_repo, _write_plan
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
 POSTTOOLUSE_DISPATCHER = HOOKS_DIR / "posttooluse-dispatcher.py"
-USAGE_LOG = Path.home() / ".config" / "codesight-mcp" / "usage.log"
 
 # Load dispatcher module for unit tests
 _spec = importlib.util.spec_from_file_location("pod", POSTTOOLUSE_DISPATCHER)
@@ -281,8 +280,18 @@ class TestRunAndEmit:
 # Acceptance tests (subprocess)
 # ---------------------------------------------------------------------------
 
+def _usage_log(home: Path) -> Path:
+    """The codesight usage log as resolved under the given HOME."""
+    return home / ".config" / "codesight-mcp" / "usage.log"
+
+
 class TestCodesightQueryLogging:
-    """Test 5: mcp__codesight__query PostToolUse → usage.log TSV appended."""
+    """Test 5: mcp__codesight__query PostToolUse → usage.log TSV appended.
+
+    Every run passes HOME=<hermetic_home>, so the dispatcher finds the real
+    hooks through the temp home's symlink and codesight-hooks.py appends to
+    the temp home's usage log, never the real one.
+    """
 
     @pytest.fixture
     def query_event(self):
@@ -295,29 +304,30 @@ class TestCodesightQueryLogging:
             "tool_result": {},
         }
 
-    def test_dispatcher_exits_0(self, query_event):
-        _, rc = _run_script(POSTTOOLUSE_DISPATCHER, query_event)
+    def test_dispatcher_exits_0(self, query_event, hermetic_home):
+        _, rc = _run_script(
+            POSTTOOLUSE_DISPATCHER, query_event, env={"HOME": str(hermetic_home)}
+        )
         assert rc == 0
 
-    def test_usage_log_grows(self, query_event):
-        try:
-            before = USAGE_LOG.stat().st_size
-        except FileNotFoundError:
-            before = 0
-        _run_script(POSTTOOLUSE_DISPATCHER, query_event)
-        after = USAGE_LOG.stat().st_size
-        assert after > before
+    def test_usage_log_grows(self, query_event, hermetic_home):
+        usage_log = _usage_log(hermetic_home)
+        assert not usage_log.exists()
+        _run_script(POSTTOOLUSE_DISPATCHER, query_event, env={"HOME": str(hermetic_home)})
+        assert len(usage_log.read_text().splitlines()) == 1
+        _run_script(POSTTOOLUSE_DISPATCHER, query_event, env={"HOME": str(hermetic_home)})
+        assert len(usage_log.read_text().splitlines()) == 2
 
-    def test_logged_line_is_tsv_with_5_fields(self, query_event):
-        _run_script(POSTTOOLUSE_DISPATCHER, query_event)
-        lines = USAGE_LOG.read_text().splitlines()
+    def test_logged_line_is_tsv_with_5_fields(self, query_event, hermetic_home):
+        _run_script(POSTTOOLUSE_DISPATCHER, query_event, env={"HOME": str(hermetic_home)})
+        lines = _usage_log(hermetic_home).read_text().splitlines()
         last = lines[-1]
         fields = last.split("\t")
         assert len(fields) == 5, f"Expected 5 TSV fields, got {len(fields)}: {last!r}"
 
-    def test_logged_line_contains_operation(self, query_event):
-        _run_script(POSTTOOLUSE_DISPATCHER, query_event)
-        last = USAGE_LOG.read_text().splitlines()[-1]
+    def test_logged_line_contains_operation(self, query_event, hermetic_home):
+        _run_script(POSTTOOLUSE_DISPATCHER, query_event, env={"HOME": str(hermetic_home)})
+        last = _usage_log(hermetic_home).read_text().splitlines()[-1]
         assert "search-symbols" in last
 
 
@@ -529,19 +539,23 @@ class TestBuilderSelfCheck:
             "tool_result": {"success": True},
         }
 
-    def test_exits_0(self, write_post_event):
-        _, rc = _run_script(POSTTOOLUSE_DISPATCHER, write_post_event)
+    def test_exits_0(self, write_post_event, hermetic_home):
+        _, rc = _run_script(
+            POSTTOOLUSE_DISPATCHER, write_post_event, env={"HOME": str(hermetic_home)}
+        )
         assert rc == 0
 
-    def test_no_block_decision(self, write_post_event):
-        out, _ = _run_script(POSTTOOLUSE_DISPATCHER, write_post_event)
+    def test_no_block_decision(self, write_post_event, hermetic_home):
+        out, _ = _run_script(
+            POSTTOOLUSE_DISPATCHER, write_post_event, env={"HOME": str(hermetic_home)}
+        )
         assert '"decision": "block"' not in out
 
 
 class TestDisableEscapeHatch:
     """CT_POSTTOOLUSE_DISPATCHER_DISABLE=1 bypasses all handlers."""
 
-    def test_disable_produces_no_output(self):
+    def test_disable_produces_no_output(self, hermetic_home):
         query_event = {
             "tool_name": "mcp__codesight__query",
             "tool_input": {"operation": "search-symbols", "params": {"repo": "x"}},
@@ -553,10 +567,15 @@ class TestDisableEscapeHatch:
             capture_output=True,
             text=True,
             timeout=10,
-            env={**os.environ, "CT_POSTTOOLUSE_DISPATCHER_DISABLE": "1"},
+            env={
+                **os.environ,
+                "HOME": str(hermetic_home),
+                "CT_POSTTOOLUSE_DISPATCHER_DISABLE": "1",
+            },
         )
         assert result.returncode == 0
         assert result.stdout == ""
+        assert not _usage_log(hermetic_home).exists()
 
 
 class TestUnknownToolName:

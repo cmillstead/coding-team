@@ -962,10 +962,19 @@ def check_skill_line_cap(tool_name: str, tool_input: dict) -> str | None:
 # PAUL phase gate
 # ---------------------------------------------------------------------------
 PHASE_SKIP_OVERRIDE_ENV = "WRITE_GUARD_ALLOW_PHASE_SKIP"
-_PHASE_GATE_LOG = Path("~/.claude/security/phase-gate-overrides.log").expanduser()
 
 # Regex matching a PLAN artifact basename like "03-01-PLAN.md"
 _PLAN_BASENAME_RE = re.compile(r"^\d+-\d+-PLAN\.md$")
+
+
+def _phase_gate_log_path() -> Path:
+    """Where phase-gate overrides are logged, resolved from HOME at call time.
+
+    A function, not a module constant: a constant froze the real HOME at
+    import, so a test that loaded this module could not redirect the log and
+    every test run appended to the real audit log.
+    """
+    return Path.home() / ".claude" / "security" / "phase-gate-overrides.log"
 
 
 def _phase_skip_overridden() -> bool:
@@ -978,9 +987,10 @@ def _log_phase_gate_override(file_path: str, missing_upstream: str) -> None:
     """Best-effort: append one override log line.  Never raises."""
     try:
         import datetime
-        _PHASE_GATE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        log_path = _phase_gate_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with _PHASE_GATE_LOG.open("a") as fh:
+        with log_path.open("a") as fh:
             fh.write(f"{ts}\t{file_path}\t{missing_upstream}\n")
     except Exception:  # noqa: BLE001 — best-effort logging, never raise
         pass

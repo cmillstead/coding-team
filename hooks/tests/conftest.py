@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -174,6 +176,119 @@ def scrub_write_guard_ambient_flags():
             os.environ[flag] = value
         else:
             os.environ.pop(flag, None)
+
+
+# ---------------------------------------------------------------------------
+# Hermetic run — pinned session id, temp HOME views of the hooks
+# ---------------------------------------------------------------------------
+
+# Hooks key their state files on these, in this priority order (_lib/state.py).
+_SESSION_ID_VARS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")
+
+# The only shape of id this suite ever makes for a whole run, and therefore the
+# only shape whose state files it may delete.
+_PYTEST_SESSION_ID_RE = re.compile(r"pytest-[0-9a-f]{32}")
+
+# Where _lib/state.py's get_state_file() puts session-keyed state.
+SESSION_STATE_DIR = Path("/tmp")
+
+# Never copied into a fake hooks dir: the tests themselves and tool caches.
+_HOOKS_COPY_IGNORE = ("tests", "__pycache__", ".ruff_cache", ".mypy_cache", ".pytest_cache")
+
+
+def session_state_key(session_id: str) -> str:
+    """The 12-hex key _lib/state.py's get_state_file() puts in a state file name."""
+    return hashlib.sha256(session_id.encode()).hexdigest()[:12]
+
+
+def remove_session_state_files(
+    session_id: str, state_dir: Path = SESSION_STATE_DIR
+) -> list[Path]:
+    """Delete the state files of one pytest-made session id; return what was removed.
+
+    Matches only names that carry the FULL 12-hex key of `session_id`, and
+    refuses any id that is not `pytest-<32 hex>`. Such an id exists only inside
+    the run that generated it, so a match can only be a file that run created;
+    a live session's id can never be passed here by accident. Directories are
+    left alone.
+    """
+    if not _PYTEST_SESSION_ID_RE.fullmatch(session_id):
+        raise ValueError(
+            f"refusing to delete state files for a session id this suite did not make: "
+            f"{session_id!r}"
+        )
+    key = session_state_key(session_id)
+    removed = []
+    for candidate in state_dir.glob(f"*{key}*"):
+        if candidate.is_dir() and not candidate.is_symlink():
+            continue
+        candidate.unlink(missing_ok=True)
+        removed.append(candidate)
+    return removed
+
+
+@pytest.fixture(scope="session", autouse=True)
+def pinned_session_id():
+    """Give the whole run its own session id, so no test shares state with a live session.
+
+    Hooks key their `/tmp` state files (verification record, loop detection,
+    engram dedup) on the session id. Under Claude Code the ambient id is the
+    LIVE session's, so any test that ran a hook without `tmp_state_dir` wrote
+    into the state the real commit gate reads. Both id vars are set to
+    `pytest-<uuid4 hex>` for the run and restored at teardown, and the state
+    files carrying that id's key are removed. `tmp_state_dir` still layers a
+    per-test id on top (it saves and restores whatever it finds).
+    """
+    session_id = f"pytest-{uuid.uuid4().hex}"
+    saved = {var: os.environ.get(var) for var in _SESSION_ID_VARS}
+    for var in _SESSION_ID_VARS:
+        os.environ[var] = session_id
+    try:
+        yield session_id
+    finally:
+        for var, value in saved.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
+        remove_session_state_files(session_id)
+
+
+@pytest.fixture
+def hermetic_home(tmp_path):
+    """Temp HOME whose `.claude/hooks` is a symlink to the repo hooks dir.
+
+    Pass it as `env={"HOME": str(hermetic_home)}` to a hook or dispatcher
+    subprocess: handlers resolve through `$HOME/.claude/hooks` to the real
+    code, while everything a hook writes under HOME (usage logs, audit logs)
+    lands in the temp dir.
+
+    READ-ONLY view of the real hooks: never create or replace a file under
+    `.claude/hooks` here, because a write follows the symlink and lands in the
+    live `hooks/` directory. To plant or overwrite a handler use
+    `fake_hooks_home`.
+    """
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "hooks").symlink_to(HOOKS_DIR, target_is_directory=True)
+    return home
+
+
+@pytest.fixture
+def fake_hooks_home(tmp_path):
+    """Temp HOME whose `.claude/hooks` is a real COPY of the repo hooks dir.
+
+    Nothing in it is a symlink, so a test may overwrite or add any file (a
+    planted handler, a broken `_lib/output.py`) without touching the live
+    hooks. Dispatchers run from this copy resolve their handlers to the copy.
+    """
+    home = tmp_path / "fakehome"
+    shutil.copytree(
+        HOOKS_DIR,
+        home / ".claude" / "hooks",
+        ignore=shutil.ignore_patterns(*_HOOKS_COPY_IGNORE),
+    )
+    return home
 
 
 @dataclass

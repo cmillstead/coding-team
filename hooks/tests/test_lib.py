@@ -2,11 +2,16 @@
 
 import hashlib
 import json
+import os
+import re
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
 import pytest
+
+from .conftest import remove_session_state_files, session_state_key
 
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
@@ -360,6 +365,140 @@ class TestGetSessionIdPrecedence:
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip().startswith("pid-")
+
+
+# ---------------------------------------------------------------------------
+# Hermetic run: pinned session id, state cleanup, isolated hook copies
+# ---------------------------------------------------------------------------
+
+class TestHermeticRun:
+    """The suite must never share session state or hook files with a live session."""
+
+    def test_session_id_is_pinned_for_the_run(self):
+        """Without `tmp_state_dir`, a hook subprocess keys its state on a pytest-only id.
+
+        The id check comes first on purpose: if the run is NOT pinned, the test
+        stops before the hook can write into a live session's state file.
+        """
+        session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        assert session_id.startswith("pytest-"), (
+            f"session id is not pinned for the run: {session_id!r}"
+        )
+        assert os.environ.get("CLAUDE_SESSION_ID") == session_id
+        # Read by test_pinned_session_state_is_removed_at_teardown (run with -s).
+        print(f"PINNED_SESSION_ID={session_id}")
+
+        event ={"tool_name": "Bash", "tool_input": {"command": "pytest -q"}}
+        result = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "git-safety-guard.py")],
+            input=json.dumps(event),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+
+        session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
+        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
+        assert state_file.exists(), f"hook did not key its state on the pinned id: {state_file}"
+        recorded = json.loads(state_file.read_text())["verifications"]
+        assert recorded[-1]["command"] == "pytest -q"
+
+    def test_pinned_session_state_is_removed_at_teardown(self):
+        """A whole run leaves none of its own state files behind in /tmp.
+
+        Runs the pin test above in a child pytest (which makes its own id and
+        proves the state file existed mid-run), then checks that the child's
+        teardown removed every file carrying that id's key.
+        """
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "-q", "-s",
+                "-p", "no:cacheprovider",
+                "--rootdir", str(HOOKS_DIR.parent),
+                f"{Path(__file__).resolve()}::TestHermeticRun"
+                "::test_session_id_is_pinned_for_the_run",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(HOOKS_DIR.parent),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        ids = re.findall(r"PINNED_SESSION_ID=(pytest-[0-9a-f]{32})", result.stdout)
+        assert len(ids) == 1, result.stdout
+        child_id = ids[0]
+        assert child_id != os.environ["CLAUDE_CODE_SESSION_ID"]
+        leftovers = sorted(Path("/tmp").glob(f"*{session_state_key(child_id)}*"))
+        assert leftovers == [], f"child run left state files behind: {leftovers}"
+
+    def test_state_cleanup_removes_only_files_carrying_the_full_key(self, tmp_path):
+        """Teardown cleanup matches the whole 12-hex key of this run's id, nothing shorter."""
+        session_id = f"pytest-{uuid.uuid4().hex}"
+        key = session_state_key(session_id)
+        assert len(key) == 12
+        assert key == hashlib.sha256(session_id.encode()).hexdigest()[:12]
+
+        other_key = session_state_key(f"pytest-{uuid.uuid4().hex}")
+        ours_a = tmp_path / f"claude-verification-{key}.json"
+        ours_b = tmp_path / f"engram-dedup-{key}.json"
+        other_session = tmp_path / f"claude-verification-{other_key}.json"
+        shorter_key = tmp_path / f"claude-verification-{key[:11]}.json"
+        unrelated = tmp_path / "builder-self-check.log"
+        key_named_dir = tmp_path / f"dir-{key}"
+        key_named_dir.mkdir()
+        for path in (ours_a, ours_b, other_session, shorter_key, unrelated):
+            path.write_text("{}")
+
+        removed = remove_session_state_files(session_id, state_dir=tmp_path)
+
+        assert sorted(removed) == sorted([ours_a, ours_b])
+        assert not ours_a.exists()
+        assert not ours_b.exists()
+        assert other_session.exists()
+        assert shorter_key.exists()
+        assert unrelated.exists()
+        assert key_named_dir.is_dir()
+
+    @pytest.mark.parametrize(
+        "session_id",
+        ["", "pytest-", "pytest-abc", "test-0123456789ab", "live-session-id",
+         "pytest-" + "g" * 32, "x-pytest-" + "0" * 32],
+    )
+    def test_state_cleanup_refuses_an_id_this_suite_did_not_make(self, tmp_path, session_id):
+        """Only a `pytest-<32 hex>` id may drive a delete, so a live id never can."""
+        key = session_state_key(session_id)
+        survivor = tmp_path / f"claude-verification-{key}.json"
+        survivor.write_text("{}")
+        with pytest.raises(ValueError):
+            remove_session_state_files(session_id, state_dir=tmp_path)
+        assert survivor.exists()
+
+    def test_hermetic_home_resolves_hooks_to_the_repo(self, hermetic_home):
+        """`hermetic_home` gives dispatchers the real hooks under a temp HOME."""
+        hooks_link = hermetic_home / ".claude" / "hooks"
+        assert hooks_link.is_symlink()
+        assert hooks_link.resolve() == HOOKS_DIR
+        assert HOOKS_DIR not in hermetic_home.parents
+        assert not (hermetic_home / ".config").exists()
+
+    def test_fake_hooks_home_is_isolated(self, fake_hooks_home):
+        """Writes into `fake_hooks_home` can never reach the live hooks."""
+        guard_before = (HOOKS_DIR / "write-guard.py").read_bytes()
+        output_before = (HOOKS_DIR / "_lib" / "output.py").read_bytes()
+        fake_hooks = fake_hooks_home / ".claude" / "hooks"
+
+        (fake_hooks / "write-guard.py").write_text("raise RuntimeError('planted')\n")
+        (fake_hooks / "_lib" / "output.py").write_text("raise RuntimeError('planted')\n")
+        (fake_hooks / "probe.py").write_text("print('planted')\n")
+
+        assert (HOOKS_DIR / "write-guard.py").read_bytes() == guard_before
+        assert (HOOKS_DIR / "_lib" / "output.py").read_bytes() == output_before
+        assert not (HOOKS_DIR / "probe.py").exists()
+        symlinks = [path for path in fake_hooks_home.rglob("*") if path.is_symlink()]
+        assert symlinks == []
+        assert not (fake_hooks / "tests").exists()
+        assert (fake_hooks / "_lib" / "state.py").is_file()
 
 
 # ---------------------------------------------------------------------------
