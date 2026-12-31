@@ -170,3 +170,31 @@ and `stdout` is empty: the command had not finished when the event fired.
 
 ## Agent name probe
 
+Run by the orchestrator on 2026-12-30 in an interactive session with
+`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` (plan Task 2). Two `Agent` calls,
+identical except for `name` and the reply word; neither passed
+`run_in_background`.
+
+| | Probe A (no `name`) | Probe B (`name: "probe-named"`) |
+|---|---|---|
+| First tool result | "Async agent launched successfully … working in the background", with an `agentId` | "Spawned successfully … The agent is now running and will receive instructions via mailbox", with `agent_id: aprobe-named-…` and `name: probe-named` |
+| Final text | `PONG-PLAIN`, delivered as a subagent hand-back message | `PONG-NAMED`, delivered as a teammate message |
+| Time to final text | about 2 s (reported duration 2,309 ms) | not measured; arrived on the next turn |
+| After replying | finished; a completion notification followed | did NOT finish: sent `idle_notification` with `idleReason: "available"` and stayed alive until stopped by hand. `TaskStop` reported its type as `in_process_teammate` |
+
+Observations:
+
+- Passing `name` changes what is spawned. B was a teammate (mailbox, idle
+  state, `in_process_teammate`); A was a plain subagent.
+- Both delivered their final text. The earlier note that a named agent goes
+  idle without reporting (memory, 2026-07-26) was not reproduced on this
+  version: B's idle notice carried the result.
+- A named agent does not exit when its work is done. It has to be stopped,
+  which is what the `TaskStop` steps in `phases/audit-loop.md` and
+  `phases/completion.md` are compensating for.
+
+**Outcome for Task 7: Variant B** (A and B both deliver the final text). The
+instruction at `SKILL.md:23` to spawn with `name` is still wrong for ordinary
+subagent dispatch: it produces a teammate that lingers. Plain dispatch should
+not pass `name`.
+
