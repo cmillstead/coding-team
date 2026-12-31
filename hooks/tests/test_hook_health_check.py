@@ -37,6 +37,66 @@ def _local_gh_printing(tmp_path: Path, stdout: str) -> Path:
     return bin_dir
 
 
+def _path_with_first(directory: Path) -> str:
+    """A PATH value with `directory` first.
+
+    When PATH is unset or empty the value is `directory` alone: joining it to
+    nothing would leave an empty entry, and an empty PATH entry means the
+    current directory.
+    """
+    ambient = os.environ.get("PATH")
+    return f"{directory}{os.pathsep}{ambient}" if ambient else str(directory)
+
+
+def _restore_path(original: str | None) -> None:
+    """Put PATH back as it was found; `None` means it was not set."""
+    if original is None:
+        os.environ.pop("PATH", None)
+    else:
+        os.environ["PATH"] = original
+
+
+class TestPathHelpers:
+    """The two PATH helpers above, with PATH set, empty and unset."""
+
+    @pytest.fixture
+    def ambient_path(self):
+        """Hand the test the PATH it started with and put it back afterwards."""
+        found = os.environ.get("PATH")
+        try:
+            yield found
+        finally:
+            if found is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = found
+
+    def test_directory_goes_first_on_a_path_that_is_set(self, tmp_path, ambient_path):
+        os.environ["PATH"] = "/usr/bin:/bin"
+        assert _path_with_first(tmp_path) == f"{tmp_path}:/usr/bin:/bin"
+
+    @pytest.mark.parametrize("path_value", [None, ""])
+    def test_no_empty_entry_when_path_is_unset_or_empty(self, tmp_path, ambient_path, path_value):
+        if path_value is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = path_value
+        value = _path_with_first(tmp_path)
+        assert value == str(tmp_path)
+        assert "" not in value.split(os.pathsep)
+
+    def test_restore_removes_a_path_that_was_not_set(self, ambient_path):
+        os.environ["PATH"] = "/set/by/a/test"
+        _restore_path(None)
+        # `.get`, not `in os.environ`: a failure must not print the whole environment.
+        assert os.environ.get("PATH") is None
+
+    def test_restore_puts_back_the_value_that_was_set(self, ambient_path):
+        os.environ["PATH"] = "/set/by/a/test"
+        _restore_path("/usr/bin:/bin")
+        assert os.environ["PATH"] == "/usr/bin:/bin"
+
+
 class TestCheckHook:
     def test_healthy_script_returns_none(self, hhc, tmp_path):
         script = tmp_path / "healthy.py"
@@ -366,18 +426,18 @@ class TestCheckMcpHealth:
         fake_bin = tmp_path / "codesight-mcp"
         fake_bin.write_text("#!/bin/bash\necho ok")
         fake_bin.chmod(0o755)
-        original_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{tmp_path}:{original_path}"
+        original_path = os.environ.get("PATH")
+        os.environ["PATH"] = _path_with_first(tmp_path)
         try:
             result = hhc.check_mcp_health()
             codesight_issues = [i for i in result if "codesight-mcp" in i]
             assert len(codesight_issues) == 0
         finally:
-            os.environ["PATH"] = original_path
+            _restore_path(original_path)
 
     def test_missing_binary_with_empty_path(self, hhc):
         """With an empty PATH and no common paths, binaries are reported missing."""
-        original_path = os.environ.get("PATH", "")
+        original_path = os.environ.get("PATH")
         os.environ["PATH"] = "/nonexistent-test-path-that-does-not-exist"
         try:
             result = hhc.check_mcp_health()
@@ -386,7 +446,7 @@ class TestCheckMcpHealth:
             all_text = " ".join(result)
             assert "not found" in all_text
         finally:
-            os.environ["PATH"] = original_path
+            _restore_path(original_path)
 
     def test_issues_are_strings(self, hhc):
         """All returned issues are strings."""
@@ -1217,12 +1277,12 @@ class TestCheckMetrics:
         metrics_dir = tmp_path / "metrics"
         bin_dir = _local_gh_printing(tmp_path, '[{"number": 1, "state": "OPEN"}]')
         hhc.METRICS_DIR = metrics_dir
-        original_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{bin_dir}:{original_path}"
+        original_path = os.environ.get("PATH")
+        os.environ["PATH"] = _path_with_first(bin_dir)
         try:
             result = hhc.get_pr_throughput()
         finally:
-            os.environ["PATH"] = original_path
+            _restore_path(original_path)
 
         assert result == "PR throughput: 1 open, 0 merged (last 7d)"
         cached = json.loads((metrics_dir / ".pr-throughput-cache.json").read_text())
@@ -1333,8 +1393,8 @@ class TestPrThroughputCache:
         gh_stub.chmod(0o755)
 
         # Prepend stub dir to PATH so it shadows real gh
-        original_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{tmp_path}:{original_path}"
+        original_path = os.environ.get("PATH")
+        os.environ["PATH"] = _path_with_first(tmp_path)
         try:
             # Set up a fresh cache file (< 1h old) with a known payload
             cache_dir = tmp_path / "metrics"
@@ -1358,7 +1418,7 @@ class TestPrThroughputCache:
                 "gh stub was invoked — get_pr_throughput() did not use the cache"
             )
         finally:
-            os.environ["PATH"] = original_path
+            _restore_path(original_path)
 
 
 class TestIntegration:
@@ -1385,7 +1445,7 @@ class TestIntegration:
             env={
                 **os.environ,
                 "HOME": str(hermetic_home),
-                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "PATH": _path_with_first(bin_dir),
             },
         )
         assert result.returncode == 0, result.stderr

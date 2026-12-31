@@ -8,30 +8,22 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
+# The repo-root conftest.py: pytest loads it, as the module `conftest`, before
+# this one for every invocation inside the repo.
+from conftest import remove_basetemps_of_dead_processes, remove_dirs_of_dead_pids
+
+__all__ = ["remove_basetemps_of_dead_processes"]  # re-exported for test_lib.py
+
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
-
-
-def pytest_addoption(parser):
-    """Register custom CLI options for hook tests."""
-    parser.addoption(
-        "--run-llm-judge",
-        action="store_true",
-        default=False,
-        help="Run expensive LLM-as-judge agent quality tests (~$0.05 each)",
-    )
-    parser.addoption(
-        "--run-llm-eval",
-        action="store_true",
-        default=False,
-        help="Run llm_eval skill-routing tests that shell out to the real claude CLI",
-    )
 
 
 def pytest_configure(config):
@@ -39,7 +31,9 @@ def pytest_configure(config):
 
     pytest's tmp dirs are rooted at `<repo>/.pytest-tmp/<pid>/` by the
     repo-root conftest.py, not here: set from this file, the option only took
-    effect when a path under hooks/tests/ was given on the command line.
+    effect when a path under hooks/tests/ was given on the command line. The
+    `--run-llm-judge` / `--run-llm-eval` options are registered there for the
+    same reason.
     """
     config.addinivalue_line(
         "markers",
@@ -55,8 +49,8 @@ def pytest_configure(config):
 # Default-skip gate for expensive markers (llm_eval, llm_judge)
 # ---------------------------------------------------------------------------
 
-# Marker name -> the opt-in CLI flag (as registered in pytest_addoption above)
-# that unlocks it. Both markers are documented as "skipped by default" (see
+# Marker name -> the opt-in CLI flag (registered by pytest_addoption in the
+# repo-root conftest.py) that unlocks it. Both markers are documented as "skipped by default" (see
 # pytest.ini for llm_eval, conftest's --run-llm-judge help text) but neither
 # marker had an actual collection-time skip mechanism wired up, so a bare
 # `pytest` collected AND RAN them, spawning the real `claude` CLI.
@@ -170,9 +164,30 @@ REAL_APPEND_ONLY_LOGS = (
     _REAL_HOME / ".claude" / "logs" / "engram-delivery.jsonl",
 )
 
-# A run's private TMPDIR is `<temp root>/coding-team-pytest-<pid>-<8 chars>`.
+# A run's private TMPDIR is `<temp root>/coding-team-pytest-<pid>-<8 chars>`;
+# the 8 chars are `tempfile.mkdtemp`'s (lower-case letters, digits, underscore).
 RUN_TMPDIR_PREFIX = "coding-team-pytest-"
-_RUN_TMPDIR_NAME_RE = re.compile(rf"{re.escape(RUN_TMPDIR_PREFIX)}(\d+)-\w{{8}}")
+RUN_TMPDIR_SUFFIX_PATTERN = "[a-z0-9_]{8}"
+_RUN_TMPDIR_NAME_RE = re.compile(
+    rf"{re.escape(RUN_TMPDIR_PREFIX)}(\d{{1,10}})-{RUN_TMPDIR_SUFFIX_PATTERN}"
+)
+
+# The `repo` value of every codesight query event this suite builds. A usage-log
+# line is `time<TAB>operation<TAB>repo<TAB>query<TAB>status` (codesight-hooks.py's
+# handle_post_query): no session id and no path, so this value is the only thing
+# that can tell one of the suite's lines from a live session's.
+CODESIGHT_TEST_REPO = "ct-pytest-repo"
+
+# How an engram-delivery line starts its session id when a test made the id:
+# `tmp_state_dir` makes `test-…`, test_engram_pretool_inject.py `t-…`, and
+# test_pretooluse_dispatcher.py `disp-…`. The injector writes the line with
+# `json.dumps`, so the key and the opening of the value appear exactly like
+# this. A live id is a UUID and cannot start with any of the three.
+TEST_SESSION_ID_LOG_MARKERS = (
+    '"session_id": "test-',
+    '"session_id": "t-',
+    '"session_id": "disp-',
+)
 
 
 def session_state_key(session_id: str) -> str:
@@ -227,34 +242,43 @@ def remove_session_state_files(
     return removed
 
 
-def log_sizes(paths) -> dict[Path, int]:
-    """Byte size of each path right now; a missing file counts as 0."""
-    sizes = {}
+class LogPosition(NamedTuple):
+    """Which file a log path named at one moment, and how long that file was."""
+
+    inode: int | None  # None: there was no file
+    size: int
+
+
+def log_positions(paths) -> dict[Path, LogPosition]:
+    """Inode and byte size of each path right now; a missing file is `(None, 0)`."""
+    positions = {}
     for path in paths:
         try:
-            sizes[path] = path.stat().st_size
+            info = path.stat()
+            positions[path] = LogPosition(info.st_ino, info.st_size)
         except OSError:
-            sizes[path] = 0
-    return sizes
+            positions[path] = LogPosition(None, 0)
+    return positions
 
 
-def lines_leaked_into_logs(sizes_at_start: dict[Path, int], markers) -> list[str]:
-    """Lines appended to the logs since `sizes_at_start` that carry one of `markers`.
+def lines_leaked_into_logs(positions_at_start: dict[Path, LogPosition], markers) -> list[str]:
+    """Lines appended to the logs since `positions_at_start` that carry one of `markers`.
 
     Read-only. Only the bytes past each recorded size are read, and a line
-    counts only when it names something that exists in this run alone (its
-    session id, its temp dirs). Growth by itself is not a leak: live sessions
-    append to the same files while the suite runs. A file that is now shorter
-    than recorded was rotated, so all of it is new. A missing or unreadable
-    file has nothing to report.
+    counts only when it carries a marker. Growth by itself is not a leak: live
+    sessions append to the same files while the suite runs. A log that was
+    rotated is read from its start, because all of it is new: that is a path
+    that now names another file (the inode changed) or a file that is shorter
+    than recorded. A missing or unreadable file has nothing to report.
     """
     wanted = [marker for marker in markers if marker]
     leaked = []
-    for path, size_at_start in sizes_at_start.items():
+    for path, at_start in positions_at_start.items():
         try:
             with path.open("rb") as log:
-                if os.fstat(log.fileno()).st_size >= size_at_start:
-                    log.seek(size_at_start)
+                now = os.fstat(log.fileno())
+                if now.st_ino == at_start.inode and now.st_size >= at_start.size:
+                    log.seek(at_start.size)
                 appended = log.read().decode("utf-8", errors="replace")
         except OSError:
             continue
@@ -264,37 +288,17 @@ def lines_leaked_into_logs(sizes_at_start: dict[Path, int], markers) -> list[str
     return leaked
 
 
-def _process_exists(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def remove_run_tmpdirs_of_dead_runs(temp_root: Path) -> list[Path]:
     """Remove the private TMPDIRs of pytest runs that were killed; return them.
 
     A run that is killed outright (builder-self-check.py kills a test-file run
     after 30 s) never reaches its teardown and leaves its dir behind. The name
     carries the pid of the run that made it; a dir goes only when it is this
-    user's, is a real dir, and no process with that pid exists any more.
+    user's, is a real dir, and no process with that pid exists any more. The
+    rule is the repo-root conftest.py's, which sweeps `<repo>/.pytest-tmp/`
+    with it as well.
     """
-    removed = []
-    for path in temp_root.glob(f"{RUN_TMPDIR_PREFIX}*"):
-        owner = _RUN_TMPDIR_NAME_RE.fullmatch(path.name)
-        try:
-            if owner is None or path.is_symlink() or not path.is_dir():
-                continue
-            if path.lstat().st_uid != os.getuid() or _process_exists(int(owner.group(1))):
-                continue
-        except OSError:
-            continue
-        shutil.rmtree(path, ignore_errors=True)
-        removed.append(path)
-    return removed
+    return remove_dirs_of_dead_pids(temp_root, _RUN_TMPDIR_NAME_RE)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -325,6 +329,11 @@ def run_tmpdir():
             os.environ["TMPDIR"] = saved_env
         tempfile.tempdir = saved_cached
         shutil.rmtree(run_dir, ignore_errors=True)
+        if os.path.lexists(run_dir):
+            warnings.warn(
+                f"this run's private TMPDIR could not be removed and is left behind: {run_dir}",
+                stacklevel=1,
+            )
 
 
 def engram_seam_env() -> dict[str, str]:
@@ -363,25 +372,60 @@ def pinned_session_id():
         remove_session_state_files(session_id)
 
 
+def tripwire_markers(session_id: str, basetemp: Path, run_dir: Path) -> tuple[str, ...]:
+    """What marks a log line as written by a run with this id and these temp dirs."""
+    return (
+        session_id,
+        # With the separator: `…/.pytest-tmp/123` is also how `…/.pytest-tmp/1234/` starts.
+        f"{basetemp}{os.sep}",
+        str(run_dir),
+        str(run_dir.resolve()),
+        CODESIGHT_TEST_REPO,
+        *TEST_SESSION_ID_LOG_MARKERS,
+    )
+
+
 @pytest.fixture(scope="session", autouse=True)
 def real_log_tripwire(pinned_session_id, run_tmpdir, tmp_path_factory):
-    """Fail the run if a test wrote one of its own lines into a real log.
+    """Fail the run if a line that one of its tests wrote shows up in a real log.
 
-    Records the size of the real logs at session start and, at teardown, reads
-    only what was appended since. A line that names this run's session id or
-    one of its temp dirs can only have come from a test that reached the real
-    HOME. The logs are never written, truncated or cleaned here.
+    Records each real log's inode and size at session start and, at teardown,
+    reads only what was appended since. The logs are never written, truncated
+    or cleaned here.
+
+    This is a PARTIAL detector. The acceptance check for a hermetic run stays
+    the line count of each log before and after the run. It sees a line only
+    when the line carries one of these markers:
+
+    - this run's session id, its basetemp path or its private TMPDIR path
+      (phase-gate lines name the file that was edited; engram-delivery lines
+      name the file and the session id);
+    - `CODESIGHT_TEST_REPO`, the `repo` of the suite's codesight query events
+      (a usage-log line has no id and no path);
+    - a session id a test made for itself (`TEST_SESSION_ID_LOG_MARKERS`).
+
+    What it cannot see:
+
+    - a usage-log line from a query event that does not use
+      `CODESIGHT_TEST_REPO`;
+    - a phase-gate line for a file outside the run's temp dirs;
+    - an engram-delivery line whose session id is none of the above and whose
+      file is outside the run's temp dirs (a test that sets an id of another
+      shape, e.g. `brief-A`, and edits `/f.py`);
+    - a line a child pytest wrote under its own session id and its own temp
+      dirs (the child's tripwire is the one that sees it);
+    - anything written outside these three logs.
+
+    It does not react to the bare name `.pytest-tmp`: a live session that
+    edits a file under some other run's `.pytest-tmp/<pid>/` logs such a line
+    legitimately. The last two kinds of marker are the same in every run of
+    this suite, so a leak from another run going on at the same time trips
+    this one too.
     """
-    sizes_at_start = log_sizes(REAL_APPEND_ONLY_LOGS)
+    positions_at_start = log_positions(REAL_APPEND_ONLY_LOGS)
     yield
-    markers = (
-        pinned_session_id,
-        str(tmp_path_factory.getbasetemp()),
-        ".pytest-tmp",
-        str(run_tmpdir),
-        str(run_tmpdir.resolve()),
-    )
-    leaked = lines_leaked_into_logs(sizes_at_start, markers)
+    markers = tripwire_markers(pinned_session_id, tmp_path_factory.getbasetemp(), run_tmpdir)
+    leaked = lines_leaked_into_logs(positions_at_start, markers)
     if leaked:
         shown = "\n".join(leaked[:20])
         pytest.fail(

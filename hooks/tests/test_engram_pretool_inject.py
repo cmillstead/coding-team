@@ -2,15 +2,13 @@
 
 No mocks: every engram success/failure is a REAL fake `engram` executable on a
 temp PATH (real subprocess, real stdout/stderr, real JSON parse). One smoke test
-calls the REAL binary if present.
+calls a REAL binary, and only when ENGRAM_PRETOOL_BIN names one.
 
 # mock-ok: the word 'mock' here documents the NO-mock policy; fakes are real scripts
 """
-import hashlib
 import importlib.util
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -19,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import SESSION_STATE_DIR, session_state_key
+
 HOOKS_DIR = Path(__file__).resolve().parent.parent
 INJECTOR = HOOKS_DIR / "engram-pretool-inject.py"
 
@@ -26,13 +26,9 @@ _spec = importlib.util.spec_from_file_location("engram_pretool_inject", INJECTOR
 epi = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(epi)
 
-
-def _real_engram_available() -> bool:
-    """True if the real `engram` binary is resolvable (gates the smoke test below).
-
-    Lives here, not in the shipping hook: it was only ever called by this skip-gate,
-    never in production. Kept adjacent to its sole caller."""
-    return shutil.which("engram") is not None
+# The injector's own seam for the binary it runs. The default suite never sets
+# it, so no test here reaches the real engram or the live knowledge store.
+ENGRAM_BIN_FOR_THE_SMOKE_TEST = os.environ.get("ENGRAM_PRETOOL_BIN", "")
 
 
 def _fake_engram(tmp_path: Path, name: str, body: str) -> Path:
@@ -46,8 +42,7 @@ def _fake_engram(tmp_path: Path, name: str, body: str) -> Path:
 def _dedup_file_for(session_id: str) -> Path:
     """Mirror _lib.state.get_state_file's naming so a test can clean up a subprocess's
     GLOBAL /tmp dedup file (the subprocess hashes ITS env session id, not this process's)."""
-    h = hashlib.sha256(session_id.encode()).hexdigest()[:12]
-    return Path(f"/tmp/{epi.DEDUP_PREFIX}-{h}.json")
+    return SESSION_STATE_DIR / f"{epi.DEDUP_PREFIX}-{session_state_key(session_id)}.json"
 
 
 # ---- _filter_items: score floor + cap -------------------------------------
@@ -196,11 +191,12 @@ def test_run_engram_json_missing_binary_returns_none():
                                 timeout=2.0) is None
 
 
-@pytest.mark.skipif(not _real_engram_available(),
-                    reason="real engram binary not on PATH")
+@pytest.mark.skipif(not ENGRAM_BIN_FOR_THE_SMOKE_TEST,
+                    reason="opt-in: set ENGRAM_PRETOOL_BIN to a real engram binary to run it")
 def test_smoke_real_engram_returns_dict_or_none():
     # Real binary, real call — must never raise; returns a dict or None.
-    out = epi._run_engram_json(["engram", "pretool-context", str(INJECTOR), "--json"], timeout=3.0)
+    out = epi._run_engram_json(
+        [ENGRAM_BIN_FOR_THE_SMOKE_TEST, "pretool-context", str(INJECTOR), "--json"], timeout=3.0)
     assert out is None or isinstance(out, dict)
 
 

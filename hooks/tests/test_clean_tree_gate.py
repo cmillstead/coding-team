@@ -507,9 +507,10 @@ def test_dispatcher_routes_completion_transition_to_clean_tree_gate(tmp_path):
     _commit_all(repo)
     env = _tmpdir_env(tmp_path)
     out, rc = _run_dispatcher(_edit_planned_to_in_progress(plan), repo, env)   # arm via dispatcher
-    # Arming must not BLOCK. A sibling advisory hook (engram reference-data) may
-    # add non-blocking additionalContext on a plan-file edit, so assert the
-    # absence of a block decision rather than empty stdout.
+    # Arming must not BLOCK. The engram injector adds nothing here: `_run_dispatcher`
+    # points it at a binary that does not exist (`engram_seam_env`), so it fails
+    # open. write-guard may still answer a plan-file edit with a non-blocking
+    # advisory, so assert the absence of a block decision rather than empty stdout.
     assert rc == 0 and '"decision": "block"' not in out
     plan.write_text(plan.read_text().replace("status: planned", "status: in-progress", 1))
     (repo / "src.py").write_text("v2\n")           # NEW dirt

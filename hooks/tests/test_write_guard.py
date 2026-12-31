@@ -2956,7 +2956,6 @@ class TestPaulPhaseGateFailOpen:
         # a path that has .paul/phases segment but can't be stat'd
         file_path = str(phase_dir / "GROUND.md")
         # Remove the phase dir so stat will fail
-        import shutil
         shutil.rmtree(str(phase_dir))
         try:
             _WRITE_GUARD.check_paul_phase_gate(file_path)

@@ -576,13 +576,23 @@ def test_prompt_dispatcher_wires_inject_last_and_guard_first():
     assert [p for p in PD.HOOK_PATHS if Path(p).name == "ci-watch-inject.py"] == [PD.HOOK_PATHS[-1]]
 
 
-def test_posttooluse_missing_handler_does_not_block(run_hook, make_event):
-    # A registered Bash handler that is not on disk (ci-watch-arm.py is not deployed
-    # to ~/.claude/hooks in this checkout) must NOT be misread as an exit-2 block:
-    # `python3 <missing>` exits 2, which the dispatcher now skips rather than
-    # propagating. An innocuous Bash PostToolUse therefore exits 0, never 2.
-    result = run_hook("posttooluse-dispatcher.py", make_event("Bash", command="git status"))
+def test_posttooluse_missing_handler_does_not_block(fake_hooks_home, make_event):
+    # A registered Bash handler that is not on disk must NOT be misread as an
+    # exit-2 block: `python3 <missing>` exits 2, which the dispatcher skips rather
+    # than propagating. ci-watch-arm.py IS deployed to ~/.claude/hooks, so the
+    # missing handler is made here: the dispatcher runs from a copy of the hooks
+    # dir with that one file deleted, under that copy's HOME. (Under the real HOME
+    # the live ci-watch-arm.py would run and sweep ~/.claude/ci-watch/armed/.)
+    hooks_copy = fake_hooks_home / ".claude" / "hooks"
+    (hooks_copy / "ci-watch-arm.py").unlink()
+    result = subprocess.run(
+        [sys.executable, str(hooks_copy / "posttooluse-dispatcher.py")],
+        input=json.dumps(make_event("Bash", command="git status")),
+        capture_output=True, text=True, timeout=30,
+        env={**os.environ, "HOME": str(fake_hooks_home)},
+    )
     assert result.returncode == 0
+    assert "handler not found, skipping: ci-watch-arm.py" in result.stderr
 
 
 # --------------------------------------------------------------------------

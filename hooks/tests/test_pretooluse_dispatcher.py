@@ -485,34 +485,20 @@ class TestDisableEscapeHatch:
             "tool_name": "Write",
             "tool_input": {"file_path": "/tmp/test_foo.py", "content": _MOCK_CONTENT},
         }
-        result = subprocess.run(
-            [sys.executable, str(PRETOOLUSE_DISPATCHER)],
-            input=json.dumps(block_event),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env={
-                **os.environ,
-                "CT_PRETOOLUSE_DISPATCHER_DISABLE": "1",
-                "WRITE_GUARD_ALLOW_INSTRUCTION_EDIT": "",
-                "WRITE_GUARD_ALLOW_MIGRATION_EDIT": "",
-            },
+        # `_run_script` drops both write-guard override flags from the env.
+        out, rc = _run_script(
+            PRETOOLUSE_DISPATCHER, block_event, env={"CT_PRETOOLUSE_DISPATCHER_DISABLE": "1"}
         )
-        assert result.returncode == 0
-        assert result.stdout == ""
+        assert rc == 0
+        assert out == ""
 
     def test_disable_blocks_blocked_bash(self):
         block_bash = {"tool_name": "Bash", "tool_input": {"command": "git add -A"}}
-        result = subprocess.run(
-            [sys.executable, str(PRETOOLUSE_DISPATCHER)],
-            input=json.dumps(block_bash),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env={**os.environ, "CT_PRETOOLUSE_DISPATCHER_DISABLE": "1"},
+        out, rc = _run_script(
+            PRETOOLUSE_DISPATCHER, block_bash, env={"CT_PRETOOLUSE_DISPATCHER_DISABLE": "1"}
         )
-        assert result.returncode == 0
-        assert result.stdout == ""
+        assert rc == 0
+        assert out == ""
 
 
 class TestUnknownToolName:
@@ -608,15 +594,20 @@ def test_write_injects_after_write_guard_is_silent(tmp_path):
 def test_blocked_write_does_not_inject(tmp_path):
     """write-guard BLOCK must own the response; injector must NOT run/emit after a block."""
     fake = _fake_engram_high(tmp_path)
+    sid = _uid("disp-blk")
     env = {"ENGRAM_PRETOOL_BIN": str(fake), "ENGRAM_DELIVERY_LOG": str(tmp_path / "d.jsonl"),
-           "CLAUDE_CODE_SESSION_ID": _uid("disp-blk"),
+           "CLAUDE_CODE_SESSION_ID": sid,
            "ENGRAM_PRETOOL_INJECT_TIMEOUT_S": "10"}  # fake engram is a slow Python cold-start under load
-    # _MOCK_CONTENT triggers write-guard's no-mocks BLOCK (see top of this file).
-    out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Write",
-                          "tool_input": {"file_path": str(tmp_path / "test_x.py"),
-                                         "content": _MOCK_CONTENT}}, env=env, cwd=str(tmp_path))
-    assert "HITBLOCK" not in out            # injector suppressed by first-response-wins
-    assert '"decision"' in out or rc == 2   # the block is what surfaced
+    try:
+        # _MOCK_CONTENT triggers write-guard's no-mocks BLOCK (see top of this file).
+        out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Write",
+                              "tool_input": {"file_path": str(tmp_path / "test_x.py"),
+                                             "content": _MOCK_CONTENT}}, env=env, cwd=str(tmp_path))
+        assert "HITBLOCK" not in out            # injector suppressed by first-response-wins
+        assert '"decision"' in out or rc == 2   # the block is what surfaced
+    finally:
+        # Only there if the injector ran after all; either way it must not outlive the test.
+        _dedup_file_for(sid).unlink(missing_ok=True)
 
 
 def test_injector_failure_does_not_break_read_dispatch(tmp_path):

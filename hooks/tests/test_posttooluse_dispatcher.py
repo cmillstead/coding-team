@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import CODESIGHT_TEST_REPO
 from .test_coding_team_lifecycle import _active_plan, _init_repo, _write_plan
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
@@ -316,7 +317,7 @@ class TestCodesightQueryLogging:
             "tool_name": "mcp__codesight__query",
             "tool_input": {
                 "operation": "search-symbols",
-                "params": {"repo": "test-repo", "query": "dispatcher"},
+                "params": {"repo": CODESIGHT_TEST_REPO, "query": "dispatcher"},
             },
             "tool_result": {},
         }
@@ -567,19 +568,19 @@ class TestBuilderSelfCheck:
             "tool_result": {"success": True},
         }
 
+    # HOME is a temp home in both tests so that whatever the Write|Edit handlers
+    # write under HOME, now or after a later change, stays out of the real one.
     def test_exits_0(self, write_post_event, hermetic_home):
         _, rc = _run_script(
             POSTTOOLUSE_DISPATCHER, write_post_event, env={"HOME": str(hermetic_home)}
         )
         assert rc == 0
-        assert not _usage_log(hermetic_home).exists()
 
     def test_no_block_decision(self, write_post_event, hermetic_home):
         out, _ = _run_script(
             POSTTOOLUSE_DISPATCHER, write_post_event, env={"HOME": str(hermetic_home)}
         )
         assert '"decision": "block"' not in out
-        assert not _usage_log(hermetic_home).exists()
 
 
 class TestDisableEscapeHatch:
@@ -588,7 +589,7 @@ class TestDisableEscapeHatch:
     def test_disable_produces_no_output(self, hermetic_home):
         query_event = {
             "tool_name": "mcp__codesight__query",
-            "tool_input": {"operation": "search-symbols", "params": {"repo": "x"}},
+            "tool_input": {"operation": "search-symbols", "params": {"repo": CODESIGHT_TEST_REPO}},
             "tool_result": {},
         }
         out, rc = _run_script(

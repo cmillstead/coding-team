@@ -8,6 +8,8 @@ import sys
 import types
 from pathlib import Path
 
+from .conftest import CODESIGHT_TEST_REPO
+
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
 CODESIGHT_HOOKS = HOOKS_DIR / "codesight-hooks.py"
 
@@ -177,7 +179,7 @@ class TestHandlePostQuery:
             "tool_name": "mcp__codesight__query",
             "tool_input": {
                 "operation": "search-symbols",
-                "params": {"repo": "test-repo", "query": "dispatcher"},
+                "params": {"repo": CODESIGHT_TEST_REPO, "query": "dispatcher"},
             },
             "tool_result": {"success": True},
         }
@@ -186,7 +188,7 @@ class TestHandlePostQuery:
         fields = self._last_tsv_fields(tmp_path)
         assert len(fields) == 5, f"Expected 5 TSV fields, got {len(fields)}: {fields}"
         assert fields[1] == "search-symbols"
-        assert fields[2] == "test-repo"
+        assert fields[2] == CODESIGHT_TEST_REPO
         assert fields[3] == "dispatcher"
         assert fields[4] == "ok"
 
@@ -196,7 +198,7 @@ class TestHandlePostQuery:
             "tool_name": "mcp__codesight__query",
             "tool_input": {
                 "operation": "get-symbol",
-                "params": {"repo": "my-repo", "query": "some_func"},
+                "params": {"repo": CODESIGHT_TEST_REPO, "query": "some_func"},
             },
             "tool_result": {"is_error": True, "content": "Error: not found"},
         }
@@ -213,7 +215,7 @@ class TestHandlePostQuery:
             "tool_name": "mcp__codesight__query",
             "tool_input": {
                 "operation": "get-symbol",
-                "params": {"repo": "my-repo", "symbol_id": "MyClass.my_method"},
+                "params": {"repo": CODESIGHT_TEST_REPO, "symbol_id": "MyClass.my_method"},
             },
             "tool_result": {"success": True},
         }

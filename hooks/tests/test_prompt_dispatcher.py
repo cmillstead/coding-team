@@ -1,25 +1,42 @@
 """Tests for prompt-dispatcher.py (D195).
 
 GATE: byte-identical parity between dispatcher output and the oracle
-(8 hooks run as separate subprocesses in order, stdout concatenated).
+(the hooks in HOOK_PATHS below run as separate subprocesses in order, stdout
+concatenated).
+
+What runs:
+  prompt-dispatcher.py runs FIVE hooks (its own HOOK_PATHS):
+  paul-apply-review-guard.py, session-capture-check.py, proactive-recall.py,
+  mid-session-recall.py, ci-watch-inject.py. Every dispatcher run in this file
+  that goes through `_env_for_state` skips proactive-recall.py and disables
+  ci-watch-inject.py (see that helper for why).
+
+  The oracle list HOOK_PATHS below is NOT that list. It names seven paths:
+  five under ~/src/engram/.base/hooks (an older registration; when one is not
+  on disk its subprocess prints nothing to stdout), then
+  session-capture-check.py and mid-session-recall.py. It does not name
+  paul-apply-review-guard.py or ci-watch-inject.py; parity holds for them only
+  because both print nothing here (the guard for these prompts, the injector
+  because it is disabled).
 
 Shared-state reset strategy (critical for parity validity):
-  The 8 hooks mutate shared state that other hooks in the same dispatch observe:
-    - /tmp/proactive-recall-done       (proactive-recall writes; mid-session-recall reads)
-    - /tmp/mid-session-recall-state.json (mid-session-recall reads/writes)
+  mid-session-recall mutates state that a later run of it observes:
+    - ENGRAM_RECALL_MARKER (default /tmp/proactive-recall-done): read only
+    - ENGRAM_RECALL_STATE  (default /tmp/mid-session-recall-state.json): read and written
+  proactive-recall.py has no such seam: its marker path is the fixed
+  /tmp/proactive-recall-done. That is why no test here runs it.
 
   For each parity case:
-    1. Snapshot current marker/state existence.
-    2. Set state to the SAME known starting point.
-    3. Run oracle (8 subprocesses) → collect baseline_bytes.
-    4. Reset state to that SAME known starting point again.
-    5. Run dispatcher → collect dispatcher_bytes.
-    6. Assert byte equality.
-    7. Restore original state.
+    1. Set marker/state (test-unique paths) to a known starting point.
+    2. Run oracle (one subprocess per HOOK_PATHS entry) → collect baseline_bytes.
+    3. Reset marker/state to that SAME starting point.
+    4. Run dispatcher → collect dispatcher_bytes.
+    5. Assert byte equality.
+    6. Delete the test-unique marker/state.
 
-  proactive-recall uses ENGRAM_RECALL_MARKER env var (defaults to /tmp/proactive-recall-done).
-  mid-session-recall uses ENGRAM_RECALL_STATE env var (defaults to /tmp/mid-session-recall-state.json).
-  By setting unique tmp paths, oracle and dispatcher each see a clean slate.
+Not hermetic: session-capture-check.py and mid-session-recall.py run the real
+`engram` found on PATH against the live knowledge store (read queries; the
+store keeps its own access log). They take no env seam for the binary.
 """
 
 import importlib.util
@@ -36,7 +53,9 @@ HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
 DISPATCHER_PATH = HOOKS_DIR / "prompt-dispatcher.py"
 PYTHON = "/Users/cevin/.pyenv/versions/3.11.14/bin/python3"
 
-# The 8 hooks in registration order.
+# The oracle's hooks, in order (see the module docstring for how this list
+# differs from the dispatcher's own). proactive-recall.py is left out on purpose:
+# `_env_for_state` makes the dispatcher skip it too.
 HOOK_PATHS: list[str] = [
     "/Users/cevin/src/engram/.base/hooks/active-hook.py",
     "/Users/cevin/src/engram/.base/hooks/backlog-hook.py",
@@ -44,7 +63,6 @@ HOOK_PATHS: list[str] = [
     "/Users/cevin/src/engram/.base/hooks/psmm-injector.py",
     "/Users/cevin/src/engram/.base/hooks/base-operator.py",
     "/Users/cevin/.claude/hooks/session-capture-check.py",
-    "/Users/cevin/.claude/hooks/proactive-recall.py",
     "/Users/cevin/.claude/hooks/mid-session-recall.py",
 ]
 
@@ -87,10 +105,22 @@ def _delete_if_exists(*paths: Path) -> None:
 
 
 def _env_for_state(marker: Path, state: Path) -> dict[str, str]:
-    """Return env overrides pointing hooks at test-unique state paths."""
+    """Return env overrides pointing hooks at test-unique state paths.
+
+    CT_CI_WATCH_DISABLE turns ci-watch-inject.py (the dispatcher's last hook)
+    into a no-op: under the real HOME it would print and then DELETE the
+    user's pending CI-failure markers in `~/.claude/ci-watch/failures/`.
+
+    CT_PROMPT_DISPATCHER_SKIP keeps the dispatcher off proactive-recall.py,
+    which HOOK_PATHS below leaves out for the oracle as well: that hook has no
+    seam for its marker and creates the live `/tmp/proactive-recall-done`
+    whenever the file is absent.
+    """
     env = os.environ.copy()
     env["ENGRAM_RECALL_MARKER"] = str(marker)
     env["ENGRAM_RECALL_STATE"] = str(state)
+    env["CT_CI_WATCH_DISABLE"] = "1"
+    env["CT_PROMPT_DISPATCHER_SKIP"] = "proactive-recall.py"
     return env
 
 
@@ -110,7 +140,7 @@ def _normalize_engram_relevance(output: bytes) -> bytes:
 
 
 def _oracle_bytes(payload: str, env: dict[str, str]) -> bytes:
-    """Run all 8 hooks as separate subprocesses in order; concatenate stdouts."""
+    """Run every HOOK_PATHS entry as its own subprocess, in order; concatenate stdouts."""
     payload_bytes = payload.encode("utf-8")
     chunks: list[bytes] = []
     for hook_path in HOOK_PATHS:
@@ -183,7 +213,7 @@ class TestByteIdenticalParity:
         )
 
     def test_parity_first_prompt(self):
-        """First prompt: proactive-recall fires (marker absent), mid-session silent."""
+        """First prompt: the marker is absent, so mid-session-recall stays silent."""
         uid = f"parity-first-{uuid.uuid4().hex[:8]}"
         baseline, dispatcher = self._run_parity_case(
             _BASE_PAYLOAD,
@@ -197,7 +227,7 @@ class TestByteIdenticalParity:
         )
 
     def test_parity_non_first_prompt(self):
-        """Non-first prompt: marker present → proactive silent, mid-session may fire."""
+        """Non-first prompt: the marker is present, so mid-session-recall may fire."""
         uid = f"parity-nonfirst-{uuid.uuid4().hex[:8]}"
         baseline, dispatcher = self._run_parity_case(
             _BASE_PAYLOAD,
@@ -263,6 +293,53 @@ class TestByteIdenticalParity:
             f"  baseline  ({len(baseline)} bytes): {baseline[:400]!r}\n"
             f"  dispatcher({len(dispatcher)} bytes): {dispatcher[:400]!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# The helper env keeps a dispatch away from pending CI-failure markers
+# ---------------------------------------------------------------------------
+
+class TestCiFailureMarkersAreLeftAlone:
+    """ci-watch-inject.py prints a pending marker once and then deletes it. A test
+    dispatch must never do that to the user's markers. Everything here lives under
+    a temp HOME; the real `~/.claude/ci-watch/` is never read or written."""
+
+    def _dispatch_only_the_ci_injector(self, home: Path, env: dict[str, str]) -> bytes:
+        others = [
+            Path(hook).name
+            for hook in _load_dispatcher_module().HOOK_PATHS
+            if Path(hook).name != "ci-watch-inject.py"
+        ]
+        # The injector also reads a fallback dir under the temp root: give it an empty one.
+        temp_root = home / "tmp"
+        temp_root.mkdir(exist_ok=True)
+        env["HOME"] = str(home)
+        env["TMPDIR"] = str(temp_root)
+        env["CT_PROMPT_DISPATCHER_SKIP"] = ",".join(others)
+        return _dispatcher_bytes(_BASE_PAYLOAD, env)
+
+    def test_dispatch_with_the_helper_env_leaves_a_pending_marker_in_place(self, tmp_path):
+        home = tmp_path / "home"
+        failures = home / ".claude" / "ci-watch" / "failures"
+        failures.mkdir(parents=True)
+        pending = failures / "1.json"
+        marker_text = json.dumps({"repo": "o/n", "branch": "feat/x", "failed_jobs": ["unit"]})
+        pending.write_text(marker_text)
+
+        helper_env = _env_for_state(tmp_path / "marker", tmp_path / "state.json")
+        output = self._dispatch_only_the_ci_injector(home, helper_env)
+
+        assert pending.read_text() == marker_text
+        assert b"CI FAILED" not in output
+
+        # Control: the same dispatch without the helper's switch reaches the
+        # injector under this HOME and consumes the marker.
+        unprotected_env = _env_for_state(tmp_path / "marker", tmp_path / "state.json")
+        del unprotected_env["CT_CI_WATCH_DISABLE"]
+        output = self._dispatch_only_the_ci_injector(home, unprotected_env)
+
+        assert b"CI FAILED" in output
+        assert not pending.exists()
 
 
 # ---------------------------------------------------------------------------
