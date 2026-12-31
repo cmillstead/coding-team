@@ -74,7 +74,7 @@ def _interp(preferred: Path) -> str:
 # original interpreter/path of every check is preserved exactly.
 def _checks() -> list[tuple[list[str], int]]:
     return [
-        # 1. hook-health-check.py — structural hook health + metrics analysis.
+        # 1. hook-health-check.py — structural hook health.
         ([sys.executable, str(CLAUDE_HOOKS / "hook-health-check.py")], 15),
         # 2. ci-orphan-detector.sh — bash: orphan PRs + stale branches.
         (["bash", str(CLAUDE_HOOKS / "ci-orphan-detector.sh")], 30),

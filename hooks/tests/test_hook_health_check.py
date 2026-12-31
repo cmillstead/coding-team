@@ -27,16 +27,6 @@ def hhc():
     return load_module()
 
 
-def _local_gh_printing(tmp_path: Path, stdout: str) -> Path:
-    """Make an executable `gh` that prints `stdout`; return its dir (to put first on PATH)."""
-    bin_dir = tmp_path / "local-bin"
-    bin_dir.mkdir()
-    gh = bin_dir / "gh"
-    gh.write_text(f"#!/bin/bash\necho '{stdout}'\nexit 0\n")
-    gh.chmod(0o755)
-    return bin_dir
-
-
 def _path_with_first(directory: Path) -> str:
     """A PATH value with `directory` first.
 
@@ -1112,386 +1102,119 @@ class TestCheckAlwaysLoadedSurface:
         assert "incomplete" in text.lower()
 
 
-class TestCheckMetrics:
-    """Tests for the merged metrics analysis functionality."""
-
-    def test_no_metrics_returns_empty_list(self, hhc, tmp_path):
-        """When metrics directory does not exist, check_metrics returns []."""
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = tmp_path / "nonexistent"
-        try:
-            result = hhc.check_metrics()
-            assert result == []
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_empty_metrics_returns_empty_list(self, hhc, tmp_path):
-        """When metrics directory has no JSONL files, check_metrics returns []."""
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        try:
-            result = hhc.check_metrics()
-            assert result == []
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_anomalies_detected(self, hhc, tmp_path):
-        """Sessions with high edit:read ratio produce anomaly output."""
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-        session_id = "past-session-1"
-        records = []
-        for _ in range(10):
-            records.append({"tool": "Edit", "session": session_id})
-        for _ in range(2):
-            records.append({"tool": "Read", "session": session_id})
-        log_file = metrics_dir / "tool-usage-2026-03-26.jsonl"
-        with open(log_file, "w") as f:
-            for record in records:
-                f.write(json.dumps(record) + "\n")
-
-        original_dir = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        original_env = os.environ.get("CLAUDE_SESSION_ID")
-        os.environ["CLAUDE_SESSION_ID"] = "current-session"
-        try:
-            result = hhc.check_metrics()
-            assert len(result) > 0
-            combined = "\n".join(result)
-            assert "edit" in combined.lower() or "anomal" in combined.lower()
-        finally:
-            hhc.METRICS_DIR = original_dir
-            if original_env is None:
-                os.environ.pop("CLAUDE_SESSION_ID", None)
-            else:
-                os.environ["CLAUDE_SESSION_ID"] = original_env
-
-    def test_analyze_session_high_agent_ratio(self, hhc):
-        """Agent calls >40% of total triggers consolidation advisory."""
-        records = [{"tool": "Agent", "session": "s1"}] * 50
-        records += [{"tool": "Read", "session": "s1"}] * 20
-        anomalies = hhc.analyze_session(records, "s1")
-        matching = [a for a in anomalies if "agent dispatch ratio" in a.lower()]
-        assert len(matching) == 1
-        assert "consolidating worker prompts" in matching[0].lower()
-
-    def test_analyze_session_low_agent_ratio_no_anomaly(self, hhc):
-        """Agent calls <=40% should not trigger the anomaly."""
-        records = [{"tool": "Agent", "session": "s1"}] * 10
-        records += [{"tool": "Read", "session": "s1"}] * 30
-        anomalies = hhc.analyze_session(records, "s1")
-        matching = [a for a in anomalies if "agent dispatch ratio" in a.lower()]
-        assert len(matching) == 0
-
-    def test_summarize_sessions_basic(self, hhc):
-        """summarize_sessions returns formatted lines with tool breakdown."""
-        sessions = {
-            "session-abc": (
-                [{"tool": "Agent", "session": "session-abc"}] * 32
-                + [{"tool": "Read", "session": "session-abc"}] * 28
-                + [{"tool": "Edit", "session": "session-abc"}] * 22
-                + [{"tool": "Bash", "session": "session-abc"}] * 18
-                + [{"tool": "Grep", "session": "session-abc"}] * 15
-            ),
-        }
-        summaries = hhc.summarize_sessions(sessions, "current-session")
-        assert len(summaries) == 1
-        line = summaries[0]
-        assert "session-abc" in line
-        assert "115 calls" in line
-        assert "Agent:32" in line
-
-    def test_summarize_sessions_skills_included(self, hhc):
-        """Skill tool calls with skill field appear in summary."""
-        records = [{"tool": "Read", "session": "s1"}] * 10
-        records.append({"tool": "Skill", "session": "s1", "skill": "coding-team"})
-        records.append({"tool": "Skill", "session": "s1", "skill": "scan-code"})
-        sessions = {"s1": records}
-        summaries = hhc.summarize_sessions(sessions, "current-session")
-        assert len(summaries) == 1
-        assert "skills:" in summaries[0]
-        assert "coding-team" in summaries[0]
-
-    def test_summarize_sessions_current_excluded(self, hhc):
-        """Current session is excluded from summaries."""
-        sessions = {
-            "current": [{"tool": "Read", "session": "current"}] * 10,
-            "past": [{"tool": "Read", "session": "past"}] * 10,
-        }
-        summaries = hhc.summarize_sessions(sessions, "current")
-        assert len(summaries) == 1
-        assert "past" in summaries[0]
-
-    def test_aggregate_by_branch_groups_correctly(self, hhc):
-        """Records with branch fields grouped; branches with 2+ sessions included."""
-        records = [
-            {"tool": "Read", "session": "s1", "branch": "feat/login"},
-            {"tool": "Edit", "session": "s1", "branch": "feat/login"},
-            {"tool": "Read", "session": "s2", "branch": "feat/login"},
-            {"tool": "Bash", "session": "s2", "branch": "feat/login"},
-            {"tool": "Bash", "session": "s2", "branch": "feat/login"},
-        ]
-        result = hhc.aggregate_by_branch(records)
-        assert "feat/login" in result
-        info = result["feat/login"]
-        assert info["total_calls"] == 5
-        assert info["session_count"] == 2
-
-    def test_aggregate_by_branch_single_session_excluded(self, hhc):
-        """Branches with only 1 session are excluded."""
-        records = [
-            {"tool": "Read", "session": "s1", "branch": "feat/solo"},
-            {"tool": "Edit", "session": "s1", "branch": "feat/solo"},
-        ]
-        result = hhc.aggregate_by_branch(records)
-        assert result == {}
-
-    def test_format_branch_summary_empty(self, hhc):
-        """Empty branch data returns empty string."""
-        assert hhc.format_branch_summary({}) == ""
-
-    def test_format_branch_summary_populated(self, hhc):
-        """Populated branch data returns formatted output."""
-        branch_data = {
-            "feat/login": {
-                "total_calls": 45,
-                "session_count": 3,
-                "top_tools": [("Read", 20), ("Edit", 15), ("Bash", 10)],
-                "sessions": ["s1", "s2", "s3"],
-            }
-        }
-        output = hhc.format_branch_summary(branch_data)
-        assert "Branch cost summary:" in output
-        assert "feat/login" in output
-        assert "45 calls" in output
-
-    def test_get_pr_throughput_returns_none_or_string(self, hhc, tmp_path):
-        """get_pr_throughput formats gh's PR list and caches it under METRICS_DIR.
-
-        Hermetic: METRICS_DIR is a temp dir (the module froze the real one from
-        HOME at import) and `gh` is a local script first on PATH, so the test
-        neither calls GitHub nor writes the real `.pr-throughput-cache.json`.
-        """
-        metrics_dir = tmp_path / "metrics"
-        bin_dir = _local_gh_printing(tmp_path, '[{"number": 1, "state": "OPEN"}]')
-        hhc.METRICS_DIR = metrics_dir
-        original_path = os.environ.get("PATH")
-        os.environ["PATH"] = _path_with_first(bin_dir)
-        try:
-            result = hhc.get_pr_throughput()
-        finally:
-            _restore_path(original_path)
-
-        assert result == "PR throughput: 1 open, 0 merged (last 7d)"
-        cached = json.loads((metrics_dir / ".pr-throughput-cache.json").read_text())
-        assert cached["value"] == result
-
-    def test_skill_failure_rates_no_dir(self, hhc, tmp_path):
-        """Missing metrics directory returns None."""
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = tmp_path / "nonexistent"
-        try:
-            result = hhc.get_skill_failure_rates()
-            assert result is None
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_skill_failure_rates_computed(self, hhc, tmp_path):
-        """Skills with >10% failure rate are surfaced."""
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-        lines = []
-        for _ in range(8):
-            lines.append(json.dumps({"skill": "coding-team", "status": "success"}))
-        for _ in range(2):
-            lines.append(json.dumps({"skill": "coding-team", "status": "error"}))
-        (metrics_dir / "agent-quality-2026-03-26.jsonl").write_text(
-            "\n".join(lines) + "\n"
-        )
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        try:
-            result = hhc.get_skill_failure_rates()
-            assert result is not None
-            assert "Skill failure rates:" in result
-            assert "coding-team" in result
-            assert "20%" in result
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_stale_metrics_files_filtered_out(self, hhc, tmp_path):
-        """Files older than METRICS_STALENESS_DAYS are ignored by load_recent_metrics.
-
-        The deployed hook-health-check.py adds an mtime staleness filter:
-        files modified more than METRICS_STALENESS_DAYS ago are skipped so
-        ancient session data does not pollute the anomaly report.
-        """
-        import os
-        import time
-
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-
-        session_id = "old-session"
-        records = [{"tool": "Edit", "session": session_id}] * 12
-        stale_file = metrics_dir / "tool-usage-old.jsonl"
-        with open(stale_file, "w") as f:
-            for r in records:
-                f.write(json.dumps(r) + "\n")
-
-        # Set mtime to 30 days ago — well beyond the 7-day staleness threshold
-        old_mtime = time.time() - 30 * 86400
-        os.utime(stale_file, (old_mtime, old_mtime))
-
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        try:
-            result = hhc.load_recent_metrics()
-            assert result == [], (
-                "stale metrics files (>7 days) must be filtered by mtime staleness check"
-            )
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_fresh_metrics_files_not_filtered(self, hhc, tmp_path):
-        """Files within METRICS_STALENESS_DAYS are included by load_recent_metrics."""
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-
-        session_id = "fresh-session"
-        records = [{"tool": "Edit", "session": session_id}] * 5
-        fresh_file = metrics_dir / "tool-usage-fresh.jsonl"
-        with open(fresh_file, "w") as f:
-            for r in records:
-                f.write(json.dumps(r) + "\n")
-        # mtime is current (just written), so it's within the 7-day window
-
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        try:
-            result = hhc.load_recent_metrics()
-            assert len(result) == 5, (
-                "fresh metrics files must be included by load_recent_metrics"
-            )
-        finally:
-            hhc.METRICS_DIR = original
-
-
-class TestPrThroughputCache:
-    def test_fresh_cache_skips_gh(self, tmp_path):
-        """A cache file < 1h old must be returned without calling gh."""
-        import time
-
-        # Create a gh stub that writes a sentinel file when invoked
-        sentinel = tmp_path / "gh_was_called"
-        gh_stub = tmp_path / "gh"
-        gh_stub.write_text(
-            f"#!/bin/bash\ntouch '{sentinel}'\necho '[]'\nexit 0\n"
-        )
-        gh_stub.chmod(0o755)
-
-        # Prepend stub dir to PATH so it shadows real gh
-        original_path = os.environ.get("PATH")
-        os.environ["PATH"] = _path_with_first(tmp_path)
-        try:
-            # Set up a fresh cache file (< 1h old) with a known payload
-            cache_dir = tmp_path / "metrics"
-            cache_dir.mkdir()
-            cache_file = cache_dir / ".pr-throughput-cache.json"
-            expected_value = "PR throughput: 2 open, 3 merged (last 7d)"
-            cache_file.write_text(
-                json.dumps({"value": expected_value, "ts": time.time()})
-            )
-
-            # Load the module and point its cache path at our temp dir
-            hhc = load_module()
-            hhc.METRICS_DIR = cache_dir
-
-            result = hhc.get_pr_throughput()
-
-            # The cached value must be returned
-            assert result == expected_value, f"Expected cached value, got: {result!r}"
-            # gh must NOT have been called
-            assert not sentinel.exists(), (
-                "gh stub was invoked — get_pr_throughput() did not use the cache"
-            )
-        finally:
-            _restore_path(original_path)
-
-
 class TestIntegration:
-    def test_no_output_when_hooks_healthy(self, hermetic_home, tmp_path):
-        """Full hook produces no output when all hooks are healthy.
-
-        Runs under a temp HOME (the real hooks through its symlink) with one
-        metrics record and a local `gh` first on PATH, so the run reaches the PR
-        throughput cache write and that write lands under the temp HOME, never
-        in the real `~/.claude/metrics/`.
-        """
-        metrics_dir = hermetic_home / ".claude" / "metrics"
-        metrics_dir.mkdir()
-        (metrics_dir / "tool-usage-2026-12-31.jsonl").write_text(
-            json.dumps({"tool": "Read", "session": "another-session"}) + "\n"
-        )
-        bin_dir = _local_gh_printing(tmp_path, '[{"number": 1, "state": "OPEN"}]')
-        result = subprocess.run(
+    @staticmethod
+    def _run_hook_under(home: Path) -> subprocess.CompletedProcess:
+        """Run the hook as Claude Code does, with `home` as HOME."""
+        return subprocess.run(
             [sys.executable, str(HOOKS_DIR / "hook-health-check.py")],
             input="{}",
             capture_output=True,
             text=True,
             timeout=60,
-            env={
-                **os.environ,
-                "HOME": str(hermetic_home),
-                "PATH": _path_with_first(bin_dir),
-            },
+            env={**os.environ, "HOME": str(home)},
         )
+
+    @staticmethod
+    def _empty_hooks_dir(tmp_path: Path) -> tuple[Path, Path]:
+        """A temp HOME with an empty `.claude/hooks`; returns (home, hooks dir)."""
+        home = tmp_path / "planted-home"
+        hooks_dir = home / ".claude" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        return home, hooks_dir
+
+    def test_no_output_when_hooks_healthy(self, hermetic_home):
+        """The real hooks under a temp HOME: silence, or plain-text sections.
+
+        The hooks are the real ones (through the temp HOME's symlink), so what
+        is printed depends on this checkout: nothing when every check is
+        clean, otherwise one or more of the sections below. Whatever comes out
+        is plain text, never the decision JSON.
+        """
+        result = self._run_hook_under(hermetic_home)
         assert result.returncode == 0, result.stderr
-        cached = json.loads((metrics_dir / ".pr-throughput-cache.json").read_text())
-        assert cached["value"] == "PR throughput: 1 open, 0 merged (last 7d)"
-        # If all hooks in ~/.claude/hooks/ are healthy, output should be empty.
-        # If some are unhealthy or MCP servers unavailable, verify valid JSON.
         if result.stdout.strip():
-            parsed = json.loads(result.stdout)
-            assert parsed["decision"] == "allow"
-            reason_lower = parsed["reason"].lower()
+            with pytest.raises(json.JSONDecodeError):
+                json.loads(result.stdout)
+            output_lower = result.stdout.lower()
             assert (
-                "unhealthy" in reason_lower
-                or "mcp" in reason_lower
-                or "instruction file" in reason_lower
-                or "always-loaded" in reason_lower
-                or "session cost" in reason_lower
-                or "anomal" in reason_lower
+                "unhealthy" in output_lower
+                or "mcp" in output_lower
+                or "instruction file" in output_lower
+                or "always-loaded" in output_lower
+                or "skill symlink" in output_lower
             )
-        else:
-            assert result.stdout.strip() == ""
+
+    def test_unhealthy_hooks_are_listed_in_plain_text(self, tmp_path):
+        """A hook that exits 3 and one that raises are both listed, as plain text."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        (hooks_dir / "raises.py").write_text('raise RuntimeError("boom")\n')
+        (hooks_dir / "fine.py").write_text("import sys\nsys.exit(0)\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(
+            "Hook health check: 2 unhealthy hook(s) detected.\n"
+        ), result.stdout
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(result.stdout)
+        lines = result.stdout.splitlines()
+        assert "  - exits3.py: exit code 3: no stderr" in lines
+        assert [line for line in lines if line.startswith("  - raises.py: stderr: Traceback")]
+        assert not [line for line in lines if line.startswith("  - fine.py:")]
+
+    def test_no_unhealthy_section_when_planted_hooks_are_healthy(self, tmp_path):
+        """With only healthy hooks in the hooks dir, no unhealthy list is printed."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "fine.py").write_text("import sys\nsys.exit(0)\n")
+        (hooks_dir / "fine.sh").write_text("#!/bin/bash\nexit 0\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert "Hook health check:" not in result.stdout
+        assert "unhealthy" not in result.stdout
+        if result.stdout.strip():
+            with pytest.raises(json.JSONDecodeError):
+                json.loads(result.stdout)
+
+    @pytest.mark.parametrize("link_name", ["gone.py", "gone.sh"])
+    def test_dangling_symlink_is_named_as_one(self, tmp_path, link_name):
+        """A link whose target is gone gets one line saying so, not a run failure."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / link_name).symlink_to(tmp_path / "deleted-hook-source")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(
+            "Hook health check: 1 unhealthy hook(s) detected.\n"
+        ), result.stdout
+        entries = [line for line in result.stdout.splitlines() if link_name in line]
+        assert entries == [f"  - {link_name}: dangling symlink, run scripts/deploy.sh"]
+        assert "exit code 2" not in result.stdout
+        assert "bash syntax error" not in result.stdout
 
     def test_main_emits_surface_warning_in_reason(self, tmp_path, capsys):
-        """main() folds the surface warning into its advisory reason.
+        """main() folds the surface warning into its plain-text output.
 
-        This is the ONLY guard on Steps 2 and 4 of this task — NOT Step 3,
-        whose early-return conjunct is verified by inspection only, for the
-        reason Step 7 sets out. It must fail if the
-        `if surface_warnings:` block is deleted, so it asserts on the reason
-        TEXT, not merely on decision == "allow" — main()'s sole output path is
-        allow_with_reason() (hook-health-check.py:779), so "allow" is true by
-        construction and asserting it guards nothing.
+        It must fail if the `if surface_warnings:` block is deleted, so it
+        asserts on the printed TEXT.
 
         HOME is pointed at a real temp tree so the SURFACE is a number this
         test controls rather than whatever this machine happens to deploy. The
         fake ~/.claude/hooks/ is created but left EMPTY, which satisfies
-        main()'s HOOKS_DIR.is_dir() guard (:688-689) while making the hook
-        fan-out a no-op — no subprocess probes, no gh call, no metrics I/O.
-        Real filesystem, real env var, no mocks.
+        main()'s HOOKS_DIR.is_dir() guard while making the hook fan-out a
+        no-op — no subprocess probes. Real filesystem, real env var, no mocks.
 
         The HOME swap does NOT isolate the whole run, and this test does not
         need it to. Two checks stay bound to the real machine:
         check_instruction_file_lengths() is rooted at Path(__file__).parent.
         parent and walks the real repo, and check_mcp_health() does a real
-        shutil.which() under an unswapped PATH. Both only ADD to the reason
-        string, so neither can mask the assertions below — but do not read
+        shutil.which() under an unswapped PATH. Both only ADD to the output,
+        so neither can mask the assertions below — but do not read
         this test as a hermetic main(). It is not one.
         """
         fake_home = tmp_path / "home"
@@ -1509,8 +1232,8 @@ class TestIntegration:
         original_home = os.environ.get("HOME")
         os.environ["HOME"] = str(fake_home)
         try:
-            # Load AFTER swapping HOME: HOOKS_DIR / SETTINGS_PATH /
-            # METRICS_DIR are module constants resolved at import time.
+            # Load AFTER swapping HOME: HOOKS_DIR and SETTINGS_PATH are
+            # module constants resolved at import time.
             hhc = load_module()
             hhc.main()
             captured = capsys.readouterr()
@@ -1521,8 +1244,7 @@ class TestIntegration:
                 os.environ["HOME"] = original_home
 
         assert captured.out.strip(), "main() produced no advisory output"
-        parsed = json.loads(captured.out)
-        assert parsed["decision"] == "allow"
-        reason = parsed["reason"].lower()
-        assert "always-loaded surface" in reason
-        assert "is 700 lines" in reason
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(captured.out)
+        output = captured.out.lower()
+        assert "always-loaded surface check:\n  - always-loaded surface is 700 lines" in output
