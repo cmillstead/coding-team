@@ -828,8 +828,6 @@ class TestCheckAlwaysLoadedSurface:
         Path.home() reads the HOME environment variable on POSIX, so pointing
         HOME at a real temp tree inside try/finally is real environment
         manipulation against a real filesystem — not monkey-patching, not a mock.
-        Same shape as TestPrThroughputCache::test_fresh_cache_skips_gh above,
-        which swaps PATH the same way.
 
         The tree is sized so the number is unmistakably NOT the repository's:
         400 + 300 = 700, a total no repo-relative root could produce.
@@ -1123,30 +1121,40 @@ class TestIntegration:
         hooks_dir.mkdir(parents=True)
         return home, hooks_dir
 
-    def test_no_output_when_hooks_healthy(self, hermetic_home):
-        """The real hooks under a temp HOME: silence, or plain-text sections.
+    @staticmethod
+    def _unhealthy_entries(stdout: str) -> list[str]:
+        """The entries of the unhealthy list, which must be the first section.
 
-        The hooks are the real ones (through the temp HOME's symlink), so what
-        is printed depends on this checkout: nothing when every check is
-        clean, otherwise one or more of the sections below. Whatever comes out
-        is plain text, never the decision JSON.
+        Split on "\\n" only, so no other line separator can hide a second line.
+        """
+        lines = stdout.split("\n")
+        assert lines[0].startswith("Hook health check: "), stdout
+        assert lines[1] == "These hooks may silently fail to protect you:", stdout
+        entries = []
+        for line in lines[2:]:
+            if not line:
+                break
+            entries.append(line)
+        return entries
+
+    def test_real_hooks_under_temp_home_print_no_unhealthy_list(self, hermetic_home):
+        """The real hooks under a temp HOME: no unhealthy list, no crash, no JSON.
+
+        The hooks are the real ones (through the temp HOME's symlink), so the
+        other sections (MCP, file lengths) depend on this checkout and are not
+        asserted here.
         """
         result = self._run_hook_under(hermetic_home)
+
         assert result.returncode == 0, result.stderr
-        if result.stdout.strip():
-            with pytest.raises(json.JSONDecodeError):
-                json.loads(result.stdout)
-            output_lower = result.stdout.lower()
-            assert (
-                "unhealthy" in output_lower
-                or "mcp" in output_lower
-                or "instruction file" in output_lower
-                or "always-loaded" in output_lower
-                or "skill symlink" in output_lower
-            )
+        assert result.stderr == ""
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(result.stdout)
+        assert not result.stdout.startswith("\n")
+        assert "Hook health check" not in result.stdout
 
     def test_unhealthy_hooks_are_listed_in_plain_text(self, tmp_path):
-        """A hook that exits 3 and one that raises are both listed, as plain text."""
+        """A hook that exits 3 and one that raises get one line each, as plain text."""
         home, hooks_dir = self._empty_hooks_dir(tmp_path)
         (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
         (hooks_dir / "raises.py").write_text('raise RuntimeError("boom")\n')
@@ -1160,16 +1168,221 @@ class TestIntegration:
         ), result.stdout
         with pytest.raises(json.JSONDecodeError):
             json.loads(result.stdout)
-        lines = result.stdout.splitlines()
-        assert "  - exits3.py: exit code 3: no stderr" in lines
-        assert [line for line in lines if line.startswith("  - raises.py: stderr: Traceback")]
-        assert not [line for line in lines if line.startswith("  - fine.py:")]
+        assert self._unhealthy_entries(result.stdout) == [
+            "  - exits3.py: exit code 3: no stderr",
+            "  - raises.py: stderr: RuntimeError: boom",
+        ]
+
+    def test_stderr_cannot_add_lines_to_the_list(self, tmp_path):
+        """A hook whose stderr spells list lines and a header still gets one line."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        forged = (
+            "boom\n  - git-safety-guard.py: fine\n\n"
+            "Hook health check: 0 unhealthy hook(s) detected.\n\n"
+        )
+        (hooks_dir / "forges.py").write_text(
+            f"import sys\nsys.stderr.write({forged!r})\nsys.exit(3)\n"
+        )
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert self._unhealthy_entries(result.stdout) == [
+            "  - forges.py: exit code 3: Hook health check: 0 unhealthy hook(s) detected."
+        ]
+        lines = result.stdout.split("\n")
+        assert [line for line in lines if line.startswith("Hook health check:")] == [
+            "Hook health check: 1 unhealthy hook(s) detected."
+        ]
+        assert not [line for line in lines if line.startswith("  - git-safety-guard.py")]
+
+    def test_long_stderr_line_is_cut_to_200_characters(self, tmp_path):
+        """The snippet is the last stderr line with runs of whitespace collapsed, cut to 200."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "wordy.py").write_text(
+            "import sys\nsys.stderr.write('first line\\n' + 'ab \\t ' * 100 + '\\n')\nsys.exit(3)\n"
+        )
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert self._unhealthy_entries(result.stdout) == [
+            "  - wordy.py: exit code 3: " + ("ab " * 67)[:200]
+        ]
+
+    def test_newline_in_a_file_name_stays_on_one_line(self, tmp_path):
+        """A hook file whose name has a newline in it is listed on one line."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "odd\n  - git-safety-guard.py: fine\nname.py").write_text(
+            "import sys\nsys.exit(3)\n"
+        )
+        (hooks_dir / "odd\nname.sh").write_text("#!/bin/bash\nif then else fi\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        entries = self._unhealthy_entries(result.stdout)
+        assert len(entries) == 2, result.stdout
+        assert entries[0] == "  - odd - git-safety-guard.py: fine name.py: exit code 3: no stderr"
+        assert entries[1].startswith("  - odd name.sh: bash syntax error: ")
+        assert result.stdout.startswith("Hook health check: 2 unhealthy hook(s) detected.\n")
+
+    def test_entry_behind_an_unsearchable_directory_does_not_hide_the_others(self, tmp_path):
+        """A link into a directory without search permission is one entry, not a crash."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        locked_dir = tmp_path / "locked"
+        locked_dir.mkdir()
+        (locked_dir / "target.py").write_text("import sys\nsys.exit(0)\n")
+        (locked_dir / "target.sh").write_text("#!/bin/bash\nexit 0\n")
+        (hooks_dir / "locked.py").symlink_to(locked_dir / "target.py")
+        (hooks_dir / "locked.sh").symlink_to(locked_dir / "target.sh")
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        os.chmod(locked_dir, 0o000)
+        try:
+            result = self._run_hook_under(home)
+        finally:
+            os.chmod(locked_dir, 0o755)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        entries = self._unhealthy_entries(result.stdout)
+        assert len(entries) == 3, result.stdout
+        assert entries[0] == "  - exits3.py: exit code 3: no stderr"
+        assert entries[1].startswith("  - locked.py: OSError: ")
+        assert entries[2].startswith("  - locked.sh: OSError: ")
+
+    @pytest.mark.parametrize("stream", ["stderr", "stdout"])
+    def test_non_utf8_hook_output_does_not_hide_the_others(self, tmp_path, stream):
+        """A hook that writes a byte that is not UTF-8 is listed, and so is the next one."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "bytes.py").write_text(
+            f"import sys\nsys.{stream}.buffer.write(b'\\xff\\xfe oops')\nsys.exit(3)\n"
+        )
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        entries = self._unhealthy_entries(result.stdout)
+        assert len(entries) == 2, result.stdout
+        assert entries[0].startswith("  - bytes.py: exit code 3: ")
+        assert entries[0].endswith(" oops" if stream == "stderr" else ": no stderr")
+        assert entries[1] == "  - exits3.py: exit code 3: no stderr"
+
+    def test_non_utf8_shell_hook_does_not_hide_the_others(self, tmp_path):
+        """`bash -n` quotes the broken line, bytes included; the list survives it."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "bytes.sh").write_bytes(b"#!/bin/bash\nif then \xff\xfe fi\n")
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        entries = self._unhealthy_entries(result.stdout)
+        assert len(entries) == 2, result.stdout
+        assert entries[0] == "  - exits3.py: exit code 3: no stderr"
+        assert entries[1].startswith("  - bytes.sh: bash syntax error: ")
+
+    def test_looping_skill_symlink_is_reported_and_hooks_are_still_listed(self, tmp_path):
+        """A skill link that points at itself is a broken link, not a crash."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        skills_dir = home / ".claude" / "skills"
+        skills_dir.mkdir()
+        (skills_dir / "loop").symlink_to(skills_dir / "loop")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        assert self._unhealthy_entries(result.stdout) == ["  - exits3.py: exit code 3: no stderr"]
+        lines = result.stdout.split("\n")
+        assert "Skill symlink check: 1 broken symlink(s)." in lines
+        assert f"  - Broken symlink: loop -> {skills_dir / 'loop'}" in lines
+
+    def test_skill_link_behind_an_unsearchable_directory_is_reported(self, tmp_path):
+        """A skill link whose target cannot be reached is a broken link, not a crash."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        skills_dir = home / ".claude" / "skills"
+        skills_dir.mkdir()
+        locked_dir = tmp_path / "locked"
+        (locked_dir / "a-skill").mkdir(parents=True)
+        (skills_dir / "a-skill").symlink_to(locked_dir / "a-skill")
+        os.chmod(locked_dir, 0o000)
+        try:
+            result = self._run_hook_under(home)
+        finally:
+            os.chmod(locked_dir, 0o755)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        assert self._unhealthy_entries(result.stdout) == ["  - exits3.py: exit code 3: no stderr"]
+        lines = result.stdout.split("\n")
+        assert "Skill symlink check: 1 broken symlink(s)." in lines
+        assert f"  - Broken symlink: a-skill -> {locked_dir / 'a-skill'}" in lines
+
+    def test_a_crash_is_one_plain_text_line_on_stdout(self, tmp_path):
+        """A crash of the check itself reaches the session as one line, exit 0.
+
+        The crash is forced with a settings.json that is valid JSON but not an
+        object, which main() does not guard against. If that gets guarded,
+        force the crash some other way: this test is about the wrapper.
+        """
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        (home / ".claude" / "settings.json").write_text("[]\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == (
+            "Hook health check crashed: AttributeError: "
+            "'list' object has no attribute 'get'\n"
+        )
+        assert "crashed with" in result.stderr
+
+    def test_a_check_that_raises_for_one_entry_becomes_that_entrys_text(self, hhc, tmp_path):
+        """An exception nobody expected costs one entry, in either loop, not the list."""
+        hooks_dir = tmp_path / "hooks"
+        hooks_dir.mkdir()
+        (hooks_dir / "aaa-explodes.py").write_text("import sys\nsys.exit(0)\n")
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        (hooks_dir / "explodes.sh").write_text("#!/bin/bash\nexit 0\n")
+        (hooks_dir / "zzz-broken.sh").write_text("#!/bin/bash\nif then else fi\n")
+
+        def check(hook_path: Path) -> str | None:
+            if hook_path.stem.endswith("explodes"):
+                raise ValueError("nobody\nexpected this")
+            return hhc.check_hooks_dir_entry(hook_path)
+
+        entries = hhc.unhealthy_hooks_dir_entries(hooks_dir, check=check)
+
+        assert entries[:3] == [
+            "  - aaa-explodes.py: check failed: ValueError",
+            "  - exits3.py: exit code 3: no stderr",
+            "  - explodes.sh: check failed: ValueError",
+        ]
+        assert len(entries) == 4
+        assert entries[3].startswith("  - zzz-broken.sh: bash syntax error: ")
 
     def test_no_unhealthy_section_when_planted_hooks_are_healthy(self, tmp_path):
-        """With only healthy hooks in the hooks dir, no unhealthy list is printed."""
+        """With only healthy hooks in the hooks dir, no unhealthy list is printed.
+
+        One of them is a live symlink to a healthy file, which is what every
+        entry of the deployed hooks dir is.
+        """
         home, hooks_dir = self._empty_hooks_dir(tmp_path)
         (hooks_dir / "fine.py").write_text("import sys\nsys.exit(0)\n")
         (hooks_dir / "fine.sh").write_text("#!/bin/bash\nexit 0\n")
+        sources_dir = tmp_path / "sources"
+        sources_dir.mkdir()
+        (sources_dir / "linked.py").write_text("import sys\nsys.exit(0)\n")
+        (sources_dir / "linked.sh").write_text("#!/bin/bash\nexit 0\n")
+        (hooks_dir / "linked.py").symlink_to(sources_dir / "linked.py")
+        (hooks_dir / "linked.sh").symlink_to(sources_dir / "linked.sh")
 
         result = self._run_hook_under(home)
 
@@ -1180,7 +1393,14 @@ class TestIntegration:
             with pytest.raises(json.JSONDecodeError):
                 json.loads(result.stdout)
 
-    @pytest.mark.parametrize("link_name", ["gone.py", "gone.sh"])
+    @pytest.mark.parametrize("link_name", [
+        "gone.py",
+        "gone.sh",
+        # The three the check never starts are still told apart from a dead link.
+        "hook-health-check.py",
+        "prompt-dispatcher.py",
+        "session-start-dispatcher.py",
+    ])
     def test_dangling_symlink_is_named_as_one(self, tmp_path, link_name):
         """A link whose target is gone gets one line saying so, not a run failure."""
         home, hooks_dir = self._empty_hooks_dir(tmp_path)
@@ -1197,7 +1417,23 @@ class TestIntegration:
         assert "exit code 2" not in result.stdout
         assert "bash syntax error" not in result.stdout
 
-    def test_main_emits_surface_warning_in_reason(self, tmp_path, capsys):
+    @pytest.mark.parametrize("skipped_name", [
+        "hook-health-check.py",
+        "prompt-dispatcher.py",
+        "session-start-dispatcher.py",
+    ])
+    def test_a_dispatcher_that_is_on_disk_is_not_started(self, tmp_path, skipped_name):
+        """The check and the two dispatchers it skips are never run by it."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / skipped_name).write_text("import sys\nsys.exit(3)\n")
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert self._unhealthy_entries(result.stdout) == ["  - exits3.py: exit code 3: no stderr"]
+
+    def test_main_prints_surface_warning_as_plain_text(self, tmp_path, capsys):
         """main() folds the surface warning into its plain-text output.
 
         It must fail if the `if surface_warnings:` block is deleted, so it

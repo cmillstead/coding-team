@@ -22,7 +22,8 @@ SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 TIMEOUT_SECONDS = 5
 
 # What the unhealthy list says for a hooks-dir symlink whose target is gone.
-# scripts/deploy.sh prunes such links.
+# scripts/deploy.sh prunes only the dangling links that point into this repo's
+# hooks dir; a dangling link to anywhere else stays until it is removed by hand.
 DANGLING_SYMLINK_ERROR = "dangling symlink, run scripts/deploy.sh"
 
 # Threshold for the AGGREGATE deployed always-loaded surface. Same 200 as the
@@ -41,26 +42,55 @@ DANGLING_SYMLINK_ERROR = "dangling symlink, run scripts/deploy.sh"
 ALWAYS_LOADED_THRESHOLD = 200
 
 
+# Longest text the session-start output takes from a hook's stderr, from an
+# error message or from a file name.
+SNIPPET_LIMIT = 200
+
+
+def _one_line(text: str) -> str:
+    """`text` as one line: every run of whitespace becomes one space, cut to SNIPPET_LIMIT.
+
+    Everything the unhealthy list prints that a hook or a file name controls
+    goes through here, so neither can start a line of its own in the
+    session-start text. str.split() splits on every character
+    str.splitlines() treats as a line end.
+    """
+    return " ".join(text.split())[:SNIPPET_LIMIT]
+
+
+def _last_stderr_line(stderr: str, when_empty: str) -> str:
+    """The last non-empty line of a hook's stderr, as one line; `when_empty` if there is none.
+
+    The last line, not the first: a traceback ends with the exception and
+    starts with a header that says nothing.
+    """
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return _one_line(lines[-1]) if lines else when_empty
+
+
 def check_hook(hook_path: Path) -> str | None:
     """Run a hook with empty JSON input and check for crashes.
 
-    Returns an error message string if the hook is unhealthy, None if OK.
+    Returns an error message string (one line) if the hook is unhealthy, None if OK.
     """
     try:
+        # errors="replace": a hook that writes a byte that is not UTF-8 is
+        # still reported, instead of ending the whole check with a decode error.
         result = subprocess.run(
             [sys.executable, str(hook_path)],
             input='{}',
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=TIMEOUT_SECONDS,
         )
         # Exit code 0 or 1 are both acceptable (hook may reject empty input)
         # Exit code 2+ or stderr with "Error"/"Traceback" indicates a problem
         if result.returncode > 1:
-            stderr_snippet = result.stderr.strip()[:200] if result.stderr else "no stderr"
+            stderr_snippet = _last_stderr_line(result.stderr, "no stderr")
             return f"exit code {result.returncode}: {stderr_snippet}"
         if result.stderr and ("Traceback" in result.stderr or "SyntaxError" in result.stderr):
-            stderr_snippet = result.stderr.strip()[:200]
+            stderr_snippet = _last_stderr_line(result.stderr, "no stderr")
             return f"stderr: {stderr_snippet}"
         return None
     except subprocess.TimeoutExpired:
@@ -68,23 +98,24 @@ def check_hook(hook_path: Path) -> str | None:
     except FileNotFoundError:
         return "python3 not found"
     except OSError as e:
-        return f"OSError: {e}"
+        return _one_line(f"OSError: {e}")
 
 
 def check_sh_hook(hook_path: Path) -> str | None:
     """Run bash -n on a shell hook to check for syntax errors.
 
-    Returns an error message string if the hook is unhealthy, None if OK.
+    Returns an error message string (one line) if the hook is unhealthy, None if OK.
     """
     try:
         result = subprocess.run(
             ["bash", "-n", str(hook_path)],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=TIMEOUT_SECONDS,
         )
         if result.returncode != 0:
-            stderr_snippet = result.stderr.strip()[:200] if result.stderr else "syntax error"
+            stderr_snippet = _last_stderr_line(result.stderr, "syntax error")
             return f"bash syntax error: {stderr_snippet}"
         return None
     except subprocess.TimeoutExpired:
@@ -92,7 +123,7 @@ def check_sh_hook(hook_path: Path) -> str | None:
     except FileNotFoundError:
         return "bash not found"
     except OSError as e:
-        return f"OSError: {e}"
+        return _one_line(f"OSError: {e}")
 
 
 def get_external_hook_paths() -> list[Path]:
@@ -552,58 +583,92 @@ def check_skill_symlinks() -> list[str]:
         return []
     broken = []
     for entry in sorted(skills_dir.iterdir()):
-        if entry.is_symlink() and not entry.resolve().exists():
-            broken.append(f"Broken symlink: {entry.name} -> {os.readlink(entry)}")
+        # exists(), not resolve(): resolve() raises RuntimeError on a link
+        # that loops, and exists() answers False for it.
+        try:
+            is_broken = entry.is_symlink() and not entry.exists()
+        except OSError:
+            # The target cannot even be looked at (a directory on the way to
+            # it has no search permission): a link the session cannot use.
+            is_broken = True
+        if is_broken:
+            broken.append(f"Broken symlink: {entry.name} -> {_link_target(entry)}")
     return broken
+
+
+def _link_target(link: Path) -> str:
+    """Where a symlink points, or a placeholder when that cannot be read."""
+    try:
+        return os.readlink(link)
+    except OSError:
+        return "(unreadable link)"
+
+
+# Dispatchers fan out to other hooks (each owns its own subprocess +
+# timeout), so probing them here either recurses (hook-health-check) or
+# times out spuriously (session-start-dispatcher spawns all five checks,
+# blowing the 5s structural-probe budget). Their constituents are probed
+# individually, so skipping the dispatchers loses no coverage.
+SKIP_PROBE_NAMES = frozenset({
+    "hook-health-check.py",
+    "session-start-dispatcher.py",
+    "prompt-dispatcher.py",
+})
 
 
 def check_hooks_dir_entry(hook_path: Path) -> str | None:
     """Check one *.py or *.sh entry of the hooks dir.
 
-    Returns an error message string if the entry is unhealthy, None if OK.
-    A symlink whose target is gone (a deleted hook whose link has not been
-    pruned yet) is named as that, instead of being run and reported as the
-    interpreter's "no such file" failure.
+    Returns an error message string (one line) if the entry is unhealthy,
+    None if OK. A symlink whose target is gone (a deleted hook whose link has
+    not been pruned yet) is named as that, instead of being run and reported
+    as the interpreter's "no such file" failure. That test comes before the
+    skip list, so a dangling dispatcher link is reported too.
     """
-    if hook_path.is_symlink() and not hook_path.exists():
-        return DANGLING_SYMLINK_ERROR
+    try:
+        if hook_path.is_symlink() and not hook_path.exists():
+            return DANGLING_SYMLINK_ERROR
+    except OSError as error:
+        # exists() raises (PermissionError) when a directory on the way to the
+        # target has no search permission.
+        return _one_line(f"OSError: {error}")
+    if hook_path.name in SKIP_PROBE_NAMES:
+        return None
     if hook_path.suffix == ".sh":
         return check_sh_hook(hook_path)
     return check_hook(hook_path)
+
+
+def unhealthy_hooks_dir_entries(hooks_dir: Path, check=check_hooks_dir_entry) -> list[str]:
+    """One list line per unhealthy *.py or *.sh entry of `hooks_dir`, *.py first.
+
+    `check` returns the error text for one entry, or None. Whatever it raises
+    becomes that entry's text and the loop goes on: one bad entry must never
+    cost the report of the others.
+    """
+    entries = []
+    for pattern in ("*.py", "*.sh"):
+        for hook_path in sorted(hooks_dir.glob(pattern)):
+            try:
+                error = check(hook_path)
+            except Exception as failure:  # noqa: BLE001 — any failure is this entry's, not the list's
+                error = f"check failed: {type(failure).__name__}"
+            if error:
+                entries.append(f"  - {_one_line(hook_path.name)}: {error}")
+    return entries
 
 
 def main():
     if not HOOKS_DIR.is_dir():
         return
 
-    unhealthy = []
-    # Dispatchers fan out to other hooks (each owns its own subprocess +
-    # timeout), so probing them here either recurses (hook-health-check) or
-    # times out spuriously (session-start-dispatcher spawns all five checks,
-    # blowing the 5s structural-probe budget). Their constituents are probed
-    # individually, so skipping the dispatchers loses no coverage.
-    _SKIP_PROBE = {
-        "hook-health-check.py",
-        "session-start-dispatcher.py",
-        "prompt-dispatcher.py",
-    }
-    for hook_path in sorted(HOOKS_DIR.glob("*.py")):
-        if hook_path.name in _SKIP_PROBE:
-            continue
-        error = check_hooks_dir_entry(hook_path)
-        if error:
-            unhealthy.append(f"  - {hook_path.name}: {error}")
-
-    for hook_path in sorted(HOOKS_DIR.glob("*.sh")):
-        error = check_hooks_dir_entry(hook_path)
-        if error:
-            unhealthy.append(f"  - {hook_path.name}: {error}")
+    unhealthy = unhealthy_hooks_dir_entries(HOOKS_DIR)
 
     # Check external hooks registered in settings.json
     for ext_path in get_external_hook_paths():
         error = check_external_hook(ext_path)
         if error:
-            unhealthy.append(f"  - [external] {ext_path}: {error}")
+            unhealthy.append(f"  - [external] {_one_line(str(ext_path))}: {error}")
 
     # Check MCP server availability (advisory warnings, not blockers)
     mcp_issues = check_mcp_health()
@@ -665,5 +730,8 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:  # noqa: BLE001 — advisory hook: fail open, never break the session
+        # One line on stdout as well: the dispatcher drops the stderr of a
+        # check that exits 0, and a crash nobody sees reads as "all healthy".
+        print(_one_line(f"Hook health check crashed: {type(exc).__name__}: {exc}"))
         print(f"hook-health-check.py: crashed with {exc!r} — advisory hook, continuing", file=sys.stderr)
     sys.exit(0)

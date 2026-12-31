@@ -190,8 +190,8 @@ PROMPT_GUARD_BLOCK_MARKER="BLOCKED: /paul:apply requires a fresh Codex plan-revi
 # What `rtk hook claude` puts in front of a Bash command it rewrites.
 RTK_REWRITE_PREFIX="rtk "
 # Line hook-health-check.py prints above its list of unhealthy hooks, and the
-# shape of one list entry (group 1 is the hook name). Plan Task 6 changes the
-# health check's output: update both with it.
+# shape of one list entry (group 1 is the hook name). Each entry is one line.
+# If the health check's wording changes, update both with it.
 UNHEALTHY_MARKER="unhealthy hook(s) detected"
 UNHEALTHY_ENTRY_RE='\s*-\s+(?:\[external\]\s+)?([^:]+):'
 # A dispatcher's own stderr notes about a handler it could not run cleanly.

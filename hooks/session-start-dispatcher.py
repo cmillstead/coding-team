@@ -30,9 +30,9 @@ Per-check isolation contract (the #1 consolidation risk):
 Output contract (SessionStart = PLAIN TEXT, never the decision JSON):
   SessionStart hooks must emit PLAIN TEXT to stdout, NOT the PreToolUse
   {"decision":"allow","reason":...} protocol. Emitting that JSON makes Claude
-  Code report "SessionStart:startup hook error". Two of the legacy checks
-  (hook-health-check.py, ci-orphan-detector.sh) currently emit that malformed
-  envelope, and weekly-synthesis-check.py emits {"result":"allow","message":...}.
+  Code report "SessionStart:startup hook error". One legacy check
+  (ci-orphan-detector.sh) still emits that malformed envelope, and
+  weekly-synthesis-check.py emits {"result":"allow","message":...}.
   This dispatcher UNWRAPS any such legacy envelope to its plain-text payload, so
   every check's surfaced content is preserved while the malformed-protocol error
   is eliminated. Non-envelope plain-text output is passed through verbatim.
