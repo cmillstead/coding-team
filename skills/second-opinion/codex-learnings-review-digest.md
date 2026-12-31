@@ -35,6 +35,9 @@ For every call site a plan calls "production" / "a production path" / "the produ
 
 ## C — Code checks
 
+### C1
+Classify every path-shaped field into three tiers and validate accordingly: **(1) Identifier** (`repo` accepting `"engram"` OR an absolute path) — only path-form gets the prefix check. **(2) Filesystem path** (`path`, `repoPath`, `storagePath`) — ALWAYS `path.resolve` + require result under the trusted prefix, slash or not. **(3) Repo-relative** (`filePath`, `pathPrefix`) — reject any `..` segment via `path.posix.normalize` + segment split. Ask "identifier or filesystem path?" for each field; the rules differ.
+
 ### C2
 Before adding a "reject N" rule, grep every consumer of the field (`> 0`, `== 0`, `is_empty()`, `.unwrap_or`, match arms). If ANY consumer treats the rejected value as a sentinel/disable/default mode, do not reject it. A scan finding that says "reject 0" may be wrong about the value being invalid — verify against usage.
 

@@ -220,13 +220,10 @@ def main() -> None:
         # SILENT except on a confirmed dirty-completion transition, so running
         # it before write-guard is safe: if silent, write-guard runs normally
         # next; if it blocks, the edit is blocked anyway. It MUST precede
-        # write-guard because write-guard can emit a NON-blocking ALLOW advisory
-        # (e.g. graduated Codex-learning C1 path-trust) on a plan status-flip
-        # edit — and the dispatcher's first-response-wins passthrough would then
-        # exit on that advisory's stdout before clean-tree ever ran, leaking a
-        # dirty completion. (Confirmed against write-guard.py: check_c1_path_trust
-        # is language-agnostic with no file-extension gate, and a Write flip
-        # carries the full plan body, which is full of path tokens.)
+        # write-guard because write-guard can emit non-blocking context — and
+        # the dispatcher's first-response-wins passthrough would then exit on
+        # that context's stdout before clean-tree ever ran, leaking a dirty
+        # completion.
         if not _is_skipped(CLEAN_TREE_GATE, skip):
             stdout, stderr, rc = _run_handler([sys.executable, CLEAN_TREE_GATE], payload)
             if stdout.strip() or rc != 0:
