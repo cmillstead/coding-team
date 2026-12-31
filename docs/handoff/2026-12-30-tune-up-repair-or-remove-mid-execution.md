@@ -55,8 +55,12 @@ Plan (19 tasks, strictly serial, `status: in-progress`):
 | 1 hook-contract probe | Done (last fix `30e9f94`; 3 audit rounds, cap reached) |
 | 2 agent `name` probe | Done (`ae0c400`). Outcome: **Variant B** for Task 7 |
 | 3 live-hook probe | Done (`781bb00`; 3 audit rounds + one final fix round checked by the orchestrator: live probe PASS, suite `2008 passed, 18 skipped, 1 xfailed`, ruff clean). The script is a SMOKE TEST — see the dated notes in the plan's "Live-hook safety protocol" |
-| 4 hermetic tests | Implementer dispatched 2026-12-31; check `git log` for commit `fix: stop the test suite writing to real logs and live session state`. If absent, re-dispatch; then audit |
-| 5–19 | Not started |
+| 4 hermetic tests | Done (`5f6528e`, `362d220`, `3de1c39`, `2524e7c`, follow-up `fd1b226`; 3 audit rounds) |
+| 5 delete deploy-drift-check | Done (`7b21de8`, `cc229e7`; 1 audit round). Live `~/.claude/hooks/deploy-drift-check.py` is now a dangling symlink; every session start lists it until TRK-271 prunes it |
+| 6 trim hook-health-check | Done (`ccee09e`, `5ddb93f`; 2 audit rounds). Orchestrator check at `5ddb93f`: suite `2055 passed, 19 skipped, 1 xfailed`, ruff clean, probe PASS |
+| 7–19 | Not started. **Waiting on the user (asked 2026-12-31):** the user said "after this, we should probably do 272 next" (TRK-272, lighten the pipeline). Asked back: (1) finish Tasks 7–19 first under the lighter triage rule, then TRK-272; or (2) park this plan after Task 6 and do TRK-272 now. No answer yet. Do not start Task 7 before the answer: Task 7 edits instruction files TRK-272 also touches |
+
+Tracker items opened by this work: TRK-295 (hook state in world-writable `/tmp`), TRK-301 (lost "source hook has no deployed entry" warning), TRK-306 (hook-health-check leftovers, 16 low items). Triage rule now in the plan ("Live-hook safety protocol" notes): one review round per task; real defects fixed, hardening logged, nits dropped — the orchestrator's reading of the TRK-272 audit, not yet confirmed by the user in so many words.
 
 (Updated 2026-12-31. "Remaining action 1" below is DONE and kept only as history.)
 
