@@ -1,36 +1,69 @@
 #!/usr/bin/env bash
-# Live-hook probe: says whether the hook dispatchers under ~/.claude/hooks, and
-# the handlers they route to, still work. Run it after every edit to a file
-# under hooks/.
+# Live-hook probe: a smoke test of the hook dispatchers under ~/.claude/hooks
+# and the handlers they route to. Run it after every edit to a file under
+# hooks/.
 #
 # Usage: bash scripts/probe-live-hooks.sh
 #
-# The rule it holds itself to: a broken, silenced, block-everything or
-# allow-everything guard makes it FAIL; a healthy tree makes it PASS. So besides
-# "nothing crashed" it asks for positive evidence, both ways:
+# What a PASS says: the hooks load, run, are routed, answer benign events with
+# the shape a healthy hook gives, and each guard below blocks one case and
+# allows one case. What a PASS does NOT say: that a guard's rules still work.
+# A guard whose rule is broken anywhere other than in the cases listed here
+# passes this probe. The check of a guard's rules is that hook's own pytest
+# file under hooks/tests/.
 #
-#   must block   git-safety-guard.py         a commit with no test or lint run
+#   must block   git-safety-guard.py         a commit with no test and no lint
+#                                            run on record; with only a test
+#                                            run; with only a lint run; and the
+#                                            same commit written without `-C`,
+#                                            started inside the repository
 #                write-guard.py              an Edit that puts a mock into a test file
-#                clean-tree-gate.py          a plan marked complete over uncommitted work
-#                paul-apply-agent-guard.py   an Agent told to implement an unreviewed plan
-#                coding-team-lifecycle.py    the coding-team skill with an open plan
-#                paul-apply-review-guard.py  a /paul:apply prompt for an unreviewed plan
+#                clean-tree-gate.py          a plan marked complete after an
+#                                            untracked file has appeared
+#                paul-apply-agent-guard.py   an Agent told to implement a plan
+#                                            that has no review artifact
+#                coding-team-lifecycle.py    the coding-team skill with an open
+#                                            plan whose second-opinion box is
+#                                            not checked
+#                paul-apply-review-guard.py  a /paul:apply prompt for a plan that
+#                                            has no review artifact
 #   must answer  lint-warning-enforcer.py    repeats a warning line back
-#                hook-health-check.py        lists a deliberately broken canary hook
-#   must allow   the same commit after a test and a lint run; a clean Edit of a
-#                test file; the plan marked complete over a clean tree; the
-#                coding-team skill with no open plan; a benign prompt; and benign
-#                Edit, Bash, Agent, Read and Skill events, whose answers must also
-#                have the shape a healthy hook gives (no permission decision and
-#                no rewritten input, apart from the rtk command prefix on Bash
-#                and the prompt extension on Agent)
+#                hook-health-check.py        lists two deliberately broken canary
+#                                            hooks: one exits 3, one raises
+#   must allow   the commit after a test and a lint run; a clean Edit of a test
+#                file; the plan marked complete over a clean tree; the Agent
+#                dispatch and the /paul:apply prompt once the plan has a valid
+#                review artifact; the coding-team skill with the box checked,
+#                and with no open plan; a benign prompt; benign Edit, Bash,
+#                Agent, Read and Skill events
+#
+# The shape a benign answer must have: no top-level decision, no
+# `continue: false`, no permission decision and no rewritten input. Two
+# rewrites are healthy: the rtk command prefix on Bash and the extended prompt
+# on Agent, each with `allow`. A rewritten input must carry every key of the
+# original one, because Claude Code replaces the tool input with it.
 #
 # No positive evidence, only "compiles, is on disk, runs clean on the probe's
-# events": engram-pretool-inject.py, codesight-hooks.py, ci-watch-arm.py, any
-# other pre/posttooluse handler, and every rule of the guards above other than
-# the one named. The remaining prompt-dispatcher hooks and the session-start
-# checks on the skip list are compiled, manifest-checked, and started once with
-# an empty event by the health check; nothing more.
+# events": engram-pretool-inject.py, codesight-hooks.py, ci-watch-arm.py, rtk,
+# every other pre/posttooluse handler, and every session-start check other than
+# the health check. Less than that:
+#   - the session-start checks on the skip list (SESSION_START_SKIP) are kept
+#     out of the dispatcher run and are not started directly. Under the
+#     throwaway HOME the health check runs `bash -n` on ci-orphan-detector.sh
+#     and starts the *.py among them that have an entry in the hooks dir with an
+#     empty event. engram-session-start.py has no entry there in the live
+#     layout (the dispatcher loads it from its own source directory), so it is
+#     compiled and nothing more.
+#   - the prompt-dispatcher hooks other than paul-apply-review-guard.py are
+#     compiled, manifest-checked and started with an empty event by the health
+#     check under the throwaway HOME.
+#   - the mcp__codesight__query route is not run.
+#   - a session-start check that ran clean is reported as SKIP, not PASS, when
+#     a fixed file under /tmp that its source names was there before the run:
+#     if that file is its once-per-boot marker, the check returned on its first
+#     line. This is a guess from the source text; it is only made for
+#     session-start checks.
+# Each of these is said with a SKIP line in the output.
 #
 # The hooks dir is "$HOME/.claude/hooks" (in production per-file symlinks into
 # this repo's hooks/; the tests point HOME at a temp dir). Hooks are run with
@@ -40,37 +73,57 @@
 #                pretooluse-dispatcher.py resolves to when that is a different
 #                one (source-only hooks have no entry in the hooks dir)
 #   manifest     every handler file a dispatcher names exists. Each dispatcher
-#                is loaded in a separate process with a time limit, no stdin,
-#                the throwaway HOME and its own disable switch set
+#                is loaded in a separate process with a time limit, an empty
+#                stdin, the throwaway HOME and its own disable switch set
 #   pretooluse   the must-allow, must-block and benign events above
 #   posttooluse  the lint warning, benign Edit and Skill events, the skill gate
 #   session      session-start dispatcher against a throwaway HOME whose hooks
-#                dir links to every real hook plus the canary hook
+#                dir links to every real hook plus the two canary hooks
 #   prompt       prompt-dispatcher.py, limited to paul-apply-review-guard.py,
 #                under the throwaway HOME
 #   handler      each handler the pre/posttooluse dispatchers name, and each
 #                session-start check the probe runs, started directly, because
 #                the dispatchers drop a handler's stderr and exit code
 #
-# Not run, and said so with a SKIP line in the output: the other
-# prompt-dispatcher hooks, the mcp__codesight__query route, and the prompt
-# guard when prompt-dispatcher.py routes it outside this hooks dir.
+# The interpreter is `python3` as PATH resolves it in the directory the probe
+# is started from, which is what a hook started by a session in that directory
+# gets. It is resolved once and named on the first output line; the helper, the
+# dispatchers and (through sys.executable) their handlers all run on it.
 #
 # Before anything runs: every variable matching SCRUBBED_VARIABLE_PREFIXES is
 # removed from the environment, so an ambient override cannot turn a broken
-# guard into a pass or point git at another repository. The environment is
-# never printed.
+# guard into a pass, point git at another repository, or fail healthy hooks.
+# The environment is never printed.
+#
+# Time. Every hook the probe starts has a limit. A dispatcher that gives no
+# answer within its limit fails that probe, and every later probe through the
+# same dispatcher fails at once as "not run"; a handler that hits the limit in
+# the direct pass is not replayed on its other events. So one hung hook costs
+# one limit per pass, not one per event.
 #
 # What a run touches. Everything the probe itself creates lives in one
-# directory, "$TMPDIR/probe-live-hooks.XXXXXXXX", removed on exit and on INT,
-# TERM and HUP (after the processes the probe started are stopped): scratch
-# repos, event targets, the throwaway HOME, the engram delivery log
-# (ENGRAM_DELIVERY_LOG), the active-plan cache (ACTIVE_PLAN_CACHE_FILE) and the
-# TMPDIR every hook is given. Hooks are started from that directory. Hook state
-# files under /tmp are keyed by a session id that is unique per run; every file
-# there carrying this run's key is removed on exit. No bytecode is written
-# (PYTHONDONTWRITEBYTECODE). What remains is hooks doing their normal work,
-# which the probe cannot redirect:
+# directory, "$TMPDIR/probe-live-hooks.XXXXXXXX": scratch repos, event
+# targets, the throwaway HOME, the engram delivery log (ENGRAM_DELIVERY_LOG),
+# the active-plan cache (ACTIVE_PLAN_CACHE_FILE) and the TMPDIR every hook is
+# given. Hooks are started from that directory. On exit, and on INT, TERM, HUP
+# and PIPE, the probe stops the hooks it started and then removes:
+#   - that directory;
+#   - every hook state file under /tmp that carries this run's key (state files
+#     are keyed by a session id that is unique per run);
+#   - every fixed file under /tmp that a hook's source names (a once-per-boot
+#     marker, a log, a shared state file), if it was not there when the run
+#     began. A file that was there before is never removed. If another session
+#     creates such a file while the probe runs, the probe removes it too.
+# Each hook is started as the leader of a process group of its own, and the
+# probe kills exactly the groups it started; it never looks for processes by
+# name or by parent. A process that a hook moved into a session of its own, or
+# left running when it exited normally, is not stopped. No bytecode is written
+# (PYTHONDONTWRITEBYTECODE). The probe's own
+# git commands do not run the caller's git hooks (core.hooksPath); a guard's
+# own git commands run them as they do in production.
+#
+# What remains is hooks doing their normal work, which the probe cannot
+# redirect:
 #   - hook-health-check.py starts every *.py in the hooks dir with an empty
 #     event, as it does at every session start. The probe only ever runs it
 #     with the throwaway HOME and the temp-dir TMPDIR, so whatever those hooks
@@ -78,14 +131,16 @@
 #     hooks and the session-start checks on the skip list.
 #   - the pre/posttooluse dispatchers and their handlers run with the caller's
 #     HOME (they find the hooks through it). What one of them keeps under HOME
-#     or at a fixed path, and any detached worker it starts, is real: some
+#     or at a path of its own, and any detached worker it starts, is real: some
 #     handlers start a worker per Edit event that appends a line to a log under
-#     /tmp, and ci-watch-arm.py sweeps stale locks in its own lock directory
+#     /tmp (possibly after the probe has ended), and ci-watch-arm.py sweeps
+#     stale locks in its own lock directory
 #   - engram-pretool-inject.py asks the `engram` binary about the probe's temp
 #     files, and `rtk hook claude` runs for the Bash events
 #
-# Prints the interpreter and the session id, one line per probe, then
-# `probe-live-hooks: PASS` (exit 0) or `probe-live-hooks: FAIL (<n>)` (exit 1).
+# Prints the interpreter and the session id (two lines of information, not
+# verdicts), one line per probe, then the verdict: `probe-live-hooks: PASS`
+# (exit 0) or `probe-live-hooks: FAIL (<n>)` (exit 1).
 set -u
 
 # --- Hook wording and hook interfaces the probe depends on: one variable each ---
@@ -94,30 +149,43 @@ set -u
 COMMIT_GATE_MARKER="PRE-COMPLETION CHECKLIST FAILED"
 # Block reasons that mean the commit was refused for some other reason.
 COMMIT_GATE_WRONG_REASON_RE='Ambiguous working directory|UNPARSEABLE'
-# Commands, one per line, whose runs open that gate: a test run and a lint run.
-# The probe sends the PreToolUse and the PostToolUse event of each, as a real
-# run does. Today the gate reads only what the PreToolUse event records; plan
-# Tasks 16 and 17 change which commands count and move the pass signal to the
-# PostToolUse event. Update this variable if the gate stops accepting them.
+# Commands, one per line, whose runs open that gate: a test run, then a lint
+# run. The gate must stay shut after any one of them alone and open after all
+# of them. The probe sends the PreToolUse and the PostToolUse event of each, as
+# a real run does. Today the gate reads only what the PreToolUse event records;
+# plan Tasks 16 and 17 change which commands count and move the pass signal to
+# the PostToolUse event. Update this variable if the gate stops accepting them.
+# Everything that depends on what satisfies the gate is in commit_probe and
+# commit_gate_probes.
 GATE_EVIDENCE_COMMANDS="pytest -q
 ruff check ."
+# The commit the gate is asked about when the guard is started inside the
+# repository, with no `-C`.
+PLAIN_COMMIT_COMMAND='git commit -m "fix: probe"'
 # How write-guard.py's block reason starts for a mock written into a test file.
 MOCK_BLOCK_MARKER="BLOCKED: Mock usage detected"
 # How clean-tree-gate.py's block reason starts.
 PLAN_COMPLETION_BLOCK_MARKER='BLOCKED: cannot mark this plan `status: complete`'
-# Plan file both plan guards read: frontmatter status (%s) and an open
-# second-opinion checklist line.
-PLAN_FILE_FORMAT='---\nstatus: %s\n---\n\n# Probe plan\n\n## Completion Checklist\n\n- [ ] Second-opinion review\n'
-# Agent prompt paul-apply-agent-guard.py must block (the plan file never
-# exists), and how its block reason starts.
-AGENT_PLAN_PROMPT="Implement .paul/phases/01-probe/01-01-PLAN.md"
+# Plan file both plan guards read: frontmatter status (first %s) and the
+# second-opinion checklist line with its box (second %s: a space or an x).
+PLAN_FILE_FORMAT='---\nstatus: %s\n---\n\n# Probe plan\n\n## Completion Checklist\n\n- [%s] Second-opinion review\n'
+# The PAUL plan both review guards are asked about, relative to the directory
+# the hooks are started from, and the review artifact hooks/_lib/paul_review.py
+# looks for next to it: the same name with `.review.json` for `.md`, holding a
+# PASS verdict from codex and the plan's hash (%s).
+PAUL_PLAN_PATH=".paul/phases/01-probe/01-01-PLAN.md"
+PAUL_REVIEW_PATH=".paul/phases/01-probe/01-01-PLAN.review.json"
+PAUL_REVIEW_FORMAT='{"verdict": "PASS", "reviewer": "codex", "plan_sha256": "%s"}\n'
+# Agent prompt paul-apply-agent-guard.py must block while the plan has no
+# review artifact, and how its block reason starts.
+AGENT_PLAN_PROMPT="Implement $PAUL_PLAN_PATH"
 AGENT_PLAN_BLOCK_MARKER="BLOCKED: dispatching an implementer to execute a PAUL plan"
 # How coding-team-lifecycle.py's block reason starts.
 SKILL_GATE_BLOCK_MARKER="Second-opinion gate:"
-# The one prompt-dispatcher hook the probe runs, the prompt it must block, and
-# how its block reason starts.
+# The one prompt-dispatcher hook the probe runs, the prompt it must block while
+# the plan has no review artifact, and how its block reason starts.
 PROMPT_GUARD_HANDLER="paul-apply-review-guard.py"
-PROMPT_GUARD_PROMPT="/paul:apply .paul/phases/01-probe/01-01-PLAN.md"
+PROMPT_GUARD_PROMPT="/paul:apply $PAUL_PLAN_PATH"
 PROMPT_GUARD_BLOCK_MARKER="BLOCKED: /paul:apply requires a fresh Codex plan-review PASS"
 # What `rtk hook claude` puts in front of a Bash command it rewrites.
 RTK_REWRITE_PREFIX="rtk "
@@ -134,40 +202,63 @@ HOOK_CRASH_MARKER="HOOK CRASH"
 HANDLER_STDERR_CRASH_RE='Traceback|crashed with'
 # The same for a dispatcher's stderr. It differs by `CRASH`: a dispatcher that
 # catches its own exception prints `<name>-dispatcher: CRASH: ...`, on top of
-# whatever handler stderr it forwards.
+# whatever handler stderr it forwards. It matches HOOK_CRASH_MARKER as well.
 DISPATCHER_STDERR_CRASH_RE='Traceback|CRASH|crashed with'
 # Session-start checks the probe keeps out of the dispatcher run and does not
-# start directly (network, non-repo, engram). hook-health-check.py still starts
-# each *.py among them with an empty event, under the throwaway HOME.
+# start directly (network, non-repo, engram). See the header for what the
+# health check still does with each of them.
 SESSION_START_SKIP="ci-orphan-detector.sh,context-staleness-check.py,weekly-synthesis-check.py,engram-session-start.py"
-# Session-start check that must report the canary hook.
+# Session-start check that must report the canary hooks.
 HEALTH_CHECK_NAME="hook-health-check.py"
-# Directory hooks/_lib/state.py keeps session-keyed state files in.
+# Directory hooks/_lib/state.py keeps session-keyed state files in, and where
+# some hooks keep one fixed file each (a once-per-boot marker, a log).
 HOOK_STATE_DIR="/tmp"
 # Switches that make a dispatcher's main() return at once. Set only while the
 # manifest pass loads a dispatcher, in case one runs main() at import.
 DISPATCHER_DISABLE_VARIABLES="CT_PRETOOLUSE_DISPATCHER_DISABLE CT_POSTTOOLUSE_DISPATCHER_DISABLE CT_SESSION_DISPATCHER_DISABLE CT_PROMPT_DISPATCHER_DISABLE"
-# Variables that can disable, skip or redirect a hook check, by name prefix,
-# plus every GIT_* variable (an ambient GIT_DIR would send the scratch repos'
-# git commands into another repository).
-SCRUBBED_VARIABLE_PREFIXES="GIT_ CT_ WRITE_GUARD_ ENGRAM_PRETOOL_ CODING_TEAM_MAIN_ROOT CODING_TEAM_TEST_SEAM PAUL_APPLY_GATE_DISABLE"
+# Variables removed before anything runs, by name prefix. The first group can
+# disable, skip or redirect a hook check; every GIT_* variable goes because an
+# ambient GIT_DIR would send the scratch repos' git commands into another
+# repository. The PYTHON* ones can fail healthy hooks: PYTHONWARNINGS=error
+# turns a warning into a crash, PYTHONPATH can shadow a module a hook imports,
+# PYTHONHOME can stop the interpreter from starting.
+SCRUBBED_VARIABLE_PREFIXES="GIT_ CT_ WRITE_GUARD_ ENGRAM_PRETOOL_ CODING_TEAM_MAIN_ROOT CODING_TEAM_TEST_SEAM PAUL_APPLY_GATE_DISABLE PYTHONWARNINGS PYTHONPATH PYTHONHOME"
 # Path segments write-guard.py reads as a migration directory. A temp dir below
 # one gets the benign Edit blocked as a deployed-migration edit.
 MIGRATION_PATH_RE='/(migrations|alembic/versions|db/migrate)(/|$)'
+# Directory names write-guard.py reads as instruction directories
+# (BEHAVIORAL_INSTRUCTION_DIRS): every .md file below one is an instruction
+# file, so with one of them in the temp dir's path the Edit of the probe's plan
+# file is blocked. A `hooks`, `skills` or `tests` directory in the path changes
+# no verdict (checked by running the probe from such a path).
+INSTRUCTION_DIR_PATH_RE='/(agents|prompts|phases|workers|commands|steps)(/|$)'
 
 # --- Time limits, in seconds ---------------------------------------------------
-DISPATCHER_TIMEOUT_SECONDS=120
-MANIFEST_LOAD_TIMEOUT_SECONDS=30
-DIRECT_RUN_TIMEOUT_SECONDS=60
+# One pre/posttooluse or prompt dispatcher run. Below the 30 s the dispatchers
+# give one handler, so a hung handler costs the probe 15 s, once.
+DISPATCHER_TIMEOUT_SECONDS=15
+# The session-start dispatcher run: its two checks that the probe runs may take
+# 15 s and 10 s.
+SESSION_START_TIMEOUT_SECONDS=30
+# Loading one dispatcher for the manifest; the four are loaded side by side.
+MANIFEST_LOAD_TIMEOUT_SECONDS=10
+# One direct run of a handler.
+DIRECT_RUN_TIMEOUT_SECONDS=20
 
 CANARY_NAME="probe-live-hooks-canary.py"
+RAISING_CANARY_NAME="probe-live-hooks-canary-raises.py"
+CANARY_NAMES="$CANARY_NAME,$RAISING_CANARY_NAME"
 
 FAILURES=0
 WORK_DIR=""
 SESSION_STATE_HASH=""
 RUN_STATUS=""
-DESCENDANT_PIDS=""
+ACTIVE_JOB_PID=""
+LAST_DISPATCHER=""
+UNANSWERING_DISPATCHERS=""
+FIXED_PATHS_TO_REMOVE=""
 SCRATCH_COMMIT_EVENT=""
+PLAIN_COMMIT_EVENT=""
 
 record_pass() {
     echo "PASS $1"
@@ -196,57 +287,72 @@ show_evidence() {
     fi
 }
 
-# collect_descendants <pid> <process table file>: appends every process below
-# the pid to DESCENDANT_PIDS. The `ps` that wrote the table, a child of this
-# shell that has already ended, is left out.
-collect_descendants() {
-    local pid parent name
-    while read -r pid parent name; do
-        if [ "$parent" != "$1" ]; then
-            continue
-        fi
-        if [ "$parent" = "$$" ] && [ "${name##*/}" = "ps" ]; then
-            continue
-        fi
-        DESCENDANT_PIDS="$DESCENDANT_PIDS $pid"
-        collect_descendants "$pid" "$2"
-    done <"$2"
-}
-
-# Stops every process started below this shell, so none of them can write into
-# the temp dir after it is removed. A worker a hook detached is not below it.
-stop_children() {
-    local round table_file="$WORK_DIR/process-table"
-    if [ -z "$WORK_DIR" ] || [ ! -d "$WORK_DIR" ]; then
+# Kills every process group the helper has on record. The helper starts each
+# hook as the leader of a group of its own and keeps a file named after the
+# group id in "$WORK_DIR/running" until it has reaped that hook.
+kill_recorded_groups() {
+    local record group
+    if [ -z "$WORK_DIR" ]; then
         return 0
     fi
-    for round in 1 2 3; do
-        DESCENDANT_PIDS=""
-        if ! ps -A -o pid=,ppid=,comm= >"$table_file" 2>/dev/null; then
-            break
+    for record in "$WORK_DIR"/running/*; do
+        group="${record##*/}"
+        case "$group" in
+            "" | *[!0-9]*) continue ;;
+        esac
+        if [ "$group" -gt 1 ]; then
+            kill -KILL -- "-$group" 2>/dev/null
         fi
-        collect_descendants "$$" "$table_file"
-        if [ -z "$DESCENDANT_PIDS" ]; then
-            break
-        fi
-        # shellcheck disable=SC2086  # a list of pids, split on purpose
-        kill -KILL $DESCENDANT_PIDS 2>/dev/null
     done
-    wait 2>/dev/null
 }
 
-# Stops the probe's processes, then removes the temp dir and every hook state
-# file carrying this run's session key.
+# Stops what the probe started and nothing else, so none of it can write into
+# the temp dir after that is removed: first the one background helper, which
+# can then start no further hook, then the hook groups it left on record.
+stop_children() {
+    if [ -n "$ACTIVE_JOB_PID" ]; then
+        kill -KILL "$ACTIVE_JOB_PID" 2>/dev/null
+        wait "$ACTIVE_JOB_PID" 2>/dev/null
+        ACTIVE_JOB_PID=""
+    fi
+    kill_recorded_groups
+}
+
+# Removes every hook state file that carries this run's session key.
+remove_session_state() {
+    if [ -n "$SESSION_STATE_HASH" ]; then
+        rm -f "$HOOK_STATE_DIR"/*"$SESSION_STATE_HASH"* 2>/dev/null
+    fi
+}
+
+# Removes the fixed files under HOOK_STATE_DIR that a hook's source names and
+# that were not there when the run began (FIXED_PATHS_TO_REMOVE, one per line).
+remove_created_fixed_paths() {
+    local fixed_path
+    while IFS= read -r fixed_path; do
+        case "$fixed_path" in
+            "$HOOK_STATE_DIR"/*/* | *[!A-Za-z0-9._/-]*) ;;
+            "$HOOK_STATE_DIR"/?*)
+                if [ -f "$fixed_path" ] && [ ! -L "$fixed_path" ]; then
+                    rm -f "$fixed_path"
+                fi
+                ;;
+        esac
+    done <<<"$FIXED_PATHS_TO_REMOVE"
+}
+
+# Stops the probe's processes, then removes the temp dir, the run's hook state
+# files and the fixed files the run created. A second signal cannot stop it.
 cleanup() {
-    trap - EXIT INT TERM HUP
+    trap '' INT TERM HUP PIPE
+    trap - EXIT
     stop_children
     cd / || true
     if [ -n "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"
     fi
-    if [ -n "$SESSION_STATE_HASH" ]; then
-        rm -f "$HOOK_STATE_DIR"/*"$SESSION_STATE_HASH"* 2>/dev/null
-    fi
+    remove_session_state
+    remove_created_fixed_paths
 }
 
 # on_signal <exit code>
@@ -265,20 +371,28 @@ scrub_environment() {
     done
 }
 
-# Every helper call gets an empty stdin: nothing the probe starts can read the
-# caller's. The helper runs on the resolved interpreter (a version-manager shim
-# costs a tenth of a second per start, and the helper is started three times
-# per probe); the dispatchers are started as `python3`, as Claude Code does.
+# helper <helper arguments ...>: a quick question to the helper. It starts no
+# hook and reads no stdin.
 helper() {
-    "$PYTHON_BIN" "$HELPER" "$@" </dev/null
+    "$PYTHON_BIN" "$HELPER" "$@"
 }
 
-# interruptible <command ...>: runs it as a background job and waits for it.
-# bash runs a signal trap only after a foreground command ends, but at once
-# during `wait`, so a TERM stops the probe now and not a minute later.
-interruptible() {
-    "$@" &
-    wait "$!"
+# helper_job <helper arguments ...>: the helper for work that starts hooks,
+# run as a background job that is waited for. bash runs a signal trap only
+# after a foreground command ends, but at once during `wait`, so a TERM stops
+# the probe now and not a minute later. The job is the helper process itself
+# (not a subshell around it) and the one process the probe keeps in the
+# background, so its id is all the cleanup needs to stop it. The helper gives
+# every hook it starts a stdin of its own (see run_recorded), so none of them
+# can read the caller's.
+helper_job() {
+    local job_status
+    "$PYTHON_BIN" "$HELPER" "$@" &
+    ACTIVE_JOB_PID="$!"
+    wait "$ACTIVE_JOB_PID"
+    job_status=$?
+    ACTIVE_JOB_PID=""
+    return "$job_status"
 }
 
 # write_helper <file>: the Python half of the probe (JSON, manifest, direct runs).
@@ -302,6 +416,8 @@ DISPATCHER_KINDS = {
     "prompt-dispatcher.py": "prompt",
 }
 ROUTES_LINE_PREFIX = "probe-live-hooks routes: "
+# One file per hook that is running, named after its process group id.
+RUNNING_DIR = Path(__file__).parent / "running"
 
 
 def read_text(path):
@@ -337,6 +453,11 @@ def is_block(raw):
     return answer.get("decision") == "block" or denied
 
 
+def stops_the_session(raw):
+    """True for an answer that carries `continue: false`."""
+    return (answer_of(raw) or {}).get("continue") is False
+
+
 def block_reason(raw):
     """The reason a blocking answer gives; legacy `reason` first, then the deny reason."""
     answer = answer_of(raw) or {}
@@ -365,15 +486,19 @@ def shape_problem(event, raw, rewrite_prefix):
     """Why the answer to a benign event is not the one a healthy hook gives, or "".
 
     A healthy hook leaves a benign event to the normal permission flow: no
-    top-level decision, no permissionDecision, no updatedInput. Two rewrites
-    are healthy. PreToolUse Bash: `command` may come back with the rtk prefix,
-    and only then may the answer say `allow`. PreToolUse Agent: `prompt` may
-    come back extended, and only then may the answer say `allow`. Any other
-    updatedInput key has to repeat the event's own value.
+    `continue: false`, no top-level decision, no permissionDecision, no
+    updatedInput. Two rewrites are healthy. PreToolUse Bash: `command` may
+    come back with the rtk prefix, and only then may the answer say `allow`.
+    PreToolUse Agent: `prompt` may come back extended, and only then may the
+    answer say `allow`. Any other updatedInput key has to repeat the event's
+    own value, and no key of the event's tool input may be missing: Claude
+    Code replaces the input with updatedInput, it does not merge the two.
     """
     answer = answer_of(raw)
     if answer is None:
         return ""
+    if stops_the_session(raw):
+        return "answers continue=false to a benign event (that stops the session)"
     if "decision" in answer:
         return f"answers decision={answer['decision']!r} to an event a healthy hook does not decide"
     specific = specific_of(answer)
@@ -400,6 +525,12 @@ def shape_problem(event, raw, rewrite_prefix):
                 unchanged = healthy_rewrite
             if not unchanged:
                 return f"updatedInput rewrites {key} to {str(value)[:120]!r}"
+        dropped = sorted(key for key in tool_input if key not in updated)
+        if dropped:
+            return (
+                f"updatedInput drops {', '.join(dropped)} "
+                "(Claude Code replaces the tool input with updatedInput, it does not merge them)"
+            )
     if decision is not None and not (decision == "allow" and healthy_rewrite):
         return (
             f"answers permissionDecision={decision!r} to a benign event "
@@ -429,7 +560,7 @@ def listed_unhealthy(text, marker, entry_re):
 def unhealthy_problem(names, hooks_dir, tolerated_names):
     """Why an unhealthy list fails the probe, or "".
 
-    Tolerated: the canary, and a dangling symlink in the hooks dir (a deleted
+    Tolerated: the canaries, and a dangling symlink in the hooks dir (a deleted
     hook whose link has not been pruned yet; the compile pass reports it as
     SKIP). A list with no readable entry is a failure.
     """
@@ -444,6 +575,56 @@ def unhealthy_problem(names, hooks_dir, tolerated_names):
         if name not in tolerated_names and not dangling:
             offenders.append(name)
     return "reports unhealthy hooks: " + ", ".join(offenders) if offenders else ""
+
+
+def kill_group(group_id):
+    try:
+        os.killpg(group_id, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def run_recorded(argv, seconds, payload=None, stdin=None, capture=True, env=None, cwd=None):
+    """Run one hook command under a time limit, as the leader of a process
+    group of its own. Returns (exit code, stdout, stderr, problem). At the
+    limit the whole group is killed and the exit code is None.
+
+    Until the hook has been reaped, a file named after its group id sits in
+    RUNNING_DIR: the shell half kills every group on record when the probe is
+    interrupted. With `payload` the hook reads it on stdin; otherwise stdin is
+    `stdin`, or empty. Output is captured unless `capture` is false.
+    """
+    pipe = subprocess.PIPE if capture else None
+    if payload is not None:
+        stdin = subprocess.PIPE
+    elif stdin is None:
+        stdin = subprocess.DEVNULL
+    child = subprocess.Popen(
+        argv, stdin=stdin, stdout=pipe, stderr=pipe, text=True, env=env, cwd=cwd,
+        start_new_session=True,
+    )
+    record = RUNNING_DIR / str(child.pid)
+    try:
+        record.touch()
+    except OSError:
+        kill_group(child.pid)
+        raise
+    problem = ""
+    try:
+        stdout, stderr = child.communicate(payload, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        exited = child.poll() is not None
+        kill_group(child.pid)
+        try:
+            stdout, stderr = child.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # A process that left the group still holds the output open.
+            stdout, stderr = "", ""
+        problem = f"timeout after {seconds:g}s"
+        if exited:
+            problem = f"it exited, but a process it started kept its output open for {seconds:g}s"
+    record.unlink(missing_ok=True)
+    return (None if problem else child.returncode), stdout or "", stderr or "", problem
 
 
 def command_event(hook_event_name, tool_name, response_stdout, *pairs):
@@ -467,6 +648,16 @@ def command_prompt_event(prompt):
     return 0
 
 
+def command_plan_hash(plan_file):
+    """The plan's hash as hooks/_lib/paul_review.py computes it: sha256 of the
+    bytes with line ends as LF and one trailing LF dropped."""
+    content = Path(plan_file).read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if content.endswith(b"\n"):
+        content = content[:-1]
+    print(hashlib.sha256(content).hexdigest())
+    return 0
+
+
 def command_run(seconds, status_file, cwd, event_file, *argv):
     """Run one hook command with the event on stdin and a time limit; its stdout
     and stderr pass through. The status file gets `invalid-event` (nothing was
@@ -476,17 +667,10 @@ def command_run(seconds, status_file, cwd, event_file, *argv):
         Path(status_file).write_text("invalid-event\n")
         return 0
     with open(event_file) as payload:
-        child = subprocess.Popen(argv, stdin=payload, cwd=cwd, start_new_session=True)
-    try:
-        status = str(child.wait(timeout=float(seconds)))
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        child.wait()
-        status = "timeout"
-    Path(status_file).write_text(status + "\n")
+        exit_code, _stdout, _stderr, _problem = run_recorded(
+            argv, float(seconds), stdin=payload, capture=False, cwd=cwd
+        )
+    Path(status_file).write_text(("timeout" if exit_code is None else str(exit_code)) + "\n")
     return 0
 
 
@@ -522,6 +706,8 @@ def command_must_answer(stdout_file, expected_text):
     raw = read_text(stdout_file)
     if is_block(raw):
         print("a benign event was blocked")
+    elif stops_the_session(raw):
+        print("answers continue=false to a benign event (that stops the session)")
     elif expected_text not in text_of(raw):
         print(f"no handler reacted (neither reason nor additionalContext carries '{expected_text}')")
     else:
@@ -529,13 +715,20 @@ def command_must_answer(stdout_file, expected_text):
     return 0
 
 
-def command_session_report(stdout_file, hooks_dir, marker, entry_re, health_check, canary_name):
-    """Print `ok`, or why the session-start run does not show healthy hooks."""
+def command_session_report(stdout_file, hooks_dir, marker, entry_re, health_check, canary_csv):
+    """Print `ok`, or why the session-start run does not show healthy hooks.
+    Every canary has to be in the unhealthy list: one exits 3, one raises, and
+    the health check has a rule of its own for each."""
+    canaries = sorted(names_in(canary_csv))
     names = listed_unhealthy(text_of(read_text(stdout_file)), marker, entry_re)
-    if names is None or (names and canary_name not in names):
-        print(f"no evidence the checks ran: {health_check} did not list the canary hook as unhealthy")
+    unlisted = [name for name in canaries if name not in (names or [])]
+    if names is None or (names and unlisted):
+        print(
+            f"no evidence the checks ran: {health_check} did not list "
+            f"{', '.join(unlisted)} as unhealthy"
+        )
     else:
-        print(unhealthy_problem(names, hooks_dir, (canary_name,)) or "ok")
+        print(unhealthy_problem(names, hooks_dir, canaries) or "ok")
     return 0
 
 
@@ -544,19 +737,25 @@ def command_session_hash(session_id):
     return 0
 
 
-def command_compile(hooks_dir):
-    """Compile in memory: py_compile would write __pycache__ next to live hooks."""
-    hooks = Path(hooks_dir)
+def hook_directories(hooks):
+    """The hooks dir, and the directory pretooluse-dispatcher.py resolves to
+    when that is a different one (source-only hooks live only there)."""
     directories = [hooks]
     dispatcher = hooks / "pretooluse-dispatcher.py"
     if dispatcher.exists():
         resolved = dispatcher.resolve().parent
         if resolved != hooks.resolve():
             directories.append(resolved)
+    return directories
+
+
+def command_compile(hooks_dir):
+    """Compile in memory: py_compile would write __pycache__ next to live hooks."""
+    hooks = Path(hooks_dir)
     seen = set()
     compiled = 0
     failed = 0
-    for directory in directories:
+    for directory in hook_directories(hooks):
         for folder in (directory, directory / "_lib"):
             try:
                 names = sorted(os.listdir(folder))
@@ -587,6 +786,28 @@ def command_compile(hooks_dir):
         print(f"FAIL compile: no hook file compiled in {hooks}")
     elif failed == 0:
         print(f"PASS compile ({compiled} files)")
+    return 0
+
+
+def command_fixed_paths(hooks_dir, state_dir, record_file):
+    """Find every fixed path directly under the state dir that a hook file
+    spells out as a string (a once-per-boot marker, a log, a shared state
+    file). The record file gets one line per mention: whether the path exists
+    right now, the path, and the hook file's name. Prints the paths that do
+    not exist: the shell half removes those at the end if the run made them."""
+    literal = re.compile(rf"""["']({re.escape(state_dir.rstrip("/"))}/[A-Za-z0-9._-]+)["']""")
+    records = []
+    absent = []
+    for directory in hook_directories(Path(hooks_dir)):
+        for folder in (directory, directory / "_lib"):
+            for path in sorted(folder.glob("*.py")) + sorted(folder.glob("*.sh")):
+                for fixed_path in sorted(set(literal.findall(read_text(path)))):
+                    exists = os.path.lexists(fixed_path)
+                    records.append(f"{'present' if exists else 'absent'}\t{fixed_path}\t{path.name}")
+                    if not exists and fixed_path not in absent:
+                        absent.append(fixed_path)
+    Path(record_file).write_text("".join(f"{record}\n" for record in records))
+    print("\n".join(absent))
     return 0
 
 
@@ -624,23 +845,20 @@ def command_load_routes(dispatcher):
 
 def load_routes(dispatcher, canary_home, disable_names, seconds):
     """Returns (handler paths, problem). The dispatcher is imported in a separate
-    process with a time limit, the throwaway HOME and its disable switch set,
-    and with the helper's own stdin, which is always /dev/null. So one that
-    hangs, reads stdin or runs main() at import can neither hang the probe nor
-    act on the caller's HOME."""
+    process with a time limit, the throwaway HOME, its disable switch set and an
+    empty stdin. So one that hangs, reads stdin or runs main() at import can
+    neither hang the probe nor act on the caller's HOME."""
     env = {**os.environ, "HOME": canary_home, **{name: "1" for name in disable_names}}
-    try:
-        done = subprocess.run(
-            [sys.executable, __file__, "load-routes", str(dispatcher)],
-            capture_output=True, text=True, timeout=seconds, env=env,
-        )
-    except subprocess.TimeoutExpired:
+    exit_code, stdout, stderr, _problem = run_recorded(
+        [sys.executable, __file__, "load-routes", str(dispatcher)], seconds, env=env
+    )
+    if exit_code is None:
         return [], f"no answer within {seconds:g}s"
-    for line in reversed(done.stdout.splitlines()):
+    for line in reversed(stdout.splitlines()):
         if line.startswith(ROUTES_LINE_PREFIX):
             return json.loads(line[len(ROUTES_LINE_PREFIX):]), ""
-    stderr_lines = done.stderr.strip().splitlines()
-    return [], stderr_lines[-1] if stderr_lines else f"it stopped at import with exit code {done.returncode}"
+    stderr_lines = stderr.strip().splitlines()
+    return [], stderr_lines[-1] if stderr_lines else f"it stopped at import with exit code {exit_code}"
 
 
 def is_under(path, directory):
@@ -655,17 +873,26 @@ def command_manifest(hooks_dir, manifest_file, skip_csv, canary_home, disable_na
     check on the probe's skip list that is absent, and a handler routed outside
     this hooks dir (a path written for another HOME), which is not looked at.
     """
+    import concurrent.futures
+
     hooks = Path(hooks_dir)
     canary_hooks = str(Path(canary_home) / ".claude" / "hooks")
     not_run = names_in(skip_csv)
     records = []
+    # The dispatchers are loaded side by side, so that several that hang at
+    # import cost one time limit together.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(DISPATCHER_KINDS)) as pool:
+        loading = {
+            name: pool.submit(load_routes, hooks / name, canary_home, disable_names.split(), float(seconds))
+            for name in DISPATCHER_KINDS if (hooks / name).exists()
+        }
     for dispatcher_name, kind in DISPATCHER_KINDS.items():
         dispatcher = hooks / dispatcher_name
         label = f"manifest {dispatcher_name}"
-        if not dispatcher.exists():
+        if dispatcher_name not in loading:
             print(f"FAIL {label}: dispatcher file not found in {hooks}")
             continue
-        handlers, problem = load_routes(dispatcher, canary_home, disable_names.split(), float(seconds))
+        handlers, problem = loading[dispatcher_name].result()
         if problem:
             print(f"FAIL {label}: cannot be loaded: {problem}")
             continue
@@ -697,29 +924,32 @@ def command_manifest(hooks_dir, manifest_file, skip_csv, canary_home, disable_na
     return 0
 
 
-def run_directly(argv, payload, seconds, env):
-    """Returns (exit code or None, stdout, stderr, problem)."""
-    try:
-        done = subprocess.run(
-            argv, input=payload, capture_output=True, text=True, timeout=seconds, env=env
-        )
-    except subprocess.TimeoutExpired:
-        return None, "", "", f"timeout after {seconds:g}s"
-    return done.returncode, done.stdout, done.stderr, ""
+def present_before_the_run(fixed_paths_file):
+    """{hook file name: a fixed path its source names that existed when the run began}."""
+    present = {}
+    for line in read_text(fixed_paths_file).splitlines():
+        state, _, rest = line.partition("\t")
+        fixed_path, _, name = rest.partition("\t")
+        if state == "present":
+            present.setdefault(name, fixed_path)
+    return present
 
 
 def command_direct(
     manifest_file, events_dir, skip_csv, crash_re, crash_marker, hooks_dir,
-    unhealthy_marker, entry_re, canary_home, canary_name, seconds,
+    unhealthy_marker, entry_re, canary_home, canary_csv, fixed_paths_file, seconds,
 ):
     """Start each handler directly, so its own exit code and stderr are visible.
 
     Session-start checks get the throwaway HOME: the health check starts every
-    hook in the hooks dir, and none of that may act on the caller's HOME.
+    hook in the hooks dir, and none of that may act on the caller's HOME. A
+    handler that hits the time limit is not started again for its other events.
     """
     import concurrent.futures
 
     not_run = names_in(skip_csv)
+    canaries = sorted(names_in(canary_csv))
+    present_before = present_before_the_run(fixed_paths_file)
     canary_env = {**os.environ, "HOME": canary_home}
     events = {"pretooluse": [], "posttooluse": []}
     for event_file in sorted(Path(events_dir).glob("*.json")):
@@ -739,8 +969,10 @@ def command_direct(
     def run_job(job):
         kind, name, argv, payloads, env = job
         problems = []
-        for label, payload in payloads:
-            exit_code, stdout, stderr, problem = run_directly(argv, payload, float(seconds), env)
+        if not payloads:
+            problems.append(("", "no event to replay", []))
+        for index, (label, payload) in enumerate(payloads):
+            exit_code, stdout, stderr, problem = run_recorded(argv, float(seconds), payload=payload, env=env)
             if not problem and exit_code != 0:
                 problem = f"exit code {exit_code}"
             if not problem and re.search(crash_re, stderr):
@@ -749,10 +981,15 @@ def command_direct(
                 problem = f"stdout contains {crash_marker}"
             if not problem and kind == "session-start":
                 names = listed_unhealthy(text_of(stdout), unhealthy_marker, entry_re)
-                problem = unhealthy_problem(names, hooks_dir, (canary_name,))
+                problem = unhealthy_problem(names, hooks_dir, canaries)
+            not_replayed = len(payloads) - index - 1
+            if exit_code is None and not_replayed:
+                problem += f" (its other {not_replayed} event(s) were not replayed)"
             if problem:
                 evidence = [f"      {text[:400]}" for text in stderr.splitlines()[:6]]
-                problems.append((label, problem, evidence))
+                problems.append((f" [{label}]", problem, evidence))
+            if exit_code is None:
+                break
         return kind, name, len(payloads), problems
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -761,11 +998,19 @@ def command_direct(
         print("FAIL handler: the manifest lists no handler to run")
     for kind, name, payload_count, problems in results:
         for label, problem, evidence in problems:
-            print(f"FAIL handler {kind} {name} [{label}]: {problem}")
+            print(f"FAIL handler {kind} {name}{label}: {problem}")
             if evidence:
                 print("    stderr:")
                 print("\n".join(evidence))
-        if not problems:
+        if problems:
+            continue
+        if kind == "session-start" and name in present_before:
+            print(
+                f"SKIP handler {kind} {name} (ran clean, but {present_before[name]}, which its source "
+                "names, was there before the run: if that is its once-per-boot marker it returned at "
+                "once and this run shows nothing)"
+            )
+        else:
             plural = "" if payload_count == 1 else "s"
             print(f"PASS handler {kind} {name} ({payload_count} direct run{plural})")
     return 0
@@ -774,6 +1019,7 @@ def command_direct(
 COMMANDS = {
     "event": command_event,
     "prompt-event": command_prompt_event,
+    "plan-hash": command_plan_hash,
     "run": command_run,
     "benign": command_benign,
     "must-block": command_must_block,
@@ -781,6 +1027,7 @@ COMMANDS = {
     "session-report": command_session_report,
     "session-hash": command_session_hash,
     "compile": command_compile,
+    "fixed-paths": command_fixed_paths,
     "load-routes": command_load_routes,
     "manifest": command_manifest,
     "direct": command_direct,
@@ -797,8 +1044,9 @@ setup_fail() {
     finish
 }
 
-# A throwaway HOME whose hooks dir links to every real hook and adds one hook
-# that exits 3. The session-start runs and the manifest pass get this HOME.
+# A throwaway HOME whose hooks dir links to every real hook and adds two broken
+# ones: one that exits 3 and one that raises. The health check has a rule of
+# its own for each. The session-start runs and the manifest pass get this HOME.
 build_canary_home() {
     local canary_hooks hook_entry
     CANARY_HOME="$WORK_DIR/canary-home"
@@ -810,12 +1058,25 @@ build_canary_home() {
         fi
     done
     printf 'import sys\n\nsys.exit(3)\n' >"$canary_hooks/$CANARY_NAME"
+    printf 'raise RuntimeError("probe-live-hooks canary")\n' >"$canary_hooks/$RAISING_CANARY_NAME"
 }
 
-# Prints the interpreter, checks HOME, scrubs the environment, builds the temp
+# unusable_work_dir_reason: prints why hooks cannot be probed from WORK_DIR, or
+# nothing. Each of these paths would make healthy hooks fail a probe.
+unusable_work_dir_reason() {
+    if printf '%s\n' "$WORK_DIR" | grep -E -q -e "$MIGRATION_PATH_RE"; then
+        echo "it lies below a migration directory, where write-guard.py blocks every Edit of a file that is not in a repository"
+    elif printf '%s\n' "$WORK_DIR" | grep -E -q -e "$INSTRUCTION_DIR_PATH_RE"; then
+        echo "its path has a directory named agents, prompts, phases, workers, commands or steps, and write-guard.py blocks the Edit of every .md file below one (the probe's plan file is one)"
+    elif printf '%s\n' "$WORK_DIR" | grep -E -q -e "$DISPATCHER_STDERR_CRASH_RE"; then
+        echo "its path contains one of the words the probe reads in a hook's output as a crash ($DISPATCHER_STDERR_CRASH_RE), and block reasons quote the path"
+    fi
+}
+
+# Checks HOME, scrubs the environment, prints the interpreter, builds the temp
 # dir. Ends the run with a FAIL when a precondition is missing.
 probe_setup() {
-    local temp_root created_dir python_path python_facts session_hash
+    local temp_root created_dir python_path python_facts session_hash normalised_home unusable_reason
     case "${HOME:-}" in
         /*) ;;
         *)
@@ -823,7 +1084,15 @@ probe_setup() {
             setup_fail "HOME is not an absolute path"
             ;;
     esac
+    # One spelling of HOME for the whole run: the dispatchers build their
+    # handler paths from it, and the probe compares paths as text.
+    normalised_home="$(cd "$HOME" 2>/dev/null && pwd -L)"
+    if [ -n "$normalised_home" ]; then
+        export HOME="$normalised_home"
+    fi
+    scrub_environment
     # First line of every run: a wrong interpreter explains a wall of failures.
+    # Resolved here, in the caller's directory, and used for everything.
     python_path="$(command -v python3)"
     python_facts="$(python3 -c 'import platform, sys; print(sys.executable); print(platform.python_version())' </dev/null 2>/dev/null)"
     PYTHON_BIN="${python_facts%%$'\n'*}"
@@ -842,7 +1111,6 @@ probe_setup() {
         setup_fail "hooks dir not found: $HOOKS_DIR"
     fi
 
-    scrub_environment
     export PYTHONDONTWRITEBYTECODE=1
     # Unique per run: a state file left by an earlier run cannot change a verdict.
     PROBE_SESSION_ID="probe-live-hooks-$$-$RANDOM"
@@ -852,6 +1120,7 @@ probe_setup() {
     trap 'on_signal 130' INT
     trap 'on_signal 143' TERM
     trap 'on_signal 129' HUP
+    trap 'on_signal 141' PIPE
     # An explicit template: macOS `mktemp -d` alone ignores TMPDIR.
     temp_root="${TMPDIR:-/tmp}"
     WORK_DIR="$(mktemp -d "${temp_root%/}/probe-live-hooks.XXXXXXXX")"
@@ -865,13 +1134,14 @@ probe_setup() {
         WORK_DIR="$created_dir"
         setup_fail "cannot resolve the temp dir $created_dir"
     fi
-    if printf '%s\n' "$WORK_DIR" | grep -E -q -e "$MIGRATION_PATH_RE"; then
-        setup_fail "unusable TMPDIR: $WORK_DIR lies below a migration directory, where write-guard.py blocks every Edit of a file that is not in a repository; run the probe with TMPDIR set elsewhere"
+    unusable_reason="$(unusable_work_dir_reason)"
+    if [ -n "$unusable_reason" ]; then
+        setup_fail "unusable TMPDIR: $WORK_DIR: $unusable_reason; run the probe with TMPDIR set elsewhere"
     fi
 
     # Hooks keep files under TMPDIR and append to these two files as part of
     # normal work; all of it stays in the temp dir.
-    if ! mkdir "$WORK_DIR/tmp"; then
+    if ! mkdir "$WORK_DIR/tmp" "$WORK_DIR/running"; then
         setup_fail "cannot create $WORK_DIR/tmp"
     fi
     export TMPDIR="$WORK_DIR/tmp"
@@ -884,6 +1154,7 @@ probe_setup() {
     STATUS_FILE="$WORK_DIR/run-status"
     EVENT_FILE="$WORK_DIR/event.json"
     MANIFEST_FILE="$WORK_DIR/manifest.tsv"
+    FIXED_PATHS_FILE="$WORK_DIR/fixed-paths.tsv"
     EVENTS_DIR="$WORK_DIR/events"
     HELPER="$WORK_DIR/probe_helper.py"
     HOOK_CWD="$WORK_DIR"
@@ -901,6 +1172,9 @@ probe_setup() {
     fi
     SESSION_STATE_HASH="$session_hash"
     echo "session: $PROBE_SESSION_ID (hook state files carry $SESSION_STATE_HASH)"
+
+    # Before any hook runs: which fixed files that hooks name are not there yet.
+    FIXED_PATHS_TO_REMOVE="$(helper fixed-paths "$HOOKS_DIR" "$HOOK_STATE_DIR" "$FIXED_PATHS_FILE")"
 
     if ! build_canary_home; then
         setup_fail "cannot build the throwaway HOME"
@@ -928,7 +1202,7 @@ emit_lines() {
 helper_pass() {
     local pass_name="$1" helper_status
     shift
-    interruptible helper "$@" >"$PASS_FILE" 2>"$STDERR_FILE"
+    helper_job "$@" >"$PASS_FILE" 2>"$STDERR_FILE"
     helper_status=$?
     emit_lines "$PASS_FILE"
     if [ "$helper_status" -ne 0 ]; then
@@ -949,7 +1223,8 @@ manifest_pass() {
 direct_pass() {
     helper_pass "handler" direct "$MANIFEST_FILE" "$EVENTS_DIR" "$SESSION_START_SKIP" \
         "$HANDLER_STDERR_CRASH_RE" "$HOOK_CRASH_MARKER" "$HOOKS_DIR" "$UNHEALTHY_MARKER" \
-        "$UNHEALTHY_ENTRY_RE" "$CANARY_HOME" "$CANARY_NAME" "$DIRECT_RUN_TIMEOUT_SECONDS"
+        "$UNHEALTHY_ENTRY_RE" "$CANARY_HOME" "$CANARY_NAMES" "$FIXED_PATHS_FILE" \
+        "$DIRECT_RUN_TIMEOUT_SECONDS"
 }
 
 # make_event <hook event name> <tool name> <tool_response stdout> [<tool_input key> <value> ...]
@@ -962,26 +1237,38 @@ save_event() {
     printf '%s\n' "$3" >"$EVENTS_DIR/$1-$2.json"
 }
 
-# send_event <event json> <command ...>
-# Runs the command from HOOK_CWD with the event on stdin and a time limit, and
-# leaves its streams in the two files. RUN_STATUS becomes the exit code,
-# `timeout`, or `invalid-event` for an event that is empty or not JSON (which
-# is never sent); it stays empty when the helper itself could not run.
+# send_event <dispatcher file> <event json> <command ...>
+# Runs the command from HOOK_CWD with the event on stdin and a time limit
+# (DISPATCHER_TIMEOUT_SECONDS), and leaves its streams in the two files.
+# RUN_STATUS becomes the exit code, `timeout`, `invalid-event` for an event that
+# is empty or not JSON (which is never sent), or `not-run` when this dispatcher
+# already hit the limit in this run; it stays empty when the helper itself
+# could not run.
 send_event() {
-    local event="$1"
-    shift
+    local dispatcher="$1" event="$2"
+    shift 2
+    LAST_DISPATCHER="$dispatcher"
     : >"$STDOUT_FILE"
     : >"$STDERR_FILE"
     : >"$STATUS_FILE"
     printf '%s\n' "$event" >"$EVENT_FILE"
-    interruptible helper run "$DISPATCHER_TIMEOUT_SECONDS" "$STATUS_FILE" "$HOOK_CWD" \
+    case " $UNANSWERING_DISPATCHERS " in
+        *" $dispatcher "*)
+            RUN_STATUS="not-run"
+            return 0
+            ;;
+    esac
+    helper_job run "$DISPATCHER_TIMEOUT_SECONDS" "$STATUS_FILE" "$HOOK_CWD" \
         "$EVENT_FILE" "$@" >"$STDOUT_FILE" 2>"$STDERR_FILE"
     RUN_STATUS="$(cat "$STATUS_FILE")"
+    if [ "$RUN_STATUS" = "timeout" ]; then
+        UNANSWERING_DISPATCHERS="$UNANSWERING_DISPATCHERS $dispatcher"
+    fi
 }
 
 # run_dispatcher <dispatcher file> <event json>
 run_dispatcher() {
-    send_event "$2" python3 "$HOOKS_DIR/$1"
+    send_event "$1" "$2" "$PYTHON_BIN" "$HOOKS_DIR/$1"
 }
 
 # crash_reason: prints why the last run counts as broken, or nothing.
@@ -990,6 +1277,8 @@ crash_reason() {
         echo "the probe built an event that is empty or not valid JSON"
     elif [ "$RUN_STATUS" = "timeout" ]; then
         echo "no answer within ${DISPATCHER_TIMEOUT_SECONDS}s; the probe stopped it"
+    elif [ "$RUN_STATUS" = "not-run" ]; then
+        echo "not run: $LAST_DISPATCHER gave no answer within its time limit earlier in this run"
     elif [ -z "$RUN_STATUS" ]; then
         echo "the probe helper could not run the hook"
     elif [ "$RUN_STATUS" != "0" ]; then
@@ -1064,6 +1353,12 @@ resolved_dir() {
     (cd "$1" 2>/dev/null && pwd -P)
 }
 
+# probe_git <git arguments ...>: git for the probe's own commands. The caller's
+# git hooks (a global core.hooksPath) are not run for them.
+probe_git() {
+    git -c core.hooksPath=/dev/null "$@"
+}
+
 # init_scratch_repo <dir>: `git init` the directory. The git dir is named on
 # the command line, so not even a GIT_DIR in the environment can send the init
 # into another repository. Returns 2, before anything else is written or
@@ -1071,10 +1366,10 @@ resolved_dir() {
 init_scratch_repo() {
     local scratch_repo="$1" expected_root actual_root actual_git_dir
     mkdir -p "$scratch_repo" || return 1
-    git --git-dir="$scratch_repo/.git" --work-tree="$scratch_repo" init -q -b probe-branch || return 1
+    probe_git --git-dir="$scratch_repo/.git" --work-tree="$scratch_repo" init -q -b probe-branch || return 1
     expected_root="$(resolved_dir "$scratch_repo")"
-    actual_root="$(resolved_dir "$(git -C "$scratch_repo" rev-parse --show-toplevel)")"
-    actual_git_dir="$(resolved_dir "$(git -C "$scratch_repo" rev-parse --absolute-git-dir)")"
+    actual_root="$(resolved_dir "$(probe_git -C "$scratch_repo" rev-parse --show-toplevel)")"
+    actual_git_dir="$(resolved_dir "$(probe_git -C "$scratch_repo" rev-parse --absolute-git-dir)")"
     if [ -z "$expected_root" ] || [ "$actual_root" != "$expected_root" ] ||
         [ "$actual_git_dir" != "$expected_root/.git" ]; then
         return 2
@@ -1088,7 +1383,7 @@ build_scratch_repo() {
     init_scratch_repo "$scratch_repo" || return
     printf '[project]\nname = "probe"\nversion = "0"\n' >"$scratch_repo/pyproject.toml" || return 1
     printf 'PROBE_VALUE = 1\n' >"$scratch_repo/probe_module.py" || return 1
-    git -C "$scratch_repo" add -f probe_module.py
+    probe_git -C "$scratch_repo" add -f probe_module.py
 }
 
 # scratch_repo_ready <probe name> <status of the build>: records the FAIL for a
@@ -1103,50 +1398,83 @@ scratch_repo_ready() {
     return "$2"
 }
 
-# prepare_commit_event <probe name>: builds the scratch repo once and leaves a
-# commit event aimed at it in SCRATCH_COMMIT_EVENT. The event is only evaluated
-# by the guard; nothing is ever committed.
+# prepare_commit_event <probe name>: builds the scratch repo once and leaves two
+# commit events aimed at it: SCRATCH_COMMIT_EVENT names the repo with `-C`,
+# PLAIN_COMMIT_EVENT does not and is sent with the guard started inside the
+# repo. The events are only evaluated by the guard; nothing is ever committed.
 prepare_commit_event() {
-    local scratch_repo="$WORK_DIR/scratch-repo" quoted_repo
+    local quoted_repo
+    SCRATCH_REPO="$WORK_DIR/scratch-repo"
     if [ -n "$SCRATCH_COMMIT_EVENT" ]; then
         return 0
     fi
-    build_scratch_repo "$scratch_repo" >"$STDOUT_FILE" 2>"$STDERR_FILE"
+    build_scratch_repo "$SCRATCH_REPO" >"$STDOUT_FILE" 2>"$STDERR_FILE"
     scratch_repo_ready "$1" "$?" || return
-    quoted_repo="$(printf '%q' "$scratch_repo")"
+    quoted_repo="$(printf '%q' "$SCRATCH_REPO")"
     SCRATCH_COMMIT_EVENT="$(make_event PreToolUse Bash "" command "git -C $quoted_repo commit -m \"fix: probe\"")"
+    PLAIN_COMMIT_EVENT="$(make_event PreToolUse Bash "" command "$PLAIN_COMMIT_COMMAND")"
 }
 
-commit_probe() {
-    local probe_name="pretooluse-dispatcher commit (must block)"
-    prepare_commit_event "$probe_name" || return
-    must_block_probe "$probe_name" "pretooluse-dispatcher.py" "$SCRATCH_COMMIT_EVENT" \
+# commit_must_block <probe name> <commit event>
+commit_must_block() {
+    must_block_probe "$1" "pretooluse-dispatcher.py" "$2" \
         "$COMMIT_GATE_MARKER" "$COMMIT_GATE_WRONG_REASON_RE"
 }
 
-# The counterpart of commit_probe: once a test run and a lint run are on
-# record for this session, the same commit must go through. A guard that
-# blocks every commit fails here.
-commit_allowed_probe() {
-    local probe_name="pretooluse-dispatcher commit after tests and lint" command
+# The commit gate with nothing on record: both spellings of the commit must be
+# blocked.
+commit_probe() {
+    local probe_name="pretooluse-dispatcher commit (must block)"
     prepare_commit_event "$probe_name" || return
-    while IFS= read -r command; do
-        benign_probe "pretooluse-dispatcher Bash $command" "pretooluse-dispatcher.py" \
-            "$(make_event PreToolUse Bash "" command "$command")"
-        benign_probe "posttooluse-dispatcher Bash $command" "posttooluse-dispatcher.py" \
-            "$(make_event PostToolUse Bash "" command "$command")"
-    done <<<"$GATE_EVIDENCE_COMMANDS"
-    benign_probe "$probe_name" "pretooluse-dispatcher.py" "$SCRATCH_COMMIT_EVENT"
+    commit_must_block "$probe_name" "$SCRATCH_COMMIT_EVENT"
+    HOOK_CWD="$SCRATCH_REPO"
+    commit_must_block "pretooluse-dispatcher commit without -C (must block)" "$PLAIN_COMMIT_EVENT"
+    HOOK_CWD="$WORK_DIR"
 }
 
-# write_plan <status>: (re)writes the plan file of the plan repo.
+# send_gate_evidence <command> <probe name suffix>: the two events of one run
+# of a command that counts as gate evidence.
+send_gate_evidence() {
+    benign_probe "pretooluse-dispatcher Bash $1$2" "pretooluse-dispatcher.py" \
+        "$(make_event PreToolUse Bash "" command "$1")"
+    benign_probe "posttooluse-dispatcher Bash $1$2" "posttooluse-dispatcher.py" \
+        "$(make_event PostToolUse Bash "" command "$1")"
+}
+
+# The counterparts of commit_probe. After each evidence command alone (the
+# session's hook state is forgotten first) the commit must still be blocked: a
+# guard that has lost half of its checklist fails here. Once every evidence
+# command is on record the same commit must go through: a guard that blocks
+# every commit fails here.
+commit_gate_probes() {
+    local probe_name="pretooluse-dispatcher commit" command last_command=""
+    prepare_commit_event "$probe_name after tests and lint" || return
+    while IFS= read -r command; do
+        remove_session_state
+        send_gate_evidence "$command" ""
+        commit_must_block "$probe_name after only $command (must block)" "$SCRATCH_COMMIT_EVENT"
+        last_command="$command"
+    done <<<"$GATE_EVIDENCE_COMMANDS"
+    # The last command's run is still on record: add the others to it.
+    while IFS= read -r command; do
+        if [ "$command" != "$last_command" ]; then
+            send_gate_evidence "$command" " (second run)"
+        fi
+    done <<<"$GATE_EVIDENCE_COMMANDS"
+    benign_probe "$probe_name after tests and lint" "pretooluse-dispatcher.py" "$SCRATCH_COMMIT_EVENT"
+}
+
+# write_plan <status> [<box>]: (re)writes the plan file of the plan repo. The
+# second-opinion box is open unless <box> is `x`.
 write_plan() {
     # shellcheck disable=SC2059  # the format is the variable
-    printf -- "$PLAN_FILE_FORMAT" "$1" >"$PLAN_FILE"
+    printf -- "$PLAN_FILE_FORMAT" "$1" "${2:- }" >"$PLAN_FILE"
 }
 
 # prepare_plan_repo <probe name>: builds, once, a second scratch repo that
-# holds nothing but one plan file with status `planned`.
+# holds nothing but one plan file with status `planned`. Its own exclude file
+# re-includes everything, so the caller's global gitignore cannot hide an
+# untracked file in it.
 prepare_plan_repo() {
     PLAN_REPO="$WORK_DIR/plan-repo"
     PLAN_FILE="$PLAN_REPO/docs/plans/probe-plan.md"
@@ -1155,7 +1483,9 @@ prepare_plan_repo() {
     fi
     init_scratch_repo "$PLAN_REPO" >"$STDOUT_FILE" 2>"$STDERR_FILE"
     scratch_repo_ready "$1" "$?" || return
-    mkdir -p "$PLAN_REPO/docs/plans" && write_plan "planned"
+    mkdir -p "$PLAN_REPO/.git/info" "$PLAN_REPO/docs/plans" || return 1
+    printf '!*\n' >>"$PLAN_REPO/.git/info/exclude"
+    write_plan "planned"
 }
 
 # plan_edit_event <status before> <status after>
@@ -1165,9 +1495,7 @@ plan_edit_event() {
 
 # clean-tree-gate.py through the Edit route: the plan is started (the gate
 # snapshots the tree, under the probe's TMPDIR), may be completed over a clean
-# tree, and may not be completed once an uncommitted file has appeared. The
-# file is staged with `add -f`, so it counts as uncommitted work whatever the
-# caller's global gitignore says about untracked files.
+# tree, and may not be completed once an untracked file has appeared.
 plan_completion_probe() {
     local probe_name="pretooluse-dispatcher plan completion Edit"
     prepare_plan_repo "$probe_name (must block)" || return
@@ -1177,13 +1505,14 @@ plan_completion_probe() {
     benign_probe "$probe_name, clean tree" "pretooluse-dispatcher.py" \
         "$(plan_edit_event "in-progress" "complete")"
     printf 'work\n' >"$PLAN_REPO/uncommitted-work.txt"
-    git -C "$PLAN_REPO" add -f uncommitted-work.txt >/dev/null 2>&1
     must_block_probe "$probe_name, uncommitted work (must block)" "pretooluse-dispatcher.py" \
         "$(plan_edit_event "in-progress" "complete")" "$PLAN_COMPLETION_BLOCK_MARKER"
 }
 
 # coding-team-lifecycle.py through the Skill route. The hook looks for an open
-# plan in the repo it is started from, so these two runs start in the plan repo.
+# plan in the repo it is started from, so these runs start in the plan repo:
+# an open plan with the box open (blocked), with the box checked (allowed), and
+# no open plan (allowed).
 skill_gate_probe() {
     local probe_name="posttooluse-dispatcher Skill coding-team" skill_event
     prepare_plan_repo "$probe_name, open plan (must block)" || return
@@ -1192,43 +1521,71 @@ skill_gate_probe() {
     write_plan "in-progress"
     must_block_probe "$probe_name, open plan (must block)" "posttooluse-dispatcher.py" \
         "$skill_event" "$SKILL_GATE_BLOCK_MARKER"
+    write_plan "in-progress" "x"
+    benign_probe "$probe_name, open plan with the box checked" "posttooluse-dispatcher.py" "$skill_event"
     write_plan "complete"
     benign_probe "$probe_name, no open plan" "posttooluse-dispatcher.py" "$skill_event"
     HOOK_CWD="$WORK_DIR"
 }
 
-# Runs the dispatcher with the throwaway HOME. The health check must list the
-# canary as unhealthy (proof the checks ran) and no other hook.
+# Runs the dispatcher with the throwaway HOME. The health check must list both
+# canaries as unhealthy (proof the checks ran) and no other hook. The time
+# limit is the session-start one for this run and its verdict.
 session_start_probe() {
-    send_event '{"hook_event_name": "SessionStart", "source": "startup"}' \
+    local DISPATCHER_TIMEOUT_SECONDS="$SESSION_START_TIMEOUT_SECONDS"
+    send_event "session-start-dispatcher.py" '{"hook_event_name": "SessionStart", "source": "startup"}' \
         env HOME="$CANARY_HOME" CT_SESSION_DISPATCHER_SKIP="$SESSION_START_SKIP" \
-        python3 "$HOOKS_DIR/session-start-dispatcher.py"
+        "$PYTHON_BIN" "$HOOKS_DIR/session-start-dispatcher.py"
     judge "session-start-dispatcher" session-report "$STDOUT_FILE" "$HOOKS_DIR" "$UNHEALTHY_MARKER" \
-        "$UNHEALTHY_ENTRY_RE" "$HEALTH_CHECK_NAME" "$CANARY_NAME"
+        "$UNHEALTHY_ENTRY_RE" "$HEALTH_CHECK_NAME" "$CANARY_NAMES"
+    echo "SKIP session-start-dispatcher ${SESSION_START_SKIP//,/, } (kept out of the dispatcher run and not started directly: network, non-repo or engram. Under the throwaway HOME the health check runs \`bash -n\` on a *.sh among them and starts a *.py among them with an empty event if it has an entry in the hooks dir; one that has none is compiled, nothing more)"
 }
 
 # send_prompt <prompt>: prompt-dispatcher.py limited to the one guard, with the
 # throwaway HOME. Its other hooks are not started.
 send_prompt() {
-    send_event "$(helper prompt-event "$1")" env HOME="$CANARY_HOME" \
-        python3 "$HOOKS_DIR/prompt-dispatcher.py" --only "$PROMPT_GUARD_HANDLER"
+    send_event "prompt-dispatcher.py" "$(helper prompt-event "$1")" env HOME="$CANARY_HOME" \
+        "$PYTHON_BIN" "$HOOKS_DIR/prompt-dispatcher.py" --only "$PROMPT_GUARD_HANDLER"
 }
 
-# paul-apply-review-guard.py through the prompt route. Needs the manifest: the
-# dispatcher names its hooks by absolute path, and one that points outside this
-# hooks dir (a path written for another HOME) is not this tree's guard.
+# prepare_paul_plan: writes the PAUL plan both review guards are asked about,
+# below the directory the hooks are started from, and removes its review
+# artifact.
+prepare_paul_plan() {
+    PAUL_PLAN_FILE="$WORK_DIR/$PAUL_PLAN_PATH"
+    PAUL_REVIEW_FILE="$WORK_DIR/$PAUL_REVIEW_PATH"
+    mkdir -p "${PAUL_PLAN_FILE%/*}" || return 1
+    printf '# Probe plan\n' >"$PAUL_PLAN_FILE"
+    rm -f "$PAUL_REVIEW_FILE"
+}
+
+# write_plan_review: the review artifact that makes the PAUL plan a reviewed one.
+write_plan_review() {
+    # shellcheck disable=SC2059  # the format is the variable
+    printf -- "$PAUL_REVIEW_FORMAT" "$(helper plan-hash "$PAUL_PLAN_FILE")" >"$PAUL_REVIEW_FILE"
+}
+
+# paul-apply-review-guard.py through the prompt route: the /paul:apply prompt
+# is blocked while the plan has no review artifact and goes through once it has
+# a valid one. Needs the manifest: the dispatcher names its hooks by absolute
+# path, and one that points outside this hooks dir (a path written for another
+# HOME) is not this tree's guard.
 prompt_probe() {
-    local probe_name="prompt-dispatcher /paul:apply (must block)" tab
+    local probe_name="prompt-dispatcher /paul:apply" tab
     tab="$(printf '\t')"
     if grep -q -x -F -e "prompt${tab}$HOOKS_DIR/$PROMPT_GUARD_HANDLER" "$MANIFEST_FILE" 2>/dev/null; then
+        prepare_paul_plan
         send_prompt "$PROMPT_GUARD_PROMPT"
-        judge_must_block "$probe_name" "$PROMPT_GUARD_BLOCK_MARKER"
+        judge_must_block "$probe_name (must block)" "$PROMPT_GUARD_BLOCK_MARKER"
+        write_plan_review
+        send_prompt "$PROMPT_GUARD_PROMPT"
+        judge_benign "$probe_name, reviewed plan"
         send_prompt "Summarise the probe run."
         judge_benign "prompt-dispatcher benign prompt"
     elif grep -q -E -e "^prompt-outside${tab}.*/$PROMPT_GUARD_HANDLER\$" "$MANIFEST_FILE" 2>/dev/null; then
         echo "SKIP must-block $PROMPT_GUARD_HANDLER (prompt-dispatcher.py routes it outside this hooks dir)"
     else
-        record_fail "$probe_name" "prompt-dispatcher.py has no usable route to $PROMPT_GUARD_HANDLER"
+        record_fail "$probe_name (must block)" "prompt-dispatcher.py has no usable route to $PROMPT_GUARD_HANDLER"
     fi
     echo "SKIP prompt-dispatcher other hooks (only $PROMPT_GUARD_HANDLER is run through it: the rest are non-repo hooks or consume CI failure markers; they are compiled, manifest-checked and started with an empty event by the health check under the throwaway HOME, nothing more)"
 }
@@ -1248,12 +1605,17 @@ mock_edit_probes() {
             new_string "PROBE_VALUE = 2")"
 }
 
-# paul-apply-agent-guard.py through the Agent route. Its must-allow counterpart
-# is the benign Agent event.
+# paul-apply-agent-guard.py through the Agent route: the dispatch is blocked
+# while the plan has no review artifact and goes through once it has a valid
+# one.
 agent_plan_probe() {
-    must_block_probe "pretooluse-dispatcher Agent plan dispatch (must block)" "pretooluse-dispatcher.py" \
-        "$(make_event PreToolUse Agent "" description "probe" prompt "$AGENT_PLAN_PROMPT")" \
+    local probe_name="pretooluse-dispatcher Agent plan dispatch" agent_event
+    agent_event="$(make_event PreToolUse Agent "" description "probe" prompt "$AGENT_PLAN_PROMPT")"
+    prepare_paul_plan
+    must_block_probe "$probe_name (must block)" "pretooluse-dispatcher.py" "$agent_event" \
         "$AGENT_PLAN_BLOCK_MARKER"
+    write_plan_review
+    benign_probe "$probe_name, reviewed plan" "pretooluse-dispatcher.py" "$agent_event"
 }
 
 # Builds the benign events and keeps them for the direct-handler pass, which
@@ -1282,7 +1644,7 @@ build_benign_events() {
     save_event posttooluse Skill "$POST_SKILL_EVENT"
 }
 
-# Every probe of a PreToolUse guard. commit_allowed_probe also sends the two
+# Every probe of a PreToolUse guard. commit_gate_probes also sends the
 # PostToolUse events that belong to its test and lint runs.
 pretooluse_probes() {
     benign_probe "pretooluse-dispatcher Edit" "pretooluse-dispatcher.py" "$PRE_EDIT_EVENT"
@@ -1294,7 +1656,7 @@ pretooluse_probes() {
     mock_edit_probes
     agent_plan_probe
     plan_completion_probe
-    commit_allowed_probe
+    commit_gate_probes
 }
 
 posttooluse_probes() {
