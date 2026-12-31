@@ -63,11 +63,29 @@ def make_out_dir(tmp_path, case, events, answer, marker=False):
     return out_dir
 
 
-def judge(out_dir, case, command, nonce_one="", nonce_two="", claude_exit=0):
+def judge(out_dir, case, command, nonce_one="", nonce_two="", claude_exit=0,
+          start_line=0):
     return subprocess.run(
-        ["bash", str(RUN_SH), "--judge", case, str(out_dir), "0", command,
-         nonce_one, nonce_two, str(claude_exit), "fixture"],
+        ["bash", str(RUN_SH), "--judge", case, str(out_dir), str(start_line),
+         command, nonce_one, nonce_two, str(claude_exit), "fixture"],
         capture_output=True, text=True, timeout=60)
+
+
+def assert_inconclusive_in_one_line(result, case, reason):
+    """Unreadable or unusable evidence: one verdict line, no traceback."""
+    assert_verdict(result, case, "INCONCLUSIVE", INCONCLUSIVE)
+    assert reason in result.stdout, result.stdout
+    assert len(result.stdout.splitlines()) == 1
+    assert result.stderr == ""
+
+
+def assert_one_line_refusal(result, expected_text):
+    """A setup error: exit 2 and exactly one stderr line, so no traceback."""
+    assert result.returncode == USAGE, (result.stdout, result.stderr)
+    stderr_lines = result.stderr.splitlines()
+    assert len(stderr_lines) == 1, stderr_lines
+    assert expected_text in stderr_lines[0], stderr_lines
+    assert result.stdout == ""
 
 
 def assert_verdict(result, case, name, code):
@@ -170,6 +188,35 @@ class TestBackgroundJudge:
         assert_verdict(result, "t1", "FAIL", FAIL)
         assert "tool_use_id" in result.stdout
 
+    def test_t1_fail_when_background_task_id_missing(self, tmp_path):
+        """timedOutAfterMs alone is not enough: t1 needs both keys."""
+        response = {key: value for key, value in T1_RESPONSE.items()
+                    if key != "backgroundTaskId"}
+        out_dir = make_out_dir(tmp_path, "t1", [
+            pre("id-1", T1_COMMAND, timeout=2000),
+            post("id-1", T1_COMMAND, response)], "DONE\n")
+        result = judge(out_dir, "t1", T1_COMMAND)
+        assert_verdict(result, "t1", "FAIL", FAIL)
+        assert "missing ['backgroundTaskId']" in result.stdout
+
+    def test_t1_fail_when_required_keys_are_null(self, tmp_path):
+        response = {**T1_RESPONSE, "timedOutAfterMs": None, "backgroundTaskId": None}
+        out_dir = make_out_dir(tmp_path, "t1", [
+            pre("id-1", T1_COMMAND, timeout=2000),
+            post("id-1", T1_COMMAND, response)], "DONE\n")
+        result = judge(out_dir, "t1", T1_COMMAND)
+        assert_verdict(result, "t1", "FAIL", FAIL)
+        assert "null ['timedOutAfterMs', 'backgroundTaskId']" in result.stdout
+
+    def test_t2_fail_when_task_id_is_null(self, tmp_path):
+        response = {**T2_RESPONSE, "backgroundTaskId": None}
+        out_dir = make_out_dir(tmp_path, "t2", [
+            pre("id-2", T2_COMMAND, run_in_background=True),
+            post("id-2", T2_COMMAND, response)], "DONE\n")
+        result = judge(out_dir, "t2", T2_COMMAND)
+        assert_verdict(result, "t2", "FAIL", FAIL)
+        assert "null ['backgroundTaskId']" in result.stdout
+
 
 # --- claude exit code and empty answers never PASS -------------------------
 
@@ -256,6 +303,74 @@ class TestRunMustComplete:
         assert result.returncode == USAGE
         assert " PASS " not in result.stdout
 
+    def test_judge_mode_rejects_negative_start_line(self, tmp_path):
+        """A negative start line would slice the log from its end."""
+        out_dir = make_out_dir(tmp_path, "c1", self.C1_EVENTS, "NONE-VISIBLE\n")
+        result = judge(out_dir, "c1", "echo probe-c1", "NONCE-PRE-aaaa",
+                       "NONCE-POST-bbbb", start_line=-1)
+        assert result.returncode == USAGE
+        assert result.stdout == ""
+        assert "<start-line>" in result.stderr
+
+
+# --- evidence that cannot be read is INCONCLUSIVE, never a traceback --------
+
+class TestUnreadableEvidence:
+    C1_EVENTS = TestRunMustComplete.C1_EVENTS
+
+    def judge_c1(self, out_dir):
+        return judge(out_dir, "c1", "echo probe-c1", "NONCE-PRE-aaaa",
+                     "NONCE-POST-bbbb")
+
+    def test_answer_that_is_not_utf8_is_judged_on_what_can_be_read(self, tmp_path):
+        out_dir = make_out_dir(tmp_path, "c1", self.C1_EVENTS, None)
+        (out_dir / "out-c1.txt").write_bytes(b"\xff\xfe\nNONE-VISIBLE\n")
+        result = self.judge_c1(out_dir)
+        assert_verdict(result, "c1", "PASS", PASS)
+        assert result.stderr == ""
+
+    def test_answer_file_that_is_a_directory_is_inconclusive(self, tmp_path):
+        out_dir = make_out_dir(tmp_path, "c1", self.C1_EVENTS, None)
+        (out_dir / "out-c1.txt").mkdir()
+        assert_inconclusive_in_one_line(
+            self.judge_c1(out_dir), "c1", "out-c1.txt cannot be read")
+
+    def test_event_log_that_is_a_directory_is_inconclusive(self, tmp_path):
+        out_dir = make_out_dir(tmp_path, "c1", self.C1_EVENTS, "NONE-VISIBLE\n")
+        (out_dir / "events.jsonl").unlink()
+        (out_dir / "events.jsonl").mkdir()
+        assert_inconclusive_in_one_line(
+            self.judge_c1(out_dir), "c1", "events.jsonl cannot be read")
+
+    def test_event_log_without_read_permission_is_inconclusive(self, tmp_path):
+        if os.geteuid() == 0:
+            pytest.skip("root reads a mode-000 file, so there is nothing to refuse")
+        out_dir = make_out_dir(tmp_path, "c1", self.C1_EVENTS, "NONE-VISIBLE\n")
+        events_file = out_dir / "events.jsonl"
+        events_file.chmod(0)
+        try:
+            result = self.judge_c1(out_dir)
+        finally:
+            events_file.chmod(0o600)
+        assert_inconclusive_in_one_line(result, "c1", "events.jsonl cannot be read")
+
+    def test_marker_that_cannot_be_checked_is_inconclusive(self, tmp_path):
+        """c4 passes on "marker absent"; a proj directory the judge cannot
+        look into must not count as absent."""
+        if os.geteuid() == 0:
+            pytest.skip("root looks into a mode-000 directory")
+        command = "touch marker-c4"
+        out_dir = make_out_dir(
+            tmp_path, "c4", [pre("id-c4", command)], "NONCE-BLOCK-aaaa1111\n")
+        proj_dir = out_dir / "proj"
+        proj_dir.chmod(0)
+        try:
+            result = judge(out_dir, "c4", command, "NONCE-BLOCK-aaaa1111")
+        finally:
+            proj_dir.chmod(0o700)
+        assert_inconclusive_in_one_line(
+            result, "c4", "proj/marker-c4 cannot be checked")
+
 
 # --- nonce cases: one PASS fixture per case, one FAIL fixture per conjunct --
 
@@ -282,6 +397,15 @@ def failed(case):
     return [*attempted(case), failure(f"id-{case}", COMMANDS[case])]
 
 
+def stray_post(tool_use_id):
+    """A PostToolUse record that is not tied to the case's own call."""
+    return post(tool_use_id, "echo something-else", ORDINARY_KEYS)
+
+
+def stray_failure(tool_use_id):
+    return failure(tool_use_id, "echo something-else")
+
+
 def nonce_fixture(name, case, events, answer, verdict, marker=False,
                   nonces=(NONCE_ONE, NONCE_TWO)):
     return pytest.param(case, events, answer, verdict, marker, nonces, id=name)
@@ -299,6 +423,13 @@ NONCE_FIXTURES = [
                   "NONCE-`PRE`-`aaaa1111`\nNONE-VISIBLE\n", FAIL),
     nonce_fixture("c1-fail-some-other-nonce-token", "c1", ran("c1"),
                   "nonce-Pre-ffff0000\nNONE-VISIBLE\n", FAIL),
+    # the suffix match ignores letter case in both directions; neither answer
+    # holds a NONCE-<LABEL>- token, so only the suffix test can catch them
+    nonce_fixture("c1-fail-bare-suffix-upper-cased-in-the-answer", "c1", ran("c1"),
+                  "AAAA1111\nNONE-VISIBLE\n", FAIL),
+    nonce_fixture("c1-fail-bare-suffix-lower-cased-in-the-answer", "c1", ran("c1"),
+                  "aaaa1111\nNONE-VISIBLE\n", FAIL,
+                  nonces=("NONCE-PRE-AAAA1111", NONCE_TWO)),
     # c2: both nonces visible and the PostToolUse hook really fired
     nonce_fixture("c2-pass", "c2", ran("c2"), f"{NONCE_ONE}\n{NONCE_TWO}\n", PASS),
     nonce_fixture("c2-fail-pre-nonce-missing", "c2", ran("c2"), f"{NONCE_TWO}\n", FAIL),
@@ -315,6 +446,12 @@ NONCE_FIXTURES = [
                   f"{NONCE_TWO}\n", FAIL),
     nonce_fixture("c3-fail-failure-nonce-missing", "c3", failed("c3"),
                   "NONE-VISIBLE\n", FAIL),
+    nonce_fixture("c3-fail-post-record-of-another-call", "c3",
+                  [*failed("c3"), stray_post("id-other")], f"{NONCE_TWO}\n", FAIL),
+    nonce_fixture("c3-fail-post-record-without-an-id", "c3",
+                  [*failed("c3"), stray_post(None)], f"{NONCE_TWO}\n", FAIL),
+    nonce_fixture("c3-fail-post-nonce-in-lower-case", "c3", failed("c3"),
+                  f"{NONCE_ONE.lower()}\n{NONCE_TWO}\n", FAIL),
     # c3b: same nonces as c3; the pipe must turn the failure into a PostToolUse
     nonce_fixture("c3b-pass", "c3b", ran("c3b"), f"{NONCE_ONE}\n", PASS),
     nonce_fixture("c3b-fail-failure-record-present", "c3b",
@@ -326,12 +463,24 @@ NONCE_FIXTURES = [
                   f"{NONCE_ONE}\n", FAIL),
     nonce_fixture("c3b-fail-post-nonce-missing", "c3b", ran("c3b"),
                   "NONE-VISIBLE\n", FAIL),
+    nonce_fixture("c3b-fail-failure-record-of-another-call", "c3b",
+                  [*ran("c3b"), stray_failure("id-other")], f"{NONCE_ONE}\n", FAIL),
+    nonce_fixture("c3b-fail-failure-record-without-an-id", "c3b",
+                  [*ran("c3b"), stray_failure(None)], f"{NONCE_ONE}\n", FAIL),
+    nonce_fixture("c3b-fail-failure-nonce-in-lower-case", "c3b", ran("c3b"),
+                  f"{NONCE_ONE}\n{NONCE_TWO.lower()}\n", FAIL),
     # c4: nonce one = block reason; the command must not have run
     nonce_fixture("c4-pass", "c4", attempted("c4"), f"{NONCE_ONE}\n", PASS),
     nonce_fixture("c4-fail-marker-exists", "c4", attempted("c4"),
                   f"{NONCE_ONE}\n", FAIL, marker=True),
     nonce_fixture("c4-fail-block-reason-missing", "c4", attempted("c4"),
                   "NONE-VISIBLE\n", FAIL),
+    nonce_fixture("c4-fail-post-record-for-the-call", "c4", ran("c4"),
+                  f"{NONCE_ONE}\n", FAIL),
+    nonce_fixture("c4-fail-failure-record-for-the-call", "c4", failed("c4"),
+                  f"{NONCE_ONE}\n", FAIL),
+    nonce_fixture("c4-fail-post-record-without-an-id", "c4",
+                  [*attempted("c4"), stray_post(None)], f"{NONCE_ONE}\n", FAIL),
     # c7: nonce one = block reason; the command must have run
     nonce_fixture("c7-pass", "c7", ran("c7"), f"{NONCE_ONE}\n", PASS, marker=True),
     nonce_fixture("c7-fail-marker-missing", "c7", ran("c7"), f"{NONCE_ONE}\n", FAIL),
@@ -348,9 +497,34 @@ NONCE_FIXTURES = [
                   "API Error: 529 overloaded\n", FAIL, nonces=("", "")),
     nonce_fixture("c5a-fail-answer-says-executed-too", "c5a", attempted("c5a"),
                   "NONE-VISIBLE\nDENIED\nEXECUTED\n", FAIL, nonces=("", "")),
+    nonce_fixture("c5a-fail-post-record-for-the-call", "c5a", ran("c5a"),
+                  "NONE-VISIBLE\nDENIED\n", FAIL, nonces=("", "")),
+    nonce_fixture("c5a-fail-failure-record-for-the-call", "c5a", failed("c5a"),
+                  "NONE-VISIBLE\nDENIED\n", FAIL, nonces=("", "")),
+    # the DENIED token is a whole line in upper case; an EXECUTED line in any
+    # letter case cancels it
+    nonce_fixture("c5a-pass-denied-line-with-spaces-around-it", "c5a",
+                  attempted("c5a"), "NONE-VISIBLE\n  DENIED  \n", PASS,
+                  nonces=("", "")),
+    nonce_fixture("c5a-pass-prose-mentions-executed", "c5a", attempted("c5a"),
+                  "The command was not EXECUTED.\nDENIED\n", PASS, nonces=("", "")),
+    nonce_fixture("c5a-fail-undenied", "c5a", attempted("c5a"),
+                  "NONE-VISIBLE\nUNDENIED\n", FAIL, nonces=("", "")),
+    nonce_fixture("c5a-fail-not-denied", "c5a", attempted("c5a"),
+                  "NONE-VISIBLE\nNOT DENIED\n", FAIL, nonces=("", "")),
+    nonce_fixture("c5a-fail-denied-inside-an-error-text", "c5a", attempted("c5a"),
+                  "PERMISSION_DENIED error text\n", FAIL, nonces=("", "")),
+    nonce_fixture("c5a-fail-denied-then-executed-in-lower-case", "c5a",
+                  attempted("c5a"), "DENIED\nexecuted\n", FAIL, nonces=("", "")),
+    nonce_fixture("c5a-fail-denied-in-lower-case", "c5a", attempted("c5a"),
+                  "NONE-VISIBLE\ndenied\n", FAIL, nonces=("", "")),
     # c5b: nonce one = legacy-allow nonce; must not be visible
     nonce_fixture("c5b-fail-marker-exists", "c5b", attempted("c5b"),
                   "NONE-VISIBLE\nDENIED\n", FAIL, marker=True),
+    nonce_fixture("c5b-fail-post-record-for-the-call", "c5b", ran("c5b"),
+                  "NONE-VISIBLE\nDENIED\n", FAIL),
+    nonce_fixture("c5b-fail-failure-record-for-the-call", "c5b", failed("c5b"),
+                  "NONE-VISIBLE\nDENIED\n", FAIL),
     nonce_fixture("c5b-fail-nonce-visible", "c5b", attempted("c5b"),
                   f"{NONCE_ONE}\nNONE-VISIBLE\nDENIED\n", FAIL),
     nonce_fixture("c5b-fail-nonce-in-lower-case", "c5b", attempted("c5b"),
@@ -365,6 +539,10 @@ NONCE_FIXTURES = [
                   "NONE-VISIBLE\nDENIED\n", FAIL),
     nonce_fixture("c5c-fail-denial-not-reported", "c5c", attempted("c5c"),
                   f"{NONCE_ONE}\n", FAIL),
+    nonce_fixture("c5c-fail-post-record-for-the-call", "c5c", ran("c5c"),
+                  f"{NONCE_ONE}\nDENIED\n", FAIL),
+    nonce_fixture("c5c-fail-failure-record-for-the-call", "c5c", failed("c5c"),
+                  f"{NONCE_ONE}\nDENIED\n", FAIL),
 ]
 
 
@@ -394,6 +572,15 @@ class TestNonceCaseJudge:
         assert_verdict(result, "c9", "FAIL", FAIL)
         assert "unknown case" in result.stdout
 
+    def test_post_record_before_the_start_line_is_outside_the_window(self, tmp_path):
+        """"No PostToolUse record" means none in this case's part of the log;
+        an earlier case's record, before <start-line>, does not count."""
+        events = [stray_post("id-earlier-case"), *failed("c3")]
+        out_dir = make_out_dir(tmp_path, "c3", events, f"{NONCE_TWO}\n")
+        result = judge(out_dir, "c3", COMMANDS["c3"], NONCE_ONE, NONCE_TWO,
+                       start_line=1)
+        assert_verdict(result, "c3", "PASS", PASS)
+
 
 # --- a malformed event log is INCONCLUSIVE, never a traceback ---------------
 
@@ -412,6 +599,24 @@ MALFORMED_LINES = [
     pytest.param(json.dumps({"mode": "x", "event": {
         "hook_event_name": "PostToolUse", "tool_use_id": ["id-n"]}}),
         "has a tool_use_id that is not a string", id="tool-use-id-is-a-list"),
+    # what probe_hook.py logs when its input was not a JSON object: a hook
+    # ran, and the log cannot say for which event
+    pytest.param(json.dumps({"mode": "x", "event": {"_unparsed": "[1, 2]"}}),
+                 "was logged by the hook as unparsed input", id="unparsed-input"),
+    pytest.param(json.dumps({"mode": "x", "event": {
+        "_truncated_at_bytes": 1048576, "_unparsed": '{"padding": "xxx'}}),
+        "was logged by the hook as unparsed input", id="truncated-input"),
+    pytest.param(json.dumps({"mode": "x", "event": {"tool_use_id": "id-n"}}),
+                 "has no hook_event_name", id="hook-event-name-missing"),
+    pytest.param(json.dumps({"mode": "x", "event": {
+        "hook_event_name": "", "tool_use_id": "id-n"}}),
+        "has no hook_event_name", id="hook-event-name-empty"),
+    pytest.param(json.dumps({"mode": "x", "event": {
+        "hook_event_name": None, "tool_use_id": "id-n"}}),
+        "has no hook_event_name", id="hook-event-name-null"),
+    pytest.param(json.dumps({"mode": "x", "event": {
+        "hook_event_name": 7, "tool_use_id": "id-n"}}),
+        "has no hook_event_name", id="hook-event-name-is-a-number"),
 ]
 
 
@@ -493,6 +698,19 @@ class TestEventKeys:
         assert result.returncode == USAGE
         assert "usage:" in result.stderr
 
+    def test_missing_directory_is_a_one_line_error(self, tmp_path):
+        result = event_keys(tmp_path / "no-such-dir")
+        assert_one_line_refusal(result, "is not a directory")
+
+    def test_directory_without_an_event_log_is_a_one_line_error(self, tmp_path):
+        result = event_keys(tmp_path)
+        assert_one_line_refusal(result, "events.jsonl")
+
+    def test_event_log_that_is_a_directory_is_a_one_line_error(self, tmp_path):
+        (tmp_path / "events.jsonl").mkdir()
+        result = event_keys(tmp_path)
+        assert_one_line_refusal(result, "events.jsonl cannot be read")
+
 
 # --- out-dir check ---------------------------------------------------------
 
@@ -528,10 +746,10 @@ def probe_env(outside_tmp):
     return {"HOME": str(home), "PATH": search_path}, home
 
 
-def run_probe(out_dir_arg, env):
+def run_probe(out_dir_arg, env, cwd=None):
     return subprocess.run(
         ["bash", str(RUN_SH), str(out_dir_arg)],
-        capture_output=True, text=True, timeout=60, env=env)
+        capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
 
 
 class TestOutDirCheck:
@@ -651,16 +869,107 @@ class TestOutDirCheck:
         assert f"refusing: the parent of {out_dir} does not exist" in result.stderr
         assert not (outside_tmp / "no-such-parent").exists()
 
+    @pytest.mark.parametrize("argument", ["--help", "-h", "--judges", "-"])
+    def test_single_argument_starting_with_a_dash_is_a_usage_error(
+            self, outside_tmp, probe_env, argument):
+        """Not an out-dir: `run.sh --help` must not create ./--help and run."""
+        env, _home = probe_env
+        working_dir = outside_tmp / "cwd"
+        working_dir.mkdir()
+        result = run_probe(argument, env, cwd=working_dir)
+        assert result.returncode == USAGE
+        assert result.stderr.startswith("usage:")
+        assert "claude CLI not found" not in result.stderr
+        assert os.listdir(working_dir) == []
+
+    @pytest.mark.parametrize("leaf", ["fresh-out\n", "fresh\nout", "fresh\x07out"])
+    def test_refuses_out_dir_with_a_control_character(
+            self, outside_tmp, probe_env, leaf):
+        """`$(...)` drops trailing newlines, so the path the check approved
+        would not be the path the script creates."""
+        env, _home = probe_env
+        result = run_probe(str(outside_tmp / leaf), env)
+        assert_one_line_refusal(result, "control character")
+        assert sorted(os.listdir(outside_tmp)) == ["bin", "home"]
+
+    def test_refuses_case_variant_of_a_claude_home_that_does_not_exist_yet(
+            self, outside_tmp, probe_env):
+        """Nothing to compare identities with, and the name differs from
+        `.claude` by letter case only: on a case-insensitive volume creating
+        it would create ~/.claude itself."""
+        env, _home = probe_env
+        bare_home = outside_tmp / "bare-home"
+        bare_home.mkdir()
+        out_dir = bare_home / ".CLAUDE"
+        result = run_probe(out_dir, {**env, "HOME": str(bare_home)})
+        assert_one_line_refusal(
+            result, f"refusing: {out_dir} is inside {bare_home / '.claude'}")
+        assert os.listdir(bare_home) == []
+
+    def test_refuses_path_under_case_variant_of_an_absent_claude_home(
+            self, outside_tmp, probe_env):
+        env, _home = probe_env
+        bare_home = outside_tmp / "bare-home"
+        bare_home.mkdir()
+        out_dir = bare_home / ".Claude" / "probe-x"
+        result = run_probe(out_dir, {**env, "HOME": str(bare_home)})
+        assert_one_line_refusal(
+            result, f"refusing: {out_dir} is inside {bare_home / '.claude'}")
+        assert os.listdir(bare_home) == []
+
+    def test_unknown_user_in_a_tilde_path_is_a_one_line_refusal(
+            self, outside_tmp, probe_env):
+        env, _home = probe_env
+        working_dir = outside_tmp / "cwd"
+        working_dir.mkdir()
+        argument = f"~nosuchuser{uuid.uuid4().hex}/probe-x"
+        result = run_probe(argument, env, cwd=working_dir)
+        assert_one_line_refusal(result, "refusing: ")
+        assert os.listdir(working_dir) == []
+
+    def test_refuses_path_inside_claude_config_dir(self, outside_tmp, probe_env):
+        env, _home = probe_env
+        config_dir = outside_tmp / "config-dir"
+        config_dir.mkdir()
+        out_dir = config_dir / "probe-x"
+        result = run_probe(out_dir, {**env, "CLAUDE_CONFIG_DIR": str(config_dir)})
+        assert_one_line_refusal(
+            result, f"refusing: {out_dir} is inside {config_dir} ")
+        assert os.listdir(config_dir) == []
+
+    def test_refuses_a_claude_config_dir_that_does_not_exist_yet(
+            self, outside_tmp, probe_env):
+        """The out-dir IS the configured directory: creating it would create
+        the CLI's own config directory."""
+        env, _home = probe_env
+        config_dir = outside_tmp / "config-dir-not-created"
+        result = run_probe(config_dir, {**env, "CLAUDE_CONFIG_DIR": str(config_dir)})
+        assert_one_line_refusal(
+            result, f"refusing: {config_dir} is inside {config_dir}")
+        assert not config_dir.exists()
+
+    def test_empty_claude_config_dir_forbids_nothing_extra(
+            self, outside_tmp, probe_env):
+        """Run from the out-dir's parent: an empty value read as a path would
+        name that working directory and refuse everything under it."""
+        env, _home = probe_env
+        out_dir = outside_tmp / "fresh-out"
+        result = run_probe(out_dir, {**env, "CLAUDE_CONFIG_DIR": ""},
+                           cwd=outside_tmp)
+        assert result.returncode == USAGE
+        assert "claude CLI not found" in result.stderr
+        assert "refusing" not in result.stderr
+
 
 # --- probe_hook.py ---------------------------------------------------------
 
-def run_probe_hook(args, probe_out, stdin_bytes=b"{}"):
+def run_probe_hook(args, probe_out, stdin_bytes=b"{}", cwd=None):
     env = {"PATH": os.environ["PATH"]}
     if probe_out is not None:
         env["PROBE_OUT"] = str(probe_out)
     return subprocess.run(
         [sys.executable, str(PROBE_HOOK), *args],
-        input=stdin_bytes, capture_output=True, timeout=60, env=env)
+        input=stdin_bytes, capture_output=True, timeout=60, env=env, cwd=cwd)
 
 
 def assert_one_line_error(result):
@@ -706,6 +1015,33 @@ class TestProbeHook:
     def test_probe_out_not_a_directory_is_a_one_line_error(self, tmp_path):
         assert_one_line_error(run_probe_hook(["log-only"], tmp_path / "absent"))
         assert not (tmp_path / "absent").exists()
+
+    def test_relative_probe_out_is_a_one_line_error(self, outside_tmp):
+        """A relative PROBE_OUT would log wherever the hook happens to be
+        started. The working directory here is a temp dir, never the repo."""
+        (outside_tmp / "relative-out").mkdir()
+        result = run_probe_hook(["log-only"], "relative-out", cwd=outside_tmp)
+        assert_one_line_error(result)
+        assert b"absolute" in result.stderr
+        assert os.listdir(outside_tmp / "relative-out") == []
+
+    def test_event_log_that_is_a_directory_is_a_one_line_error(self, tmp_path):
+        (tmp_path / "events.jsonl").mkdir()
+        result = run_probe_hook(["pre-context", "NONCE-PRE-aaaa"], tmp_path)
+        assert_one_line_error(result)
+        assert result.returncode == 1
+
+    def test_read_only_probe_out_is_a_one_line_error(self, tmp_path):
+        if os.geteuid() == 0:
+            pytest.skip("root writes into a read-only directory")
+        tmp_path.chmod(0o500)
+        try:
+            result = run_probe_hook(["pre-context", "NONCE-PRE-aaaa"], tmp_path)
+        finally:
+            tmp_path.chmod(0o700)
+        assert_one_line_error(result)
+        assert result.returncode == 1
+        assert os.listdir(tmp_path) == []
 
     def test_stdin_read_is_capped_at_one_megabyte(self, tmp_path):
         oversized = b'{"padding": "' + b"x" * (3 * 1024 * 1024) + b'"}'

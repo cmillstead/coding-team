@@ -179,7 +179,9 @@ auditor when the task adds non-trivial code; `Coding Team Harness Engineer` when
 
 - Gate commands (verified this session): full suite
   `python3 -m pytest -q /Users/cevin/.claude/skills/coding-team --rootdir /Users/cevin/.claude/skills/coding-team`
-  → `1687 passed, 18 skipped, 1 xfailed` (the xfail is `test_clean_tree_gate.py::test_baseline_dirty_file_reedited_is_known_leak`,
+  → `1842 passed, 0 failed, 18 skipped, 1 xfailed` (count from the run of 2026-12-30 made after the
+  final Task 1 audit-fix round; it was 1687 when this handoff was first written, and it grows with
+  every task that adds tests. The xfail is `test_clean_tree_gate.py::test_baseline_dirty_file_reedited_is_known_leak`,
   expected). Lint: `ruff check /Users/cevin/.claude/skills/coding-team` → `Ruff: No issues found`
   (output is rtk-wrapped; that line is the pass).
 - From Task 3 on, after every hook edit: `bash /Users/cevin/.claude/skills/coding-team/scripts/probe-live-hooks.sh`
