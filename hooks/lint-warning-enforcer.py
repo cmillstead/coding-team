@@ -28,8 +28,18 @@ WARNING_PATTERNS = [
     re.compile(r'⚠'),
     re.compile(r'\bWARN\b'),
     re.compile(r'\bW\d{4}\b'),  # pylint W0612 style
-    re.compile(r'\b[1-9]\d*\s+warnings?'),
+    # A count above zero. The digit may follow a letter or a colour code
+    # ("x3 warnings", "\x1b[33m3 warnings"), and may be comma-grouped
+    # ("1,000 warnings"); it may not continue a number ("10" is not "0",
+    # "1.0 warnings" is not a count).
+    re.compile(r'(?<![\d.,])[1-9][\d,]*\s+warnings?'),
 ]
+
+# Sample lines come from command output: at most this many are quoted, and
+# each is cut to this many characters, so one huge line cannot flood the
+# context given to the model.
+MAX_SAMPLE_LINES = 5
+MAX_SAMPLE_LINE_CHARS = 300
 
 # Lines matching these are false positives — ignore them
 EXCLUSION_PATTERNS = [
@@ -75,8 +85,12 @@ def main():
             warning_lines.append(line.strip())
 
     if warning_lines:
-        sample = "\n".join(warning_lines[:5])
-        extra = f"\n... and {len(warning_lines) - 5} more" if len(warning_lines) > 5 else ""
+        sample = "\n".join(
+            line if len(line) <= MAX_SAMPLE_LINE_CHARS else line[:MAX_SAMPLE_LINE_CHARS] + "…"
+            for line in warning_lines[:MAX_SAMPLE_LINES]
+        )
+        hidden = len(warning_lines) - MAX_SAMPLE_LINES
+        extra = f"\n... and {hidden} more" if hidden > 0 else ""
         context(
             "PostToolUse",
             f"You are a zero-warning engineer. Fix all {len(warning_lines)} warnings before proceeding.\n\n"

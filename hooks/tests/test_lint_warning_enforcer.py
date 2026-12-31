@@ -145,21 +145,65 @@ class TestRealisticPostToolUseEvent:
             }
         }
 
-    @pytest.mark.parametrize("count", ["10", "20", "105"])
-    def test_counts_with_a_zero_digit_still_answer(self, run_hook, count):
-        event = _post_bash_event("ruff check src/", f"Found {count} warnings\n")
+    @pytest.mark.parametrize(
+        "count_line",
+        [
+            "10 warnings",
+            "20 warnings",
+            "105 warnings",
+            "1 warning",
+            "Found 12 warnings",
+            "Found 10 warnings",
+            # A thousands separator, a colour code and a letter directly in
+            # front of the count: each is still a count above zero.
+            "1,000 warnings",
+            "\x1b[33m3 warnings\x1b[0m",
+            "x3 warnings",
+        ],
+    )
+    def test_a_count_above_zero_answers(self, run_hook, count_line):
+        event = _post_bash_event("ruff check .", count_line + "\n")
         result = run_hook("lint-warning-enforcer.py", event)
-        assert f"{count} warnings" in _context_of(result)
+        assert f"Sample warnings:\n{count_line}\n" in _context_of(result)
 
     @pytest.mark.parametrize(
         "clean_output",
-        ["Found 0 warnings\n", "0 errors, 0 warnings\n", "0 warning\n", "12 errors, 0 warnings\n"],
+        [
+            "Found 0 warnings\n",
+            "0 errors, 0 warnings\n",
+            "0 warning\n",
+            "12 errors, 0 warnings\n",
+            "1.0 warnings\n",
+        ],
     )
     def test_zero_warnings_is_silent(self, run_hook, clean_output):
-        event = _post_bash_event("ruff check src/", clean_output)
+        event = _post_bash_event("ruff check .", clean_output)
         result = run_hook("lint-warning-enforcer.py", event)
         assert result.stdout == ""
         assert result.returncode == 0
+
+    def test_a_very_long_warning_line_is_cut_short(self, run_hook):
+        event = _post_bash_event("ruff check .", "warning: " + "x" * 100_000 + "\n")
+        result = run_hook("lint-warning-enforcer.py", event)
+        text = _context_of(result)
+        assert len(text) < 1000
+        assert "warning: xxx" in text
+        sample_line = text.split("Sample warnings:\n")[1].split("\n")[0]
+        assert sample_line == "warning: " + "x" * 291 + "…"
+
+    def test_a_line_at_the_length_cap_is_not_cut(self, run_hook):
+        line = "warning: " + "x" * 291
+        event = _post_bash_event("ruff check .", line + "\n")
+        result = run_hook("lint-warning-enforcer.py", event)
+        assert f"Sample warnings:\n{line}\n\n" in _context_of(result)
+
+    def test_at_most_five_sample_lines_are_shown(self, run_hook):
+        stdout = "".join(f"warning: number {index}\n" for index in range(1, 8))
+        event = _post_bash_event("ruff check .", stdout)
+        result = run_hook("lint-warning-enforcer.py", event)
+        text = _context_of(result)
+        assert "warning: number 5\n... and 2 more\n\n" in text
+        assert "warning: number 6" not in text
 
 
 class TestLintCleanOutput:
