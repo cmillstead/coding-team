@@ -165,7 +165,9 @@ from `phases/execution.md` + `phases/audit-loop.md`.
 - Then dispatch ONE implementer with all findings from both auditors, re-audit with FRESH auditors
   (max 3 rounds, stop-lines in the plan "Review-loop stop-lines"), mark Task 1 complete.
 - Re-running the probe costs ~11 short `claude -p --model haiku` calls and needs a fresh out-dir:
-  `bash /Users/cevin/.claude/skills/coding-team/scripts/hook-contract-probe/run.sh <new-empty-dir-outside-repo-and-~/.claude>`
+  `bash /Users/cevin/.claude/skills/coding-team/scripts/hook-contract-probe/run.sh <out-dir>`
+  where `<out-dir>` is a path that does not exist yet, outside the repo and ~/.claude (the script
+  creates it and refuses an existing directory)
   → expect `hook-contract-probe: ALL PASS (11 cases)`, exit 0.
 
 ### 2. Tasks 3 → 19, one at a time, in order

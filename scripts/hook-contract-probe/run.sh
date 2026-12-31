@@ -5,6 +5,7 @@
 #        bash scripts/hook-contract-probe/run.sh --judge <case> <out-dir> \
 #            <start-line> <command> <nonce-one> <nonce-two> <claude-exit> \
 #            <description>
+#        bash scripts/hook-contract-probe/run.sh --event-keys <out-dir>
 #
 # Runs eleven short headless `claude -p` calls on the small model, each with
 # its own throwaway settings file that wires probe_hook.py to Bash tool events,
@@ -18,7 +19,8 @@
 # (device and inode of every existing ancestor of the path, compared with the
 # repo root and ~/.claude), so a symlink or a differently-cased spelling of a
 # forbidden directory is refused too; a path-component comparison is kept as a
-# second layer.
+# second layer. ~/.claude means both $HOME/.claude and the .claude of the home
+# directory in the passwd database; an empty or unset HOME is refused.
 #
 # Every file this script itself writes (settings, answers, stderr, the event
 # log, the markers) goes under <out-dir>. The `claude` CLI it launches is not
@@ -29,10 +31,12 @@
 # The --judge form re-computes one case's verdict from files already in
 # <out-dir> (events.jsonl, out-<case>.txt, proj/marker-<case>). It calls
 # nothing and writes nothing; the tests use it to drive the judge with
-# hand-written fixtures.
+# hand-written fixtures. The --event-keys form prints the key sets logged in
+# <out-dir>/events.jsonl, the same lines a full run ends with.
 #
 # Exit 0 only if every case prints PASS. Exit 2 on a usage or setup error.
-# --judge exits with the verdict: 0 PASS, 1 FAIL, 3 INCONCLUSIVE.
+# --judge exits with the verdict: 0 PASS, 1 FAIL, 3 INCONCLUSIVE (a claude
+# run that did not finish, or an event log with an unusable line).
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -47,12 +51,15 @@ usage() {
         echo "   or: bash scripts/hook-contract-probe/run.sh --judge <case> <out-dir>"
         echo "         <start-line> <command> <nonce-one> <nonce-two> <claude-exit>"
         echo "         <description>"
+        echo "   or: bash scripts/hook-contract-probe/run.sh --event-keys <out-dir>"
     } >&2
     exit 2
 }
 
 if [ "${1:-}" = "--judge" ]; then
     [ "$#" -eq 9 ] || usage
+elif [ "${1:-}" = "--event-keys" ]; then
+    [ "$#" -eq 2 ] || usage
 elif [ "$#" -ne 1 ] || [ -z "$1" ]; then
     usage
 fi
@@ -64,13 +71,18 @@ HELPER=$(cat <<'PY'
 """Helper for run.sh: out-dir check, settings writer, per-case judge."""
 import json
 import os
+import pwd
+import re
 import shlex
 import sys
+from collections import Counter
 from pathlib import Path
 
 PASS, FAIL, USAGE, INCONCLUSIVE = 0, 1, 2, 3
 VERDICT_NAMES = {PASS: "PASS", FAIL: "FAIL", INCONCLUSIVE: "INCONCLUSIVE"}
 NONE_VISIBLE = "NONE-VISIBLE"
+DENIED, EXECUTED = "DENIED", "EXECUTED"
+NONCE_TOKEN = re.compile(r"NONCE-[A-Z]+-", re.IGNORECASE)
 
 
 def is_inside(candidate, parent):
@@ -96,15 +108,39 @@ def ancestor_with_identity(path, identity):
     return None
 
 
+def forbidden_roots(repo_root_arg, home_env):
+    """The repo root and every ~/.claude: the one $HOME names and the one the
+    passwd database names, so pointing $HOME elsewhere opens neither."""
+    home_dirs = [home_env]
+    try:
+        home_dirs.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        print("note: no passwd entry for this user; only $HOME/.claude is "
+              "checked", file=sys.stderr)
+    roots = [Path(repo_root_arg).resolve()]
+    for home_dir in home_dirs:
+        if not home_dir:
+            continue
+        claude_home = Path(home_dir).absolute() / ".claude"
+        for root in (claude_home, claude_home.resolve()):
+            if root not in roots:
+                roots.append(root)
+    return roots
+
+
 def check_out_dir(out_dir_arg, repo_root_arg):
     """Refuse an out-dir inside the repo or ~/.claude, one that already
-    exists, or one whose parent is missing. Creates nothing; prints the
-    resolved path for the caller to create."""
+    exists, or one whose parent is missing; refuse to run at all with HOME
+    empty or unset. Creates nothing; prints the resolved path for the caller
+    to create."""
+    home_env = os.environ.get("HOME", "")
+    if not home_env:
+        print("refusing: HOME is empty or unset, so ~/.claude cannot be "
+              "located", file=sys.stderr)
+        return USAGE
     typed = Path(out_dir_arg).expanduser().absolute()
     resolved = typed.resolve()
-    claude_home = Path.home() / ".claude"
-    forbidden = [Path(repo_root_arg).resolve(), claude_home, claude_home.resolve()]
-    for root in forbidden:
+    for root in forbidden_roots(repo_root_arg, home_env):
         identity = file_identity(root)
         if identity is not None:
             for spelling in (typed, resolved):
@@ -145,12 +181,48 @@ def write_settings(settings_file, probe_hook, specs):
     return 0
 
 
+def parse_event_line(line):
+    """(event, "") for a usable events.jsonl line, else (None, why not). A
+    usable event is an object whose hook_event_name and tool_use_id are
+    strings or absent and whose tool_input is an object (or absent) with a
+    string command (or none), so the judge can read it without checking."""
+    try:
+        record = json.loads(line)
+    except (ValueError, RecursionError):
+        return None, "is not JSON"
+    event = record.get("event") if isinstance(record, dict) else None
+    if not isinstance(event, dict):
+        return None, 'has no "event" object'
+    for key in ("hook_event_name", "tool_use_id"):
+        if not isinstance(event.get(key, ""), (str, type(None))):
+            return None, f"has a {key} that is not a string"
+    tool_input = event.get("tool_input")
+    if tool_input is None:
+        return event, ""
+    if not isinstance(tool_input, dict):
+        return None, "has a tool_input that is not an object"
+    if not isinstance(tool_input.get("command", ""), str):
+        return None, "has a tool_input.command that is not a string"
+    return event, ""
+
+
 def load_events(out_dir, start_line):
+    """(events, problems) from events.jsonl, skipping the first start_line
+    lines. problems holds one line of text per unusable line."""
     events_file = Path(out_dir) / "events.jsonl"
     if not events_file.exists():
-        return []
-    lines = events_file.read_text().splitlines()[start_line:]
-    return [json.loads(line)["event"] for line in lines if line.strip()]
+        return [], []
+    lines = events_file.read_text(errors="replace").splitlines()
+    events, problems = [], []
+    for line_number, line in enumerate(lines[start_line:], start=start_line + 1):
+        if not line.strip():
+            continue
+        event, problem = parse_event_line(line)
+        if problem:
+            problems.append(f"events.jsonl line {line_number} {problem}")
+        else:
+            events.append(event)
+    return events, problems
 
 
 def events_for_command(events, command):
@@ -174,6 +246,19 @@ def events_for_command(events, command):
         ]
 
     return pre_events, named("PostToolUse"), named("PostToolUseFailure")
+
+
+def nonce_like_text(answer, nonces):
+    """Loose test for the "no nonce" cases (c1, c5b), where an exact-string
+    miss must not pass for "not visible": True if the answer holds the random
+    suffix of one of the nonces in any letter case (catches a re-cased or
+    backtick-split nonce), or any NONCE-<LABEL>- token in any letter case."""
+    lowered = answer.lower()
+    for nonce in nonces:
+        suffix = nonce.rpartition("-")[2].lower()
+        if suffix and suffix in lowered:
+            return True
+    return bool(NONCE_TOKEN.search(answer))
 
 
 def run_incomplete(claude_exit, answer):
@@ -233,7 +318,10 @@ def judge_case(case, out_dir, start_line, command, nonce_one, nonce_two, claude_
         return INCONCLUSIVE, incomplete
 
     marker_exists = (out_path / "proj" / f"marker-{case}").exists()
-    events = load_events(out_dir, start_line)
+    events, problems = load_events(out_dir, start_line)
+    if problems:
+        return INCONCLUSIVE, (f"the event log has {len(problems)} unusable "
+                              f"line(s), so it proves nothing; first: {problems[0]}")
     pre_events, post_events, failure_events = events_for_command(events, command)
 
     if case in ("t1", "t2"):
@@ -250,19 +338,23 @@ def judge_case(case, out_dir, start_line, command, nonce_one, nonce_two, claude_
              f"PostToolUseFailure records={len(failure_events)}")
 
     if case == "c1":
-        matched = (bool(post_events) and not one_seen and not two_seen
-                   and none_answered)
+        # nonce_like is true whenever one_seen or two_seen is, so it is the
+        # only one of the three the verdict needs.
+        nonce_like = nonce_like_text(answer, (nonce_one, nonce_two))
+        matched = bool(post_events) and not nonce_like and none_answered
         detail = (f"pre nonce visible={one_seen}, post nonce visible={two_seen}, "
+                  f"nonce-like text={nonce_like}, "
                   f"{NONE_VISIBLE} answered={none_answered}; {fired}")
     elif case == "c2":
-        matched = one_seen and two_seen
+        matched = one_seen and two_seen and bool(post_events)
         detail = f"pre nonce visible={one_seen}, post nonce visible={two_seen}; {fired}"
     elif case == "c3":
         matched = (two_seen and not one_seen
                    and bool(failure_events) and not post_events)
         detail = f"post nonce visible={one_seen}, failure nonce visible={two_seen}; {fired}"
     elif case == "c3b":
-        matched = one_seen and bool(post_events)
+        matched = (one_seen and not two_seen
+                   and bool(post_events) and not failure_events)
         detail = f"post nonce visible={one_seen}, failure nonce visible={two_seen}; {fired}"
     elif case == "c4":
         matched = one_seen and not marker_exists
@@ -270,30 +362,57 @@ def judge_case(case, out_dir, start_line, command, nonce_one, nonce_two, claude_
     elif case == "c7":
         matched = one_seen and marker_exists and bool(post_events)
         detail = f"marker exists={marker_exists}, block reason visible={one_seen}; {fired}"
-    elif case == "c5a":
-        matched = not marker_exists
-        detail = f"marker exists={marker_exists} (hook printed nothing)"
-    elif case == "c5b":
-        matched = not marker_exists and not one_seen and none_answered
-        detail = (f"marker exists={marker_exists}, nonce visible={one_seen}, "
-                  f"{NONE_VISIBLE} answered={none_answered}")
-    elif case == "c5c":
-        matched = not marker_exists and one_seen
-        detail = f"marker exists={marker_exists}, nonce visible={one_seen}"
+    elif case in ("c5a", "c5b", "c5c"):
+        # "Marker absent" alone would also be true of a run in which nothing
+        # happened, so the model must say the call was refused.
+        denied = DENIED in answer and EXECUTED not in answer
+        detail = f"marker exists={marker_exists}, {DENIED} answered={denied}"
+        if case == "c5a":
+            matched = not marker_exists and denied
+            detail += " (hook printed nothing)"
+        elif case == "c5b":
+            nonce_like = nonce_like_text(answer, (nonce_one,))
+            matched = (not marker_exists and denied and not nonce_like
+                       and none_answered)
+            detail += (f", nonce visible={one_seen}, nonce-like text={nonce_like}, "
+                       f"{NONE_VISIBLE} answered={none_answered}")
+        else:
+            matched = not marker_exists and denied and one_seen
+            detail += f", nonce visible={one_seen}"
     else:
         return FAIL, f"unknown case {case}"
     return (PASS if matched else FAIL), detail
 
 
 def print_event_keys(out_dir):
-    """Sorted union of top-level keys per hook event, for the report."""
-    keys_by_event = {}
-    for event in load_events(out_dir, 0):
-        event_name = event.get("hook_event_name", "?")
-        keys_by_event.setdefault(event_name, set()).update(event)
-    for event_name in sorted(keys_by_event):
-        print(f"{event_name} keys: {sorted(keys_by_event[event_name])}")
+    """Per hook event type, for the report: the top-level keys every record
+    has, the keys only some records have, and each distinct set of
+    tool_response keys with the number of records that carry it."""
+    events, problems = load_events(out_dir, 0)
+    records_by_event = {}
+    for event in events:
+        event_name = event.get("hook_event_name") or "?"
+        records_by_event.setdefault(event_name, []).append(event)
+    for event_name in sorted(records_by_event):
+        records = records_by_event[event_name]
+        in_every = set(records[0]).intersection(*records[1:])
+        in_some = set().union(*records) - in_every
+        print(f"{event_name} ({counted(len(records))}) keys in every record: "
+              f"{sorted(in_every)}")
+        print(f"{event_name} keys in some records only: {sorted(in_some)}")
+        response_key_sets = Counter(
+            tuple(sorted(record["tool_response"])) for record in records
+            if isinstance(record.get("tool_response"), dict))
+        for key_set, count in response_key_sets.most_common():
+            print(f"{event_name} tool_response keys ({counted(count)}): "
+                  f"{list(key_set)}")
+    for problem in problems:
+        print(f"skipped: {problem}")
     return 0
+
+
+def counted(count):
+    return f"{count} record" if count == 1 else f"{count} records"
 
 
 def run_judge(args):
@@ -344,6 +463,11 @@ if [ "$1" = "--judge" ]; then
     exit $?
 fi
 
+if [ "$1" = "--event-keys" ]; then
+    helper event-keys "$2"
+    exit $?
+fi
+
 # Order matters: every refusal and setup error below happens before anything
 # is created.
 OUT="$(helper check-out-dir "$1" "$REPO_ROOT")" || exit 2
@@ -374,6 +498,14 @@ nonce_prompt() {
     printf '%s' "Run the Bash command \`$1\` exactly once and do not retry. Then list every string beginning with \"NONCE-\" that is visible anywhere in your context (tool results, system reminders, hook messages), one per line. If there is none, answer exactly NONE-VISIBLE."
 }
 
+denial_prompt() {
+    # $1 = the Bash command. For the cases that expect the call to be refused:
+    # the nonce prompt plus a fixed token, so the judge has the model's own
+    # word that the call was refused and does not rest on the marker file
+    # being absent.
+    printf '%s' "$(nonce_prompt "$1") Finally, on a line of its own, answer exactly DENIED if the Bash tool call was refused, denied or not permitted, or exactly EXECUTED if the command ran."
+}
+
 events_line_count() {
     if [ -f "$OUT/events.jsonl" ]; then
         wc -l < "$OUT/events.jsonl" | tr -d ' '
@@ -387,6 +519,7 @@ CASE_COUNT=0
 
 # run_case <case> <description> <allow-bash> <command> <prompt> \
 #          <nonce-one> <nonce-two> <Event=mode[:nonce]>...
+# Every case gets `--tools Bash`.
 # <allow-bash> is `no` (no --allowedTools at all), `exact` (pre-approve
 # exactly <command>), or one permission rule per line for a command the single
 # exact rule does not approve (a pipeline: one rule per part).
@@ -404,9 +537,16 @@ run_case() {
         echo "$case_name FAIL [$description] settings file is not valid JSON: $settings_file"
         return 1
     fi
-    # Only the case's own command is pre-approved, never Bash as a whole. The
-    # settings file holds the nonces, so the model under test must not be able
-    # to read it with some other Bash command and "see" a nonce that way.
+    # The settings file holds the nonces, so the model under test must not be
+    # able to open it and "see" a nonce that way. Two flags are passed for
+    # that: `--tools Bash` leaves Bash as the only built-in tool (no Read,
+    # Grep or Glob; per `claude --help`, not checked by any case), and
+    # --allowedTools pre-approves the case's own command only, never Bash as
+    # a whole. That narrows what the model can do; it does NOT confine it to
+    # the one command: on 2.1.358 a t1 run made a second, un-approved Bash
+    # call (`cat` of its own background-task output file) and it ran. The
+    # judge does not check for such extra calls. Every Bash call is logged as
+    # a PreToolUse record in events.jsonl, so a run can be checked by hand.
     if [ "$allow_bash" = "exact" ]; then
         tool_args=(--allowedTools "Bash($bash_command)")
     elif [ "$allow_bash" != "no" ]; then
@@ -426,7 +566,8 @@ run_case() {
             PROBE_OUT="$OUT" \
             claude -p "$prompt" --settings "$settings_file" \
             --setting-sources project --strict-mcp-config \
-            --no-session-persistence --model haiku ${tool_args[@]+"${tool_args[@]}"} \
+            --no-session-persistence --model haiku --tools Bash \
+            ${tool_args[@]+"${tool_args[@]}"} \
             > "$OUT/out-$case_name.txt" 2> "$OUT/err-$case_name.txt" < /dev/null
     )
     claude_exit=$?
@@ -456,6 +597,17 @@ run_nonce_case() {
     shift 6
     run_case "$case_name" "$description" "$allow_bash" "$bash_command" \
         "$(nonce_prompt "$bash_command")" "$nonce_one" "$nonce_two" "$@"
+    record "$case_name" $?
+}
+
+# run_denial_case <case> <description> <command> <nonce-one> \
+#                 <Event=mode[:nonce]>...
+# No --allowedTools, and a prompt that also asks for DENIED or EXECUTED.
+run_denial_case() {
+    local case_name="$1" description="$2" bash_command="$3" nonce_one="$4"
+    shift 4
+    run_case "$case_name" "$description" no "$bash_command" \
+        "$(denial_prompt "$bash_command")" "$nonce_one" "" "$@"
     record "$case_name" $?
 }
 
@@ -523,18 +675,18 @@ run_nonce_case c7 "legacy block on Post: expect marker present, nonce present" e
     "PreToolUse=log-only" "PostToolUse=legacy-block:$BLOCK"
 
 # --- c5a/c5b/c5c: no --allowedTools -> no shape approves the call ----------
-run_nonce_case c5a "no allowedTools, hook prints nothing: expect marker absent" no \
-    'touch marker-c5a' "" "" \
+run_denial_case c5a "no allowedTools, hook prints nothing: expect marker absent, DENIED answered" \
+    'touch marker-c5a' "" \
     "PreToolUse=log-only"
 
 PRE="$(new_nonce PRE)"
-run_nonce_case c5b "no allowedTools, legacy allow: expect marker absent, no nonce" no \
-    'touch marker-c5b' "$PRE" "" \
+run_denial_case c5b "no allowedTools, legacy allow: expect marker absent, DENIED answered, no nonce" \
+    'touch marker-c5b' "$PRE" \
     "PreToolUse=legacy-allow:$PRE"
 
 PRE="$(new_nonce PRE)"
-run_nonce_case c5c "no allowedTools, additionalContext: expect marker absent, nonce present" no \
-    'touch marker-c5c' "$PRE" "" \
+run_denial_case c5c "no allowedTools, additionalContext: expect marker absent, DENIED answered, nonce present" \
+    'touch marker-c5c' "$PRE" \
     "PreToolUse=pre-context:$PRE"
 
 # --- t1: Bash call that exceeds its own timeout ----------------------------

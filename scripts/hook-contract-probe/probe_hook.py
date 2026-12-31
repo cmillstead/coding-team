@@ -4,7 +4,9 @@ print one output shape chosen by argv[1] carrying the nonce in argv[2].
 
 A bad invocation (missing or unknown mode, surplus arguments, PROBE_OUT unset
 or not a directory) prints one line on stderr and exits 1 without logging. At
-most MAX_STDIN_BYTES of the event are read.
+most MAX_STDIN_BYTES of the event are read. Input that is not a JSON object
+(not JSON, nested too deeply to parse, or a list/string/number) is logged as
+{"_unparsed": <its first 500 characters>}.
 """
 import json
 import os
@@ -51,9 +53,13 @@ def read_event(stream):
                 "_unparsed": raw[:500].decode("utf-8", errors="replace")}
     text = raw.decode("utf-8", errors="replace")
     try:
-        return json.loads(text)
-    except ValueError:
+        event = json.loads(text)
+    except (ValueError, RecursionError):
+        # RecursionError: deeply nested input, e.g. 200000 opening brackets.
         return {"_unparsed": text[:500]}
+    if not isinstance(event, dict):
+        return {"_unparsed": text[:500]}
+    return event
 
 
 def main(argv):
