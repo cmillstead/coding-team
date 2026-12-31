@@ -4,11 +4,13 @@ Acceptance tests that verify the consolidation invariants:
   1. codesight query logging: mcp__codesight__query → TSV line appended to usage.log.
   2. Bash route: a Bash PostToolUse starts lint-warning-enforcer.py and
      ci-watch-arm.py and no other hook file.
-  3. lint-warning-enforcer: Bash with lint warnings → advisory emitted.
+  3. lint-warning-enforcer: Bash with lint warnings → additionalContext emitted.
   4. coding-team-lifecycle: non-coding-team Skill passes through silently.
   5. Write route: Write or Edit PostToolUse no crash; only codesight-hooks.py runs.
-  6. Multiple-handler merging: the advisories of two handlers (stand-in scripts
-     in TestRunAndEmit) are combined into one response.
+  6. Multiple-handler merging: the context texts of two handlers are combined
+     into one response, and a co-firing block keeps them in its reason
+     (stand-in scripts in TestRunAndEmit; the copied dispatcher process with
+     planted Bash handlers in TestBashRouteEndToEnd).
   7. Disable escape hatch: CT_POSTTOOLUSE_DISPATCHER_DISABLE=1 → exit 0 no output.
   8. Unknown tool name: exits 0 silently.
 """
@@ -79,11 +81,30 @@ class TestClassifyOutput:
         assert kind == "block"
         assert content == "BLOCKED: test"
 
-    def test_advisory_classified(self):
+    def test_context_classified(self):
+        raw = json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": "Some warning"}})
+        assert _pod._classify_output(raw) == ("context", "Some warning")
+
+    def test_context_without_text_returns_empty(self):
+        raw = json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": ""}})
+        assert _pod._classify_output(raw) == ("", "")
+
+    def test_hook_specific_output_that_is_not_an_object_returns_empty(self):
+        assert _pod._classify_output('{"hookSpecificOutput": "text"}') == ("", "")
+
+    def test_legacy_advisory_is_dropped_and_reported(self, capsys):
+        """The model never sees `{"decision":"allow","reason":…}`, so it is not
+        passed on; the handler that printed it is named on stderr instead."""
         raw = json.dumps({"decision": "allow", "reason": "Some warning"})
-        kind, content = _pod._classify_output(raw)
-        assert kind == "advisory"
-        assert content == "Some warning"
+        assert _pod._classify_output(raw, handler="old-handler.py") == ("", "")
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        stderr_lines = captured.err.splitlines()
+        assert len(stderr_lines) == 1
+        assert stderr_lines[0].startswith("posttooluse-dispatcher: old-handler.py ")
+        assert "legacy advisory shape is not delivered" in stderr_lines[0]
 
     def test_allow_with_no_reason_returns_empty(self):
         raw = json.dumps({"decision": "allow"})
@@ -134,6 +155,20 @@ class TestRunHandler:
         assert rc == 2
 
 
+def _context_json(text: str) -> str:
+    """The stdout line of a handler that gives `text` to the model as context."""
+    return json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse", "additionalContext": text}})
+
+
+def _printing_handler(path: Path, stdout_line: str, exit_code: int = 0) -> str:
+    """Write a handler that prints one line and exits with `exit_code`; return its path."""
+    path.write_text(
+        f"import sys\n\nsys.stdin.read()\nprint({stdout_line!r})\nsys.exit({exit_code})\n"
+    )
+    return str(path)
+
+
 class TestRunAndEmit:
     """Unit tests for _run_and_emit output merging logic."""
 
@@ -144,47 +179,59 @@ class TestRunAndEmit:
         captured = capsys.readouterr()
         assert captured.out == ""
 
-    def test_single_advisory_emitted(self, tmp_path, capsys):
-        advisor = tmp_path / "advisor.py"
-        advisor.write_text(
-            'import json\nprint(json.dumps({"decision":"allow","reason":"Warning A"}))\n'
-        )
-        _pod._run_and_emit([str(advisor)], "{}", set())
+    def test_single_context_emitted(self, tmp_path, capsys):
+        advisor = _printing_handler(tmp_path / "advisor.py", _context_json("Warning A"))
+        _pod._run_and_emit([advisor], "{}", set())
         captured = capsys.readouterr()
-        parsed = json.loads(captured.out)
-        assert parsed["decision"] == "allow"
-        assert "Warning A" in parsed["reason"]
+        assert captured.out == _context_json("Warning A") + "\n"
+
+    def test_legacy_advisory_is_not_emitted_and_its_handler_is_named(self, tmp_path, capsys):
+        legacy = _printing_handler(
+            tmp_path / "legacy.py", json.dumps({"decision": "allow", "reason": "Warning A"})
+        )
+        _pod._run_and_emit([legacy], "{}", set())
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        stderr_lines = captured.err.splitlines()
+        assert len(stderr_lines) == 1
+        assert stderr_lines[0].startswith("posttooluse-dispatcher: legacy.py ")
+        assert "legacy advisory shape is not delivered" in stderr_lines[0]
 
     def test_two_advisories_merged(self, tmp_path, capsys):
-        a = tmp_path / "a.py"
-        a.write_text(
-            'import json\nprint(json.dumps({"decision":"allow","reason":"Warning A"}))\n'
-        )
-        b = tmp_path / "b.py"
-        b.write_text(
-            'import json\nprint(json.dumps({"decision":"allow","reason":"Warning B"}))\n'
-        )
-        _pod._run_and_emit([str(a), str(b)], "{}", set())
+        """Two contexts become one answer: handler order, joined by a blank line."""
+        # Registered as b, a: the output follows the handler order, not the names.
+        b = _printing_handler(tmp_path / "b.py", _context_json("Warning B"))
+        a = _printing_handler(tmp_path / "a.py", _context_json("Warning A"))
+        _pod._run_and_emit([b, a], "{}", set())
         captured = capsys.readouterr()
-        parsed = json.loads(captured.out)
-        assert parsed["decision"] == "allow"
-        assert "Warning A" in parsed["reason"]
-        assert "Warning B" in parsed["reason"]
+        assert captured.out == (
+            '{"hookSpecificOutput": {"hookEventName": "PostToolUse", '
+            '"additionalContext": "Warning B\\n\\nWarning A"}}\n'
+        )
+        assert captured.err == ""
 
-    def test_block_takes_priority_over_advisory(self, tmp_path, capsys):
-        advisor = tmp_path / "advisor.py"
-        advisor.write_text(
-            'import json\nprint(json.dumps({"decision":"allow","reason":"Warning"}))\n'
+    def test_block_and_context_become_one_block_that_keeps_the_context(self, tmp_path, capsys):
+        advisor = _printing_handler(tmp_path / "advisor.py", _context_json("Warning"))
+        blocker = _printing_handler(
+            tmp_path / "blocker.py", json.dumps({"decision": "block", "reason": "BLOCKED"})
         )
-        blocker = tmp_path / "blocker.py"
-        blocker.write_text(
-            'import json\nprint(json.dumps({"decision":"block","reason":"BLOCKED"}))\n'
-        )
-        _pod._run_and_emit([str(advisor), str(blocker)], "{}", set())
+        _pod._run_and_emit([advisor, blocker], "{}", set())
         captured = capsys.readouterr()
-        parsed = json.loads(captured.out)
-        assert parsed["decision"] == "block"
-        assert "BLOCKED" in parsed["reason"]
+        assert captured.out == '{"decision": "block", "reason": "BLOCKED\\n\\nWarning"}\n'
+
+    def test_two_blocks_and_two_contexts_put_every_block_reason_first(self, tmp_path, capsys):
+        handlers = [
+            _printing_handler(tmp_path / "c1.py", _context_json("Context 1")),
+            _printing_handler(tmp_path / "b1.py", json.dumps({"decision": "block", "reason": "Block 1"})),
+            _printing_handler(tmp_path / "c2.py", _context_json("Context 2")),
+            _printing_handler(tmp_path / "b2.py", json.dumps({"decision": "block", "reason": "Block 2"})),
+        ]
+        _pod._run_and_emit(handlers, "{}", set())
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == {
+            "decision": "block",
+            "reason": "Block 1\n\nBlock 2\n\nContext 1\n\nContext 2",
+        }
 
     def test_skipped_handler_not_run(self, tmp_path, capsys):
         blocker = tmp_path / "blocker.py"
@@ -237,16 +284,13 @@ class TestRunAndEmit:
 
     def test_exit2_takes_priority_over_stdout_json_advisory(self, tmp_path, capsys):
         """Exit-2 handler takes priority when it appears after an advisory."""
-        advisor = tmp_path / "advisor.py"
-        advisor.write_text(
-            'import json\nprint(json.dumps({"decision":"allow","reason":"advisory"}))\n'
-        )
+        advisor = _printing_handler(tmp_path / "advisor.py", _context_json("advisory"))
         exit2 = tmp_path / "exit2.py"
         exit2.write_text(
             'import sys\nsys.stderr.write("exit2 block")\nsys.exit(2)\n'
         )
         with pytest.raises(SystemExit) as exc_info:
-            _pod._run_and_emit([str(advisor), str(exit2)], "{}", set())
+            _pod._run_and_emit([advisor, str(exit2)], "{}", set())
         assert exc_info.value.code == 2
 
     def test_stdout_json_block_still_emits_json_exit0(self, tmp_path, capsys):
@@ -262,21 +306,20 @@ class TestRunAndEmit:
         assert "BLOCKED" in parsed["reason"]
 
     def test_advisories_still_merge_when_no_exit2(self, tmp_path, capsys):
-        """Multiple advisories still merge when no handler exits 2."""
-        a = tmp_path / "a.py"
-        a.write_text(
-            'import json\nprint(json.dumps({"decision":"allow","reason":"Warning A"}))\n'
-        )
-        b = tmp_path / "b.py"
-        b.write_text(
-            'import json\nprint(json.dumps({"decision":"allow","reason":"Warning B"}))\n'
-        )
-        _pod._run_and_emit([str(a), str(b)], "{}", set())
+        """A handler that exits with a code other than 0 or 2 stops nothing: its
+        context and the next handler's still merge, a silent handler between
+        them adds no blank line, and the odd exit code is named on stderr."""
+        a = _printing_handler(tmp_path / "a.py", _context_json("Warning A"), exit_code=1)
+        silent = tmp_path / "silent.py"
+        silent.write_text("import sys\nsys.exit(0)\n")
+        b = _printing_handler(tmp_path / "b.py", _context_json("Warning B"))
+        _pod._run_and_emit([a, str(silent), b], "{}", set())
         captured = capsys.readouterr()
-        parsed = json.loads(captured.out)
-        assert parsed["decision"] == "allow"
-        assert "Warning A" in parsed["reason"]
-        assert "Warning B" in parsed["reason"]
+        assert captured.out == (
+            '{"hookSpecificOutput": {"hookEventName": "PostToolUse", '
+            '"additionalContext": "Warning A\\n\\nWarning B"}}\n'
+        )
+        assert "a.py returned unexpected exit code 1" in captured.err
 
 
 # ---------------------------------------------------------------------------
@@ -378,10 +421,11 @@ class TestLintWarningEnforcer:
             POSTTOOLUSE_DISPATCHER, lint_event, env={"HOME": str(hermetic_home)}
         )
         assert not stale_lock.exists(), "the Bash chain did not run under the temp HOME"
-        assert out.strip(), "Expected advisory output for warnings"
+        assert out.strip(), "Expected context output for warnings"
         parsed = json.loads(out)
-        assert parsed["decision"] == "allow"
-        assert "warning" in parsed["reason"].lower()
+        assert set(parsed) == {"hookSpecificOutput"}
+        assert parsed["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+        assert "warning: unused variable 'x'" in parsed["hookSpecificOutput"]["additionalContext"]
 
 
 class TestCodingTeamLifecycle:
@@ -584,6 +628,59 @@ class TestBashRoute:
         assert rc == 0
         assert out == ""
         assert ran == ["ci-watch-arm.py", "lint-warning-enforcer.py"]
+
+
+def _run_bash_event_with_planted_handlers(
+    fake_hooks_home: Path, lint_stdout_line: str, ci_watch_stdout_line: str
+) -> tuple[str, int]:
+    """Run the copied dispatcher's main() on a Bash event; return (stdout, returncode).
+
+    The two Bash handlers in the real copy of the hooks dir are replaced by
+    handlers that each print one given line, so the dispatcher's own stdout is
+    what it made of those two answers on the real route: stdin event, routing
+    by tool name, one subprocess per handler, merge, print.
+    """
+    hooks = fake_hooks_home / ".claude" / "hooks"
+    _printing_handler(hooks / "lint-warning-enforcer.py", lint_stdout_line)
+    _printing_handler(hooks / "ci-watch-arm.py", ci_watch_stdout_line)
+    event = {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "ruff check ."},
+        "tool_response": {"stdout": "All checks passed!", "stderr": "", "interrupted": False},
+    }
+    return _run_script(
+        hooks / POSTTOOLUSE_DISPATCHER.name, event, env={"HOME": str(fake_hooks_home)}
+    )
+
+
+class TestBashRouteEndToEnd:
+    """What the dispatcher process prints for a Bash event, given its handlers' answers."""
+
+    def test_two_contexts_reach_stdout_as_one_additional_context(self, fake_hooks_home):
+        out, rc = _run_bash_event_with_planted_handlers(
+            fake_hooks_home,
+            lint_stdout_line=_context_json("from the lint handler"),
+            ci_watch_stdout_line=_context_json("from the CI-watch handler"),
+        )
+
+        assert rc == 0
+        assert out == (
+            '{"hookSpecificOutput": {"hookEventName": "PostToolUse", '
+            '"additionalContext": "from the lint handler\\n\\nfrom the CI-watch handler"}}\n'
+        )
+
+    def test_a_block_and_a_context_reach_stdout_as_one_block(self, fake_hooks_home):
+        out, rc = _run_bash_event_with_planted_handlers(
+            fake_hooks_home,
+            lint_stdout_line=_context_json("from the lint handler"),
+            ci_watch_stdout_line=json.dumps({"decision": "block", "reason": "CI-watch says stop"}),
+        )
+
+        assert rc == 0
+        assert out == (
+            '{"decision": "block", "reason": "CI-watch says stop\\n\\nfrom the lint handler"}\n'
+        )
 
 
 _WRITE_EDIT_TOOL_INPUTS = {

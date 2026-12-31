@@ -26,6 +26,16 @@ def advisory(reason: str) -> None:
     allow_with_reason(reason)
 
 
+def context(event_name: str, text: str) -> None:
+    """Give `text` to the model as hook context. Makes no permission decision.
+
+    Verified delivered for PreToolUse and PostToolUse on Claude Code 2.1.358
+    (docs/reports/2026-12-30-hook-contract-probe.md, cases c2 and c5c).
+    """
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": event_name, "additionalContext": text}}))
+
+
 def ask(reason: str) -> None:
     """Force the normal permission prompt and attach a reason.
 

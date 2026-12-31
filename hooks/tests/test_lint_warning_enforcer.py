@@ -1,5 +1,27 @@
 """Tests for lint-warning-enforcer.py hook."""
 
+import pytest
+
+
+def _post_bash_event(command: str, stdout: str) -> dict:
+    """A PostToolUse Bash event as Claude Code sends it for a command that exited 0."""
+    return {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "tool_response": {"stdout": stdout, "stderr": "", "interrupted": False},
+    }
+
+
+def _context_of(result) -> str:
+    """The text the hook hands to the model; fails when the answer has another shape."""
+    assert result.parsed is not None, f"expected a JSON answer, got {result.stdout!r}"
+    assert set(result.parsed) == {"hookSpecificOutput"}, result.parsed
+    specific = result.parsed["hookSpecificOutput"]
+    assert set(specific) == {"hookEventName", "additionalContext"}, specific
+    assert specific["hookEventName"] == "PostToolUse"
+    return specific["additionalContext"]
+
 
 class TestNonBashTool:
     def test_non_bash_tool_produces_no_output(self, run_hook, make_event):
@@ -58,10 +80,9 @@ class TestLintWithWarnings:
             },
         }
         result = run_hook("lint-warning-enforcer.py", event)
-        assert result.parsed is not None
-        assert result.parsed["decision"] == "allow"
-        assert "warning" in result.parsed["reason"].lower()
-        assert "2" in result.parsed["reason"]  # 2 warnings
+        text = _context_of(result)
+        assert "Fix all 2 warnings before proceeding." in text
+        assert "src/app.ts(12,5): warning: unused variable 'x'" in text
 
     def test_tsc_with_warnings_triggers_advisory(self, run_hook):
         event = {
@@ -76,9 +97,7 @@ class TestLintWithWarnings:
             },
         }
         result = run_hook("lint-warning-enforcer.py", event)
-        assert result.parsed is not None
-        assert result.parsed["decision"] == "allow"
-        assert "warning" in result.parsed["reason"].lower()
+        assert "src/index.ts(5,1): warning: implicit any type" in _context_of(result)
 
     def test_cargo_clippy_with_warnings_triggers_advisory(self, run_hook):
         event = {
@@ -93,8 +112,54 @@ class TestLintWithWarnings:
             },
         }
         result = run_hook("lint-warning-enforcer.py", event)
-        assert result.parsed is not None
-        assert result.parsed["decision"] == "allow"
+        assert "warning: unused import `std::io`" in _context_of(result)
+
+
+class TestRealisticPostToolUseEvent:
+    """The answer to a PostToolUse event with `hook_event_name` and `tool_response`."""
+
+    def test_warning_count_is_given_to_the_model_as_context(self, run_hook):
+        event = _post_bash_event("ruff check src/", "src/foo.py: checked\nFound 3 warnings\n")
+        result = run_hook("lint-warning-enforcer.py", event)
+        text = _context_of(result)
+        assert "3 warnings" in text
+        assert "Fix all 1 warnings before proceeding." in text
+
+    def test_warning_line_is_given_to_the_model_as_context(self, run_hook):
+        event = _post_bash_event("ruff check src/", "warning: unused variable\n")
+        result = run_hook("lint-warning-enforcer.py", event)
+        assert "Sample warnings:\nwarning: unused variable" in _context_of(result)
+
+    def test_answer_is_the_exact_context_json(self, run_hook):
+        event = _post_bash_event("ruff check src/", "warning: unused variable\n")
+        result = run_hook("lint-warning-enforcer.py", event)
+        assert result.parsed == {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": (
+                    "You are a zero-warning engineer. Fix all 1 warnings before proceeding.\n\n"
+                    "Sample warnings:\nwarning: unused variable\n\n"
+                    "The rationalization 'only warnings, no errors' is a compliance failure, "
+                    "not engineering judgment. Do not rationalize warnings as acceptable."
+                ),
+            }
+        }
+
+    @pytest.mark.parametrize("count", ["10", "20", "105"])
+    def test_counts_with_a_zero_digit_still_answer(self, run_hook, count):
+        event = _post_bash_event("ruff check src/", f"Found {count} warnings\n")
+        result = run_hook("lint-warning-enforcer.py", event)
+        assert f"{count} warnings" in _context_of(result)
+
+    @pytest.mark.parametrize(
+        "clean_output",
+        ["Found 0 warnings\n", "0 errors, 0 warnings\n", "0 warning\n", "12 errors, 0 warnings\n"],
+    )
+    def test_zero_warnings_is_silent(self, run_hook, clean_output):
+        event = _post_bash_event("ruff check src/", clean_output)
+        result = run_hook("lint-warning-enforcer.py", event)
+        assert result.stdout == ""
+        assert result.returncode == 0
 
 
 class TestLintCleanOutput:
@@ -151,11 +216,9 @@ class TestToolResultRouting:
             },
         }
         result = run_hook("lint-warning-enforcer.py", event)
-        assert result.parsed is not None, "Advisory must fire for lint warnings in tool_response"
-        assert result.parsed["decision"] == "allow"
-        reason = result.parsed["reason"]
-        assert "warning" in reason.lower()
-        assert "2" in reason  # both warning lines counted
+        text = _context_of(result)
+        assert "Fix all 2 warnings before proceeding." in text  # both warning lines counted
+        assert "src/bar.py:22:1: warning: trailing whitespace" in text
 
     def test_empty_tool_response_returns_silently(self, run_hook):
         """Empty / absent tool_response must not raise and must produce no output (fail-open)."""

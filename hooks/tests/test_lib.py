@@ -292,6 +292,28 @@ class TestOutputFunctions:
         assert parsed["decision"] == "allow"
         assert parsed["reason"] == "advisory msg"
 
+    def test_context_prints_additional_context_and_no_decision(self):
+        result = run_python(
+            'from _lib.output import context; context("PostToolUse", "x")',
+        )
+        assert result.stdout == (
+            '{"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "x"}}\n'
+        )
+        parsed = json.loads(result.stdout)
+        assert "decision" not in parsed
+        assert "permissionDecision" not in parsed
+        assert "permissionDecision" not in parsed["hookSpecificOutput"]
+
+    def test_context_is_exported_by_the_package(self):
+        result = run_python(
+            'import _lib; _lib.context("PreToolUse", "note"); print("context" in _lib.__all__)',
+        )
+        lines = result.stdout.splitlines()
+        assert json.loads(lines[0]) == {
+            "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "note"}
+        }
+        assert lines[1] == "True"
+
 
 # ---------------------------------------------------------------------------
 # update_input (merge semantics)

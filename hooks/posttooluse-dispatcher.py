@@ -27,9 +27,17 @@ Output merging contract (multiple-handler case):
        further handlers run. Preserves the exit-2-via-stderr shape verbatim.
     3. Stdout JSON block (mechanism a): {"decision":"block","reason":"..."} →
        collect all blocks, emit merged block JSON (exit 0). All handlers still run.
-    4. ADVISORIES: {"decision":"allow","reason":"..."} → merge all reasons joined
-       by double-newline into one advisory (exit 0). All handlers still run.
-    5. If all handlers are silent: exit 0 (no output).
+       The reason is the block reasons, then any context texts (item 4), joined
+       by a blank line: a co-firing block never drops context.
+    4. CONTEXT: {"hookSpecificOutput":{"hookEventName":"PostToolUse",
+       "additionalContext":"..."}} → merge all texts, in handler order, joined
+       by a blank line into one answer of the same shape (exit 0). All handlers
+       still run. This is the shape Claude Code delivers to the model
+       (docs/reports/2026-12-30-hook-contract-probe.md, case c2).
+    5. LEGACY ADVISORY: {"decision":"allow","reason":"..."} is NOT passed on —
+       the model never sees it (same report, case c1). The handler is named on
+       stderr ("legacy advisory shape is not delivered") and treated as silent.
+    6. If all handlers are silent: exit 0 (no output).
 
 Escape hatches:
   CT_POSTTOOLUSE_DISPATCHER_DISABLE=1  → exit 0 immediately.
@@ -108,13 +116,19 @@ def _run_handler(
         return "", "", 0
 
 
-def _classify_output(raw_stdout: str) -> tuple[str, str]:
+def _classify_output(raw_stdout: str, *, handler: str = "a handler") -> tuple[str, str]:
     """Parse handler stdout into (type, content).
 
     Returns:
-        ("block", reason_string)    — handler wants to block
-        ("advisory", reason_string) — handler emits advisory
-        ("", "")                    — handler is silent or output unrecognized
+        ("block", reason_string) — handler wants to block
+        ("context", text)        — handler gives text to the model
+                                   (hookSpecificOutput.additionalContext)
+        ("", "")                 — handler is silent or output unrecognized
+
+    The legacy advisory, a top-level allow decision with a reason, is also
+    ("", ""): Claude Code does not show it to the model on PostToolUse, so
+    passing it on would deliver nothing. `handler` (a file name) is named on
+    stderr so that the handler still printing it can be found.
     """
     text = raw_stdout.strip()
     if not text:
@@ -130,7 +144,18 @@ def _classify_output(raw_stdout: str) -> tuple[str, str]:
     if decision == "block":
         return "block", str(reason) if reason else ""
     if decision == "allow" and reason:
-        return "advisory", str(reason)
+        print(
+            f"posttooluse-dispatcher: {handler} printed a top-level allow decision with a "
+            "reason: this legacy advisory shape is not delivered to the model on PostToolUse; "
+            "print hookSpecificOutput.additionalContext instead (_lib.output.context)",
+            file=sys.stderr,
+        )
+        return "", ""
+    specific = obj.get("hookSpecificOutput")
+    if isinstance(specific, dict):
+        additional = specific.get("additionalContext")
+        if isinstance(additional, str) and additional:
+            return "context", additional
     return "", ""
 
 
@@ -144,12 +169,13 @@ def _run_and_emit(handlers: list[str], payload: str, skip: set[str]) -> None:
     Priority:
       1. Exit-code 2 (mechanism b): write handler stderr to real stderr, sys.exit(2).
          First exit-2 handler wins; remaining handlers are not run.
-      2. Stdout JSON block (mechanism a): emit merged block JSON, exit 0.
-      3. Advisories: merge into one allow JSON, exit 0.
-      4. All silent: exit 0.
+      2. Stdout JSON block (mechanism a): emit merged block JSON, exit 0. Its
+         reason carries the block reasons, then every context text.
+      3. Context: merge into one additionalContext JSON, exit 0.
+      4. All silent (a legacy advisory counts as silent): exit 0.
     """
     blocks: list[str] = []
-    advisories: list[str] = []
+    contexts: list[str] = []
 
     for script in handlers:
         if _is_skipped(script, skip):
@@ -178,18 +204,22 @@ def _run_and_emit(handlers: list[str], payload: str, skip: set[str]) -> None:
                 f"exit code {rc} (not 0 or 2) — possible crash, not an intentional block",
                 file=sys.stderr,
             )
-        kind, content = _classify_output(stdout)
+        kind, content = _classify_output(stdout, handler=Path(script).name)
         if kind == "block":
             blocks.append(content)
-        elif kind == "advisory":
-            advisories.append(content)
+        elif kind == "context":
+            contexts.append(content)
 
     if blocks:
-        print(json.dumps({"decision": "block", "reason": "\n\n".join(blocks)}))
+        # A block answer has no additionalContext of its own that is known to
+        # be delivered, so the context texts ride in the reason, after the
+        # block reasons: a co-firing block never drops them.
+        print(json.dumps({"decision": "block", "reason": "\n\n".join(blocks + contexts)}))
         return
 
-    if advisories:
-        print(json.dumps({"decision": "allow", "reason": "\n\n".join(advisories)}))
+    if contexts:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(contexts)}}))
 
 
 def main() -> None:

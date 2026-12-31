@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 from _lib.event import parse_event, get_tool_name, get_command, get_tool_result
-from _lib.output import advisory
+from _lib.output import context
 
 
 # Commands that this hook cares about
@@ -28,7 +28,7 @@ WARNING_PATTERNS = [
     re.compile(r'⚠'),
     re.compile(r'\bWARN\b'),
     re.compile(r'\bW\d{4}\b'),  # pylint W0612 style
-    re.compile(r'\d+\s+warnings?'),
+    re.compile(r'\b[1-9]\d*\s+warnings?'),
 ]
 
 # Lines matching these are false positives — ignore them
@@ -77,7 +77,8 @@ def main():
     if warning_lines:
         sample = "\n".join(warning_lines[:5])
         extra = f"\n... and {len(warning_lines) - 5} more" if len(warning_lines) > 5 else ""
-        advisory(
+        context(
+            "PostToolUse",
             f"You are a zero-warning engineer. Fix all {len(warning_lines)} warnings before proceeding.\n\n"
             f"Sample warnings:\n{sample}{extra}\n\n"
             "The rationalization 'only warnings, no errors' is a compliance failure, "
