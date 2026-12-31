@@ -699,11 +699,15 @@ class TestEscapeHatches:
         assert _engram_calls(env) == [_RECALL_GET_CALL]
         assert not state.exists()
 
-    def test_only_flag_unknown_basename_returns_empty(self):
-        """--only with an unknown name produces no output and exits 0."""
-        env = os.environ.copy()
-        env["CT_PROMPT_DISPATCHER_DISABLE"] = "0"  # make sure not disabled
-        env.pop("CT_PROMPT_DISPATCHER_DISABLE", None)
+    def test_only_flag_unknown_basename_returns_empty(self, tmp_path):
+        """--only with an unknown name produces no output and exits 0.
+
+        The env is the stand-in one: if `--only` ever stopped being honoured,
+        every registered hook would run, and under the real HOME one of them
+        deletes pending CI-failure markers.
+        """
+        env = _env_for_state(tmp_path / "marker", tmp_path / "state.json")
+        env.pop("CT_PROMPT_DISPATCHER_DISABLE", None)  # make sure not disabled
         result = subprocess.run(
             [PYTHON, str(DISPATCHER_PATH), "--only", "nonexistent-hook.py"],
             input=_BASE_PAYLOAD,
