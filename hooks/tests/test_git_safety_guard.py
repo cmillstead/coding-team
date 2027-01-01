@@ -2,7 +2,6 @@
 
 import contextlib
 import hashlib
-import io
 import json
 import os
 import re
@@ -2585,359 +2584,108 @@ class TestCodexDigestSyncGate:
 
 
 # ---------------------------------------------------------------------------
-# Tests for compound-hygiene warn-mode advisory (Increment 1)
+# Compound commands: the hook has no opinion on the shape, only on the git op
 # ---------------------------------------------------------------------------
 
-class TestCompoundHygieneAdvisory:
-    """Updated for A2 deny posture: multi-statement compounds are BLOCKED, not warned.
+# The only variables the hook subprocess gets in these tests. Everything else in
+# the ambient env is left out, so no operator flag of any name can change the
+# answer: what is asserted is what the hook does with nothing switched on.
+_BARE_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")
 
-    This class previously tested the Increment 1 warn-only advisory
-    (_emit_compound_hygiene_advisory_if_unknown). With the deny posture,
-    all multi-statement compounds are BLOCKED unless they are a blessed
-    VAR=$(allowlisted-single) value-capture. The advisory path is replaced by
-    a hard block with an actionable message.
-    """
 
-    @staticmethod
-    def _known_atom():
-        """Return a simple single-statement atom for use in compound tests.
+def _run_guard_in_bare_env(event: dict, cwd: Path) -> subprocess.CompletedProcess:
+    """Run the real git-safety-guard on *event* from *cwd* with a minimal env."""
+    env = {key: os.environ[key] for key in _BARE_ENV_KEYS if key in os.environ}
+    return subprocess.run(
+        [sys.executable, str(_HOOKS_DIR / "git-safety-guard.py")],
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=str(cwd),
+        env=env,
+    )
 
-        These tests need a command that, when used in a compound (e.g. `cmd && other`),
-        triggers the deny path. Any single atom works — the hook blocks ALL non-blessed
-        multi-statement compounds regardless of allowlist membership.
-        """
-        return "echo checking"
 
-    def test_unknown_atom_compound_now_blocks(self, run_hook, make_event):
-        # A2 deny posture: a known atom chained with an unknown binary → BLOCK.
-        # The old warn-only path emitted permissionDecision:"ask"; the new path
-        # emits a hard block with an actionable message.
-        known = self._known_atom()
-        cmd = f"{known} && zzznotarealbinary --version"
-        result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-        assert result.returncode == 0, f"hook crashed: {result.stderr!r}"
-        assert result.parsed is not None, (
-            f"block did NOT fire (no JSON emitted). stdout={result.stdout!r}"
-        )
-        assert result.parsed.get("decision") == "block", (
-            f"expected block for unknown-atom compound, got {result.parsed!r}"
-        )
-        assert "One command per Bash call" in result.parsed.get("reason", ""), (
-            f"block reason must be actionable: {result.parsed!r}"
-        )
+class TestCompoundWithoutDenyPath:
+    """A compound is not blocked for being a compound; a gated git op inside one still is."""
 
-    def test_non_gated_compound_always_blocks_regardless_of_allowlist(self, run_hook, make_event):
-        # A2: even an all-allowlisted compound (not a blessed value-capture) is BLOCKED.
-        # The old auto-allow fold (_emit_compound_allow_if_safe) is gone.
-        known = self._known_atom()
-        cmd = f"{known} && {known}"
-        result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-        assert result.returncode == 0, f"hook crashed: {result.stderr!r}"
-        assert result.parsed is not None, (
-            f"block did NOT fire for all-known compound. stdout={result.stdout!r}"
-        )
-        assert result.parsed.get("decision") == "block", (
-            f"expected block for non-blessed compound, got {result.parsed!r}"
-        )
-        assert "One command per Bash call" in result.parsed.get("reason", "")
+    @pytest.mark.parametrize("command", [
+        "ls; pwd",
+        "echo a && echo b",
+        "ls | wc -l",
+        "for f in *; do echo x; done",
+    ])
+    def test_compound_without_git_op_is_silent(self, command, make_event, tmp_path):
+        # Arrange
+        event = make_event("Bash", command=command)
+        # Act
+        result = _run_guard_in_bare_env(event, tmp_path)
+        # Assert
+        assert result.returncode == 0, f"hook crashed on {command!r}: {result.stderr!r}"
+        assert result.stdout == "", f"hook must say nothing about {command!r}: {result.stdout!r}"
 
-    def test_single_command_unaffected(self, run_hook, make_event):
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="git status"))
-        assert result.returncode == 0
-        assert result.stdout.strip() == ""
+    @pytest.mark.parametrize("command", [
+        "echo x && git add .env",
+        "echo x; git add .env",
+        "echo x | git add .env",
+    ])
+    def test_secret_add_inside_compound_is_blocked(self, command, make_event, tmp_path):
+        # Arrange
+        event = make_event("Bash", command=command)
+        # Act
+        result = _run_guard_in_bare_env(event, tmp_path)
+        # Assert
+        parsed = json.loads(result.stdout)
+        assert parsed["decision"] == "block"
+        assert "secret" in parsed["reason"].lower()
 
-    def test_gated_git_compound_routed_to_branch_verify_not_deny_path(self, run_hook, make_event, tmp_path):
-        # A compound containing a gated git op (commit) goes to the branch/verify path.
-        # The deny path skips it (_has_gated_git_op → True). On a feature branch the
-        # deny block "One command per Bash call" must NOT appear.
+    @pytest.mark.parametrize("template,reason", [
+        ('cd {repo} && git add new_file.py && git commit -m "feat: add x"', "feature branch"),
+        ('git add new_file.py; git commit -m "feat: add x"', "feature branch"),
+        ('echo x | git commit -m "feat: add x"', "feature branch"),
+        # A brace group hides which directory the commit runs in, so the branch
+        # gate refuses it outright instead of guessing.
+        ('{{ git commit -m "feat: add x"; }}', "ambiguous working directory"),
+    ])
+    def test_commit_inside_compound_on_main_is_blocked(
+        self, template, reason, make_event, tmp_path
+    ):
+        # Arrange
         repo = tmp_path / "repo"
         repo.mkdir()
-        _make_repo_on_branch(repo, branch="feature/x")
-        old_cwd = os.getcwd()
-        os.chdir(str(repo))
-        try:
-            cmd = f"cd {repo} && git commit -m 'feat: x' && zzznotarealbinary run"
-            result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-            assert result.returncode == 0
-            # Must NOT emit the deny-path "One command per Bash call" block.
-            assert "One command per Bash call" not in result.stdout, (
-                f"Deny path must not fire on gated-git compound: {result.stdout!r}"
-            )
-        finally:
-            os.chdir(old_cwd)
-
-    def test_redirect_is_not_multi_statement_fails_open(self, run_hook, make_event):
-        # Redirects (> / <) are NOT in _MULTI_SIGNALS; is_multi_statement returns False.
-        # The deny path falls through for redirects — fail-open behavior preserved.
-        cmd = "echo hi > /tmp/zzz_test_out.txt"
-        result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-        assert result.returncode == 0
-        # A redirect is NOT flagged as multi-statement; deny path falls through.
-        if result.parsed is not None:
-            assert "One command per Bash call" not in result.parsed.get("reason", ""), (
-                f"Deny path must not fire on redirect: {result.parsed!r}"
-            )
-
-    def test_deny_path_never_crashes_on_garbage(self, run_hook, make_event):
-        # Self-guard: _deny_compound_unless_blessed catches all exceptions → False.
-        # Garbage that is multi-statement may block; garbage that triggers an exception
-        # falls through. Either way the hook must not crash (returncode == 0).
-        for cmd in ["$(", "`", ";;;", "&& ||", "echo a && ", "()", "><"]:
-            result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-            assert result.returncode == 0, f"crashed on {cmd!r}: {result.stderr!r}"
-
-
-# ---------------------------------------------------------------------------
-# Tests for _deny_compound_unless_blessed (A2: deny posture for compounds)
-# ---------------------------------------------------------------------------
-
-class TestDenyCompoundUnlessBlessed:
-    """Tests for _deny_compound_unless_blessed — the new §4 deny path.
-
-    Phase 1 (dormant): tests invoke the function directly via _load_hook_module()
-    so they validate the function's logic before it is wired into main().
-    Phase 2 integration tests (run_hook) become meaningful after the §4 wiring.
-    """
-
-    def _fn(self):
-        """Return the _deny_compound_unless_blessed function."""
-        return _load_hook_module()._deny_compound_unless_blessed
-
-    # --- Non-git multi-statement → block emitted ---
-
-    def test_pipe_is_blocked(self, run_hook, make_event):
-        """ls | wc -l is multi-statement and non-git → block after wiring."""
-        fn = self._fn()
-        # Non-vacuous: assert the function returns True (decision emitted) for a pipe.
-        # We capture stdout to check it emits a block.
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("ls | wc -l")
-        assert result is True
-        output_text = buf.getvalue()
-        parsed = json.loads(output_text)
+        _make_repo_on_branch(repo, branch="main")
+        (repo / "new_file.py").write_text("x = 1\n")
+        event = make_event("Bash", command=template.format(repo=repo))
+        # Act
+        result = _run_guard_in_bare_env(event, repo)
+        # Assert
+        parsed = json.loads(result.stdout)
         assert parsed["decision"] == "block"
-        assert "One command per Bash call" in parsed["reason"]
+        assert reason in parsed["reason"].lower()
 
-    def test_and_and_is_blocked(self, run_hook, make_event):
-        """a && b is multi-statement and non-git → block."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("a && b")
-        assert result is True
-        parsed = json.loads(buf.getvalue())
-        assert parsed["decision"] == "block"
-        assert "One command per Bash call" in parsed["reason"]
-
-    def test_for_loop_is_blocked(self, run_hook, make_event):
-        """for f in *; do x; done is multi-statement and non-git → block."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("for f in *; do x; done")
-        assert result is True
-        parsed = json.loads(buf.getvalue())
-        assert parsed["decision"] == "block"
-        assert "One command per Bash call" in parsed["reason"]
-
-    # --- Blessed value-capture → falls through to prompt (no block, no auto-allow) ---
-
-    def test_blessed_capture_falls_through(self, run_hook, make_event):
-        """REPO=$(git rev-parse --show-toplevel) — blessed shape → no decision emitted (prompt)."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("REPO=$(git rev-parse --show-toplevel)")
-        # Returns False (no decision emitted) — falls through to CC prompt
-        assert result is False, "Blessed value-capture must fall through (return False, no auto-allow)"
-        output_text = buf.getvalue().strip()
-        assert output_text == "", f"No output expected for blessed fall-through, got: {output_text!r}"
-
-    # --- Blessed but inner NOT allowlisted → NEITHER block NOR allow ---
-
-    def test_blessed_unlisted_inner_falls_through(self):
-        """X=$(some-unlisted-tool) — blessed shape but inner not allowlisted → no decision."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("X=$(zzznotarealtool123)")
-        # Returns False (no decision emitted)
-        assert result is False, "Blessed but unlisted inner must fall through (return False)"
-        # Non-vacuous: assert BOTH no block AND no allow in output
-        output_text = buf.getvalue().strip()
-        assert output_text == "", f"No output expected for fall-through, got: {output_text!r}"
-
-    # --- Blessed captures of any kind → fall through to prompt ---
-
-    def test_bash_capture_falls_through(self):
-        """X=$(bash --version) — blessed shape (no compound inner) → falls through to prompt."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("X=$(bash --version)")
-        # Returns False (no decision emitted) — falls through to CC prompt
-        assert result is False, "Blessed value-capture must fall through (return False)"
-        output_text = buf.getvalue().strip()
-        assert output_text == "", f"No output expected for fall-through, got: {output_text!r}"
-
-    # --- Single command → no output ---
-
-    def test_single_git_status_falls_through(self):
-        """git status is NOT multi-statement → function returns False immediately."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("git status")
-        assert result is False
-        assert buf.getvalue().strip() == ""
-
-    def test_single_wc_falls_through(self):
-        """wc -l file is NOT multi-statement → function returns False immediately."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("wc -l file")
-        assert result is False
-        assert buf.getvalue().strip() == ""
-
-    # --- Gated-git compound → deny path does NOT fire ---
-
-    def test_gated_git_compound_skipped(self):
-        """cd /repo && git commit -m 'feat: x' → _has_gated_git_op True → returns False."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("cd /repo && git commit -m 'feat: x'")
-        assert result is False, "Gated-git compound must return False (deny path does not fire)"
-        output_text = buf.getvalue().strip()
-        # Non-vacuous: confirm NO "One command per Bash call" block from the deny path
-        assert "One command per Bash call" not in output_text
-
-    # --- Exception safety ---
-
-    def test_never_raises_on_garbage(self):
-        """Self-guard: any exception returns False (fall through, never block-closed)."""
-        fn = self._fn()
-        for cmd in ["", "$(", "`", ";;;", "&& ||"]:
-            result = fn(cmd)
-            assert isinstance(result, bool), f"Expected bool for {cmd!r}, got {type(result)}"
-
-    # --- Integration tests via run_hook (pass after §4 wiring) ---
-
-    def test_pipe_blocked_via_hook(self, run_hook, make_event):
-        """Integration: ls | wc -l → hook emits block after §4 is wired."""
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="ls | wc -l"))
-        assert result.returncode == 0
-        assert result.parsed is not None, f"Expected block JSON, got: {result.stdout!r}"
-        assert result.parsed.get("decision") == "block"
-        assert "One command per Bash call" in result.parsed.get("reason", "")
-
-    def test_and_and_blocked_via_hook(self, run_hook, make_event):
-        """Integration: a && b → hook emits block after §4 is wired."""
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="a && b"))
-        assert result.returncode == 0
-        assert result.parsed is not None, f"Expected block JSON, got: {result.stdout!r}"
-        assert result.parsed.get("decision") == "block"
-        assert "One command per Bash call" in result.parsed.get("reason", "")
-
-    def test_for_loop_blocked_via_hook(self, run_hook, make_event):
-        """Integration: for f in *; do x; done → hook emits block after §4 is wired."""
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="for f in *; do x; done"))
-        assert result.returncode == 0
-        assert result.parsed is not None, f"Expected block JSON, got: {result.stdout!r}"
-        assert result.parsed.get("decision") == "block"
-        assert "One command per Bash call" in result.parsed.get("reason", "")
-
-    def test_blessed_capture_falls_through_via_hook(self, run_hook, make_event):
-        """Integration: REPO=$(git rev-parse --show-toplevel) → no decision (falls through to prompt)."""
-        result = run_hook(
-            "git-safety-guard.py",
-            make_event("Bash", command="REPO=$(git rev-parse --show-toplevel)"),
-        )
-        assert result.returncode == 0
-        # No block, no auto-allow — silent fall-through to CC permission prompt
-        assert result.stdout.strip() == "", (
-            f"Blessed value-capture must produce no output (prompt, not auto-allow), "
-            f"got: {result.stdout!r}"
-        )
-
-    def test_unlisted_blessed_capture_no_block_no_allow_via_hook(self, run_hook, make_event):
-        """Integration: X=$(zzznotarealtool) → neither block nor allow after §4 is wired."""
-        result = run_hook(
-            "git-safety-guard.py",
-            make_event("Bash", command="X=$(zzznotarealtool123456)"),
-        )
-        assert result.returncode == 0
-        # Non-vacuous: assert BOTH absent — no block and no allow decision
-        if result.parsed is not None:
-            assert result.parsed.get("decision") != "block", (
-                f"Fall-through must not produce a block, got: {result.parsed!r}"
-            )
-            hso = result.parsed.get("hookSpecificOutput", {})
-            assert hso.get("permissionDecision") != "allow", (
-                f"Fall-through must not produce an allow, got: {result.parsed!r}"
-            )
-
-    def test_bash_capture_falls_through_via_hook(self, run_hook, make_event):
-        """Integration: X=$(bash --version) → falls through (blessed shape, no compound inner).
-
-        X=$(bash --version) is a blessed value-capture (single-statement inner).
-        The hook produces no output — it falls through to the CC permission prompt.
-        Neither a block nor an auto-allow is emitted.
-        """
-        result = run_hook(
-            "git-safety-guard.py",
-            make_event("Bash", command="X=$(bash --version)"),
-        )
-        assert result.returncode == 0
-        # No block, no auto-allow — falls through to CC prompt
-        assert result.stdout.strip() == "", (
-            f"Blessed value-capture must produce no output (prompt), got: {result.stdout!r}"
-        )
-
-    def test_single_command_no_output_via_hook(self, run_hook, make_event):
-        """Integration: git status → no output (single command, not multi-statement)."""
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="git status"))
-        assert result.returncode == 0
-        assert result.stdout.strip() == ""
-
-    def test_gated_git_compound_no_deny_path_block_via_hook(self, run_hook, make_event, tmp_path):
-        """Integration: cd /repo && git commit → deny path does NOT fire; no 'One command per Bash call'."""
-        # Use a feature-branch repo so the branch guard does not block
+    def test_safe_add_inside_compound_on_feature_branch_is_silent(self, make_event, tmp_path):
+        # Arrange
         repo = tmp_path / "repo"
         repo.mkdir()
-        _make_repo_on_branch(repo, branch="feature/test-deny-path")
-        old_cwd = os.getcwd()
-        os.chdir(str(repo))
-        try:
-            cmd = f"cd {repo} && git commit -m 'feat: x'"
-            result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-            assert result.returncode == 0
-            # The deny path must NOT emit the "One command per Bash call" block
-            assert "One command per Bash call" not in result.stdout, (
-                f"Deny path fired on gated-git compound: {result.stdout!r}"
-            )
-        finally:
-            os.chdir(old_cwd)
+        _make_repo_on_branch(repo, branch="feature-x")
+        (repo / "safe.py").write_text("x = 1\n")
+        event = make_event("Bash", command=f"cd {repo} && git add safe.py && echo done")
+        # Act
+        result = _run_guard_in_bare_env(event, repo)
+        # Assert
+        assert result.returncode == 0, f"hook crashed: {result.stderr!r}"
+        assert result.stdout == "", f"a safe add must not be blocked: {result.stdout!r}"
+
+    @pytest.mark.parametrize("command", ["$(", "`", ";;;", "&& ||", "echo a && ", "()", "><"])
+    def test_malformed_compound_does_not_crash_the_hook(self, command, make_event, tmp_path):
+        # Arrange
+        event = make_event("Bash", command=command)
+        # Act
+        result = _run_guard_in_bare_env(event, tmp_path)
+        # Assert
+        assert result.returncode == 0, f"crashed on {command!r}: {result.stderr!r}"
+        assert "HOOK CRASH" not in result.stdout
 
 
 @contextlib.contextmanager
@@ -2961,168 +2709,6 @@ def _env_override(key: str, value: str | None):
             os.environ.pop(key, None)
         else:
             os.environ[key] = old
-
-
-class TestCompoundAllowOverride:
-    """GIT_SAFETY_ALLOW_COMPOUND disables the compound block UNCONDITIONALLY.
-
-    Every multi-statement compound falls through to CC's normal permission
-    handling when the flag is set — including a command that references a literal
-    "git" token anywhere (e.g. inside a quoted free-text argument, or a plain
-    `git status ... | head`). The git-op guards (secret/branch/verify/format) that
-    run earlier in main() are untouched and still gate add/commit/push/merge
-    regardless of this flag.
-    """
-
-    def _fn(self):
-        return _load_hook_module()._deny_compound_unless_blessed
-
-    def test_flag_set_lets_nongit_compound_fall_through(self):
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()("ls | head")
-        assert result is False, "non-git compound must fall through when flag set"
-        assert buf.getvalue().strip() == "", (
-            f"no output expected when override active, got: {buf.getvalue()!r}"
-        )
-
-    def test_flag_set_nongit_compound_falls_through_subprocess(self, run_hook, make_event):
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            result = run_hook("git-safety-guard.py", make_event("Bash", command="ls | head"))
-        assert result.returncode == 0, f"hook must exit 0, got {result.returncode}; stderr={result.stderr!r}"
-        assert result.stdout.strip() == "", f"fall-through must emit no output, got: {result.stdout!r}"
-        assert result.parsed is None, (
-            f"non-git compound must fall through in subprocess with flag set, "
-            f"got block: {result.stdout!r}"
-        )
-
-    def test_flag_set_codex_exec_quoted_git_mention_falls_through(self):
-        """REGRESSION: a `codex exec` prompt with a quoted 'git' mention must not
-        re-block when the override is set. This is the exact shape that defeated
-        the operator's opt-out: a git token inside a quoted free-text argument."""
-        cmd = (
-            'codex exec -C /some/path "Review the plan; check git history; '
-            'Focus on: 1. correctness (handles X)"'
-        )
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()(cmd)
-        assert result is False, "quoted git mention must not re-trigger the deny path"
-        assert buf.getvalue().strip() == "", (
-            f"no block output expected when override active, got: {buf.getvalue()!r}"
-        )
-
-    def test_flag_set_git_status_pipe_falls_through(self):
-        """REGRESSION: `git status --short --branch | head -5` with the override set
-        must fall through — the exact command shape that failed for the operator
-        (a real git token plus a non-gated pipe)."""
-        cmd = "git status --short --branch | head -5"
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()(cmd)
-        assert result is False, (
-            "git-mentioning non-gated compound must fall through when override is set"
-        )
-        assert buf.getvalue().strip() == "", (
-            f"no block output expected when override active, got: {buf.getvalue()!r}"
-        )
-
-    def test_flag_set_git_status_pipe_falls_through_subprocess(self, run_hook, make_event):
-        """Integration: same as above, via the real subprocess hook invocation."""
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            result = run_hook(
-                "git-safety-guard.py",
-                make_event("Bash", command="git status --short --branch | head -5"),
-            )
-        assert result.returncode == 0, f"hook must exit 0, got {result.returncode}; stderr={result.stderr!r}"
-        assert result.stdout.strip() == "", f"fall-through must emit no output, got: {result.stdout!r}"
-        assert result.parsed is None, (
-            f"git-mentioning compound must fall through in subprocess with flag set, "
-            f"got block: {result.stdout!r}"
-        )
-
-    @pytest.mark.parametrize("cmd", [
-        "git -C /repo add .env && echo done",
-        "GIT -C /repo add .env && echo done",
-    ])
-    def test_parsermiss_git_compound_falls_through_when_flag_set(self, cmd):
-        """FLIPPED: the override is now unconditional — a git token (even one the
-        gated-op regex misses, e.g. `git -C /repo add`) no longer re-triggers the
-        deny path. Real protection for this parser-miss shape is a documented,
-        accepted gap (see COMPOUND_ALLOW_OVERRIDE_ENV docstring), not this hook."""
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()(cmd)
-        assert result is False, f"override is unconditional; must fall through: {cmd!r}"
-        assert buf.getvalue().strip() == "", (
-            f"no block output expected when override active, got: {buf.getvalue()!r}"
-        )
-
-    @pytest.mark.parametrize("flag", ["1", None])
-    def test_gated_git_op_compound_is_flag_independent(
-        self, run_hook, make_event, tmp_path, flag
-    ):
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        _make_repo_on_branch(repo, branch="feature-x")
-        (repo / "safe.py").write_text("x = 1\n")
-        cmd = f'cd {repo} && git add safe.py && echo done'
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", flag):
-            result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-        assert result.returncode == 0, f"hook must exit 0, got {result.returncode}; stderr={result.stderr!r}"
-        assert result.parsed is None, (
-            f"safe gated-git-op compound on a feature branch must fall through "
-            f"(no hook block) regardless of flag ({flag!r}), got block: {result.stdout!r}"
-        )
-
-    def test_flag_unset_still_blocks_nongit_compound(self):
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", None):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()("ls | head")
-        assert result is True, "flag unset must still block compounds"
-        parsed = json.loads(buf.getvalue())
-        assert parsed["decision"] == "block"
-        assert "One command per Bash call" in parsed["reason"]
-
-    def test_git_op_compound_still_gated_when_flag_set(self, run_hook, make_event, tmp_path):
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        _make_repo_on_branch(repo, branch="main")
-        (repo / "new_file.py").write_text("x = 1\n")
-        old_cwd = os.getcwd()
-        os.chdir(str(repo))
-        try:
-            cmd = f'cd {repo} && git add new_file.py && git commit -m "feat: add x"'
-            with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-                result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-            assert result.parsed is not None, (
-                f"expected BLOCK for git-op compound on main, got: {result.stdout!r}"
-            )
-            assert result.parsed["decision"] == "block"
-            assert "feature branch" in result.parsed["reason"].lower(), (
-                f"git-op compound must route to branch guard, got: {result.parsed['reason']!r}"
-            )
-        finally:
-            os.chdir(old_cwd)
-
-    @pytest.mark.parametrize("value,blocks", [
-        ("1", False), ("true", False), ("yes", False), ("on", False),
-        ("TRUE", False), (" 1 ", False),
-        ("0", True), ("no", True), ("off", True), ("", True),
-    ])
-    def test_flag_value_parsing_nongit(self, value, blocks):
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", value):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()("ls | head")
-        assert result is blocks, (
-            f"value {value!r}: expected block={blocks}, got {result}"
-        )
 
 
 class TestNvmBootstrapGuard:
@@ -3446,8 +3032,7 @@ class TestHeadAnchoredMentionsAllowed:
     ])
     def test_mention_is_silently_allowed(self, command, run_hook, make_event):
         result = run_hook("git-safety-guard.py", make_event("Bash", command=command))
-        # A mention must not produce a git-safety block. (A non-git compound may
-        # hit compound hygiene, but none of these are multi-statement.)
+        # A mention must not produce a git-safety block.
         if result.parsed is not None and result.parsed.get("decision") == "block":
             reason = result.parsed["reason"].lower()
             assert "feature branch" not in reason

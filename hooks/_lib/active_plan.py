@@ -245,13 +245,6 @@ _GIT_ENV_ALLOWLIST = {
     "GIT_TRACE_PACKET",
     "GIT_TRACE_PERFORMANCE",
     "GIT_TRACE_SETUP",
-    # Not git's own var — this repo's git-safety-guard hook flag, which
-    # merely happens to share the "GIT_" string prefix. Kept for
-    # documentation only: this scrubbed dict is used SOLELY as the env for
-    # the discovery subprocess below, never propagated to write-guard.py's
-    # own process or any other hook, so its presence or absence here
-    # cannot affect git-safety-guard.py's behavior either way.
-    "GIT_SAFETY_ALLOW_COMPOUND",
 }
 
 

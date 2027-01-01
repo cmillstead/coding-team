@@ -30,7 +30,6 @@ import time
 from pathlib import Path
 
 from _lib import event, git, state, output
-from _lib import compound_allow
 
 # ---------------------------------------------------------------------------
 # Secret patterns
@@ -973,100 +972,6 @@ def check_codex_digest_sync(command: str, target_root: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Compound auto-allow gating
-# ---------------------------------------------------------------------------
-
-def _has_gated_git_op(command: str) -> bool:
-    """Return True iff the command contains a git op this hook gates (fail-safe True on error).
-
-    The gated subcommands are add/commit/push (secret/branch/verify/format gates)
-    and merge. A command carrying ANY of them must flow through the existing block
-    logic and is NEVER a candidate for the compound deny/bless path — that path
-    only fires for compound commands without a gated git op, so it cannot override
-    a guard.
-
-    has_git_subcommand already never raises, but the try/except stays: its
-    fail-safe answer is False ("no git command detected"), and on the auto-allow
-    path the safe answer is the opposite one — treat the command as gated.
-    """
-    try:
-        return git.has_git_subcommand(command, "add", "commit", "push", "merge")
-    except Exception:
-        return True  # on any error, treat as gated → do NOT auto-allow
-
-
-# Operator toggle for compound-command hygiene. When set to a truthy value
-# (1/true/yes/on), the multi-statement compound BLOCK in
-# _deny_compound_unless_blessed is disabled UNCONDITIONALLY: every multi-statement
-# compound falls through to CC's normal permission handling (allowlist prompt or
-# pass) — NOT a silent auto-allow, and NOT re-blocked just because the command
-# contains a literal "git" token somewhere (including inside a quoted free-text
-# argument, e.g. a `codex exec "...review the git plan..."` prompt). Recognized
-# gated git ops (add/commit/push/merge) remain owned by the earlier
-# secret/branch/verify guards in main(), which this toggle does not affect.
-# Mirrors write-guard.py's INSTRUCTION_EDIT_OVERRIDE_ENV idiom.
-COMPOUND_ALLOW_OVERRIDE_ENV = "GIT_SAFETY_ALLOW_COMPOUND"
-
-
-def _compound_allow_overridden() -> bool:
-    """True if the operator has disabled compound-command hygiene via env flag."""
-    return os.environ.get(COMPOUND_ALLOW_OVERRIDE_ENV, "").strip().lower() in (
-        "1", "true", "yes", "on"
-    )
-
-
-def _deny_compound_unless_blessed(command: str) -> bool:
-    """Deny multi-statement compounds; let value-captures fall through to a prompt.
-
-    Returns True iff a block decision was emitted (caller stops). Returns False
-    to fall through to CC's normal permission handling (allowlist prompt or pass).
-
-    Routing:
-      - Override ``GIT_SAFETY_ALLOW_COMPOUND`` truthy: returns False immediately —
-        ALL multi-statement compounds fall through to CC's normal permission
-        handling, regardless of any ``git`` token appearing anywhere in the
-        command (including inside a quoted free-text argument). Gated git ops
-        (add/commit/push/merge) are still owned by the earlier secret/branch/
-        verify guards in main(), which this override does not affect.
-      - Gated git ops (add/commit/push/merge): returns False immediately —
-        owned by the secret/branch/verify checks earlier in main().
-      - Single command (not multi-statement): returns False — CC's normal
-        allowlist handles it.
-      - Blessed value-capture ``VAR=$(single-inner)``: returns False — falls
-        through to the normal CC permission PROMPT (not auto-allowed, not blocked).
-      - Any other multi-statement compound: emits a block with an actionable
-        message and returns True.
-
-    Self-guards: on exception returns False (fall through to the normal prompt),
-    never block-closed.
-    """
-    try:
-        if _compound_allow_overridden():
-            # Operator disabled compound hygiene entirely. ALL multi-statement
-            # compounds fall through to CC's normal permission handling regardless
-            # of any "git" token appearing anywhere in the command (including
-            # inside a quoted free-text argument). Gated git ops (add/commit/push/
-            # merge) are still owned by the earlier secret/branch/verify guards in
-            # main() — this override does not affect them.
-            return False
-        if _has_gated_git_op(command):
-            return False  # git ops are owned by the secret/branch/verify checks
-        if not compound_allow.is_multi_statement(command):
-            return False  # single command — CC's normal allowlist applies
-        if compound_allow.is_blessed_value_capture(command):
-            return False  # value-capture -> normal permission PROMPT (not blocked, not auto-allowed)
-        # multi-statement and not a blessed value-capture -> BLOCK
-        output.block(
-            "One command per Bash call. Split this into separate calls — run each "
-            "command on its own and read its output before the next. (Compounds can't "
-            "match the allowlist and prompt every time.)"
-        )
-        return True
-    except Exception:
-        return False
-
-
-# ---------------------------------------------------------------------------
 # Node / nvm hygiene
 # ---------------------------------------------------------------------------
 
@@ -1409,14 +1314,6 @@ def main():
                     "Circumventing a safety hook is a policy violation."
                 )
                 return
-
-    # --- 4. Compound deny / value-capture fall-through (LAST: after every block check) ---
-    # Multi-statement and not a gated git op -> BLOCK (deny posture).
-    # Exception: a blessed VAR=$(single-inner) value-capture -> falls through to CC prompt.
-    # Single commands fall through to CC's normal allowlist (no output from here).
-    if _deny_compound_unless_blessed(command):
-        return
-
 
 
 if __name__ == "__main__":

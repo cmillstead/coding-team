@@ -604,8 +604,7 @@ def _has_unquoted_grouping_or_substitution(command: str) -> bool:
     conventional-commit message such as -m "fix(parser): tidy (again)" has
     literal parens INSIDE quotes and must NOT be flagged. A naive substring scan
     (`"(" in command`) would false-block every scoped conventional-commit
-    message, which is why compound_allow.is_multi_statement (a broader,
-    quote-stripping detector) is NOT reused here.
+    message.
 
     Never raises: returns False on any unexpected input. A pathological input
     that somehow escapes this scan still reaches resolve_branch_check_target's

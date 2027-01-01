@@ -90,21 +90,16 @@ def pytest_collection_modifyitems(config, items):
 
 # Flags that, when set in the ambient process env, leak into every subprocess
 # spawned via _run()'s {**os.environ, **env} merge and silently bypass write-guard
-# / git-safety-guard "should block" tests. Popped at session start so the scrubbed
+# "should block" tests. Popped at session start so the scrubbed
 # os.environ is the BASE every test inherits. Tests that explicitly pass
 # env={"FLAG": "1"} still WIN because the _run() merge layers their explicit
-# values OVER the scrubbed base. GIT_SAFETY_ALLOW_COMPOUND ships enabled ("1") in
-# settings.json, so without scrubbing it a local run would inherit it and the
-# compound-block tests (which assert the deny path fires) would silently fall
-# through instead — the override disables the block unconditionally, not just
-# for non-git compounds.
+# values OVER the scrubbed base.
 _WRITE_GUARD_AMBIENT_FLAGS = (
     "WRITE_GUARD_ALLOW_INSTRUCTION_EDIT",
     "WRITE_GUARD_ALLOW_MIGRATION_EDIT",
     # Turns every expected phase-gate block into an allow, and each allow
     # appends a line to the phase-gate override log.
     "WRITE_GUARD_ALLOW_PHASE_SKIP",
-    "GIT_SAFETY_ALLOW_COMPOUND",
     # P1-5: CODING_TEAM_MAIN_ROOT is honored only when paired with a truthy
     # CODING_TEAM_TEST_SEAM (see _lib/active_plan.py's _test_seam_root()).
     # Both are scrubbed here so an ambient leftover of either cannot leak
