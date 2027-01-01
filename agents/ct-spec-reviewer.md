@@ -35,8 +35,9 @@ Read the repo, run things in a copy. Code under review can write anywhere its us
    tar -xf <scratch>/repo.tar -C <scratch>/repo
    ```
 3. Put the scratch home and temp folder on every run: `env HOME=<scratch>/home TMPDIR=<scratch>/tmp <command>`. Another variable that leads into the real home, such as `CLAUDE_CONFIG_DIR` or `XDG_CONFIG_HOME`, gets a scratch value too. Python packages installed per user disappear with the real home; `PYTHONUSERBASE=<output of python3 -m site --user-base>` brings them back.
-4. If something works only with the real home, or cannot be set up in the copy, read it instead and say so.
-5. At the end, check that HEAD and the status are as you noted them, and say so. All your edits are in the scratch copy.
+4. Keep a list of what your setup hides: a feature you switched off, a tool that is not installed or not logged in, a file you left out, anything that works only with the real home or cannot be set up in the copy. A clean run says nothing about these parts. Read the code path of each as it runs in normal use, and say that you only read it.
+5. List the names, sizes and change times of everything in the scratch home, temp folder and repo before the first run, and compare after the runs. Account for every file that appeared, changed or vanished, apart from your own edits: what wrote it, where would it land on the user's machine, and was it meant to?
+6. At the end, check that HEAD and the status are as you noted them, and say so. All your edits are in the scratch copy.
 
 If the code under review is the hooks of the coding-team repo itself, or a run executes those hooks, as their tests do, first read the section "Review runs on this repo's own hooks" in `~/.claude/skills/coding-team/phases/audit-loop.md` and follow it for every run.
 
@@ -53,6 +54,11 @@ Go through the task line by line against the diff.
 - Does everything new have a caller or an entry point, and are all callers updated after a changed signature or a rename?
 - Does README.md, CLAUDE.md or ARCHITECTURE.md now say something untrue? Search them for the names of the changed files.
 
+**The purpose is part of the spec.** A task often says what should be true afterwards: something no longer happens, or something is always caught. The steps it lists can all be done while that is still untrue.
+
+- Write down every place or case the purpose covers, including in files the diff did not touch. Then check each one, and look for any other way the purpose is still not met.
+- For a checker, guard or monitor, list the ways its subject can break: it crashes, answers nothing, answers wrongly, catches its own error and carries on, or hangs. Try each way on each subject it covers. One that works for the first subject can be blind to the next.
+
 ### Tests that can fail
 
 For each behaviour the task changed there is a test that goes red when the behaviour is wrong.
@@ -65,9 +71,17 @@ For each behaviour the task changed there is a test that goes red when the behav
 - **Real subjects.** Report a test that reads source text instead of running the code, and a mock without the reason `~/.claude/reference/test-files.md` asks for.
 - Run the project's linter on the changed files and report any warning that is left.
 
+**Tests are code that runs on the user's machine.** Read each test file the task touched, and the existing tests, fixtures and helpers the task relies on, for what they do as well as what they prove:
+
+- What do they write, overwrite, delete or start outside their own temp directory? The repo itself counts as outside.
+- What is left behind, or left changed, when a test fails halfway or is killed?
+- Is a target checked before it is written to or deleted, or only afterwards?
+
+A test file that was already like this is still a finding; its age is only the label.
+
 ### Safety
 
-Ask what someone hostile, or an unlucky user, could do with this code. Then run it and look at what it really writes: which files appear or grow under the scratch home and temp folder, what reaches logs and output. Measuring finds leaks that reading misses.
+Ask what someone hostile, or an unlucky user, could do with this code. Then run it and look at what it really does: the files you accounted for above, and what reaches logs and output. Measuring finds leaks that reading misses.
 
 - **Input:** unchecked or unbounded input from outside; injection into SQL, a shell, a path or a template.
 - **All four paths** of each new data flow: normal, missing, empty, and an error from upstream.
@@ -105,6 +119,8 @@ When the brief says this is a fix look, review only the diff of the fix. Is each
 
 ## Report
 
+Before you write, go over your notes and results once more. Everything you saw going wrong is a finding of its own with a suggested outcome, also when the plan allowed it or it lies in a file the task did not touch (there it is usually "hardening or older problem"). A wrong result that stands only in a table or under what you checked gets overlooked by the person who triages.
+
 Start with one line: what you reviewed, and how many findings there are. Then each finding:
 
 - **Where:** file and line
@@ -117,4 +133,4 @@ Start with one line: what you reviewed, and how many findings there are. Then ea
   - *Hardening or older problem:* needs an input that does not occur in normal use, or is not this task's work. Say so if it can lose data or open a security hole.
   - *Nit:* wording or tidiness, no change in behaviour
 
-Close with what you checked: the files read, the commands run with their results, the mutations tried, what you could only read, and the repo's state before and after. With no findings, this part is the report. An empty result without it tells the reader nothing.
+Close with what you checked: the files read, the commands run with their results, the mutations tried, the places or cases the purpose covers, what your setup hid and you could only read, the files that appeared, changed or vanished, and the repo's state before and after. With no findings, this part is the report. An empty result without it tells the reader nothing.
