@@ -21,7 +21,7 @@ PR #82 had a benign one-commit pointer lag: root was pushed before the submodule
 2. **Pull the merged submodule tip.**
    ```bash
    git -C skills/coding-team checkout main
-   git -C skills/coding-team pull
+   git -C skills/coding-team pull --ff-only
    ```
 
 Run steps 3–5 from the ROOT repo working directory (not from within skills/coding-team).

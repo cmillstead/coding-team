@@ -1244,8 +1244,10 @@ def resolve_branch_check_target(command: str) -> tuple[str | None, bool]:
     """Return (repo_root_or_candidate, ambiguous) for the branch gate. NEVER raises.
 
     ``ambiguous=True`` (paired with a None target) tells the caller to fail-safe
-    block: the safety guard cannot confirm which repo/branch a commit/push/merge
-    in *command* targets. Clean resolution is a WHITELIST of three shapes, checked
+    block: the safety guard cannot confirm which repo/branch a commit, merge,
+    rebase, pull or push in *command* targets. A grouping/substitution construct
+    outside quotes is ambiguous, and so is a `-C` / `--git-dir` / `--work-tree`
+    value the shell produces at run time (`-C "$(pwd)"`), quoted or not. Clean resolution is a WHITELIST of three shapes, checked
     in order; every other shape is ambiguous.
 
     1. An ABSOLUTE git global target (`git -C /abs`, `--git-dir=/abs/.git`, ...)
@@ -1275,19 +1277,26 @@ def resolve_branch_check_target(command: str) -> tuple[str | None, bool]:
         if _has_unquoted_grouping_or_substitution(command):
             return (None, True)
 
+        # A `-C` / `--git-dir` / `--work-tree` value the shell produces at run
+        # time (`-C "$(pwd)"`, `-C "$PWD"`) names a repository the guard cannot
+        # read. Resolved as a literal path it is a directory that does not
+        # exist, which reads as "not on main" and lets the command through.
+        if _global_target_is_live(command):
+            return (None, True)
+
         tokens = _tokenize(command)
         ops = _find_dir_change_ops(tokens)
         global_dir = git_global_target_dir(command)
 
         # Fix C (TRK-139 own regression): a dir-change op positioned AFTER the
-        # last gated git op (commit/push/merge) cannot affect that op's cwd, so it
+        # last gated git op (BRANCH_GATED_SUBCOMMANDS) cannot affect that op's cwd, so it
         # does not contribute to ambiguity. `git commit && cd /tmp` resolves the
         # cwd cleanly; `cd /A && cd /B && git commit` (both cds precede the
         # commit) stays ambiguous.
         records = _parse_invocations(tokens)
         gated_indices = [
             record["head_index"] for record in records
-            if record.get("subcommand") in ("commit", "push", "merge")
+            if record.get("subcommand") in BRANCH_GATED_SUBCOMMANDS
         ]
         if gated_indices:
             last_gated_index = max(gated_indices)
@@ -1488,12 +1497,7 @@ def _marked_staging_args(command: str) -> list[list[str]]:
     of the same scan, so a caller can tell a live `$` from a literal one.
     Never raises.
     """
-    if not isinstance(command, str):
-        return []
-    try:
-        records = _parse_invocations(list(_scan_command(command).marked_tokens))
-    except Exception:  # noqa: BLE001 — same fail-safe contract as git_invocations: [] reads as "no staging command".
-        return []
+    records, _parsed = _marked_records(command)
     return [
         [arg for arg in record["args"] if arg not in _CLOSING_GROUP_TOKENS]
         for record in records
@@ -1555,3 +1559,446 @@ def commit_stages_broadly(command: str) -> bool:
         _commit_args_stage_broadly(args)
         for args in _invocation_args(command, frozenset({"commit"}))
     )
+
+
+# --- protected branches: what the branch gate judges ------------------------
+#
+# The branch gate reads the current branch once, before the command runs. These
+# helpers cover what that one reading cannot see: a checkout to main earlier in
+# the same command, and a push whose DESTINATION is main whatever the current
+# branch is.
+
+_PROTECTED_BRANCHES = frozenset({"main", "master"})
+
+# Subcommands the branch gate judges. A directory the guard cannot read is
+# ambiguous for each of them (see resolve_branch_check_target).
+BRANCH_GATED_SUBCOMMANDS = frozenset({"commit", "merge", "rebase", "pull", "push"})
+
+# Global options whose value names the repository a git command works on.
+_REPO_TARGET_GLOBAL_OPTS = frozenset({"-C", "--git-dir", "--work-tree"})
+
+
+def _has_live_expansion(marked_token: str) -> bool:
+    """True iff *marked_token* holds a `$` or backtick the shell will expand."""
+    return _LIVE_DOLLAR in marked_token or _LIVE_BACKTICK in marked_token
+
+
+def _marked_records(command: str) -> tuple[list[dict], bool]:
+    """Every git invocation in *command*, with live `$`/backticks still marked.
+
+    Returns ``(records, parsed)``: the records _parse_invocations builds from
+    the marked tokens of the shared scan, and whether shlex could tokenize the
+    command at all. A non-string command gives ``([], True)``. Never raises.
+    """
+    if not isinstance(command, str):
+        return [], True
+    try:
+        scanned = _scan_command(command)
+        return _parse_invocations(list(scanned.marked_tokens)), scanned.parsed
+    except Exception:  # noqa: BLE001 — same fail-safe contract as git_invocations: no records reads as "no git command".
+        return [], True
+
+
+def _global_target_is_live(command: str) -> bool:
+    """True iff some `-C` / `--git-dir` / `--work-tree` value in *command* is
+    produced by the shell at run time (`-C "$(pwd)"`, `--git-dir="$PWD/.git"`).
+
+    The guard cannot know which repository such a value names. Never raises.
+    """
+    records, _parsed = _marked_records(command)
+    return any(
+        option in _REPO_TARGET_GLOBAL_OPTS and value and _has_live_expansion(value)
+        for record in records
+        for option, value in record["globals"]
+    )
+
+
+# `git pull` flags that keep it from being a plain fast-forward.
+_PULL_NOT_FF_FLAGS = frozenset({"--ff", "--no-ff"})
+
+
+def _pull_args_are_ff_only(args: list[str]) -> bool:
+    """True iff one `git pull` invocation's *args* allow nothing but a fast-forward.
+
+    `--ff-only` must be present and not overridden by a later `--ff` / `--no-ff`,
+    and no rebase may be asked for (`-r`, `--rebase`, `--rebase=<mode>`, also
+    abbreviated). A short cluster containing `r` counts as a rebase request:
+    refusing `-Xours` costs less than reading `-vr` wrong.
+    """
+    ff_only = False
+    for arg in args:
+        name = arg.partition("=")[0]
+        if arg == "--ff-only":
+            ff_only = True
+        elif arg in _PULL_NOT_FF_FLAGS:
+            ff_only = False
+        elif len(name) >= 4 and "--rebase".startswith(name):
+            if arg not in ("--rebase=false", "--rebase=no"):
+                return False
+        elif arg.startswith("-") and not arg.startswith("--") and "r" in arg:
+            return False
+    return ff_only
+
+
+def pulls_without_ff_only(command: str) -> bool:
+    """True iff some `git pull` in *command* may merge or rebase.
+
+    `git pull --ff-only` only ever moves the branch forward to what the remote
+    already has; every other pull can create a merge commit or rewrite commits.
+
+    Never raises — returns False when there is no readable pull.
+    """
+    return any(
+        not _pull_args_are_ff_only(args)
+        for args in _invocation_args(command, frozenset({"pull"}))
+    )
+
+
+_SWITCH_SUBCOMMANDS = frozenset({"checkout", "switch"})
+
+# `git checkout` / `git switch` options whose NEXT token is the branch they
+# create (or reset) and switch to.
+_BRANCH_CREATE_OPTS = frozenset({
+    "-b", "-B", "-c", "-C", "--orphan", "--create", "--force-create",
+})
+
+# Other options of theirs that take a separate value token.
+_SWITCH_OPTS_WITH_VALUE = frozenset({"--conflict", "--pathspec-from-file"})
+
+_SWITCH_DETACH_FLAGS = frozenset({"--detach", "-d"})
+_SWITCH_TRACK_FLAGS = frozenset({"-t", "--track"})
+
+
+def _branch_is_protected_or_unreadable(marked_name: str) -> bool:
+    """True iff a checkout target is main/master, or may be: `-` (the previous
+    branch), `@{...}`, or a name the shell produces at run time."""
+    return (
+        marked_name in _PROTECTED_BRANCHES
+        or marked_name == "-"
+        or marked_name.startswith("@{")
+        or _has_live_expansion(marked_name)
+    )
+
+
+def _switch_args_target_protected(args: list[str]) -> bool:
+    """True iff one `git checkout` / `git switch` invocation's *args* (live
+    `$`/backticks still marked) switch to main/master or to an unreadable target."""
+    if any(arg in _SWITCH_DETACH_FLAGS for arg in args):
+        return False
+    if "--" in args:
+        if args.index("--") < len(args) - 1:
+            return False  # paths follow the `--`: a file restore, not a switch
+        args = args[:-1]  # `git checkout main --` is still a switch to main
+
+    created: str | None = None
+    tracks_remote_branch = False
+    positionals: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        name, has_value, value = arg.partition("=")
+        if arg in _BRANCH_CREATE_OPTS:
+            if created is None and index < len(args):
+                created = args[index]
+            index += 1
+        elif has_value and name in _BRANCH_CREATE_OPTS:
+            if created is None:
+                created = value
+        elif arg in _SWITCH_OPTS_WITH_VALUE:
+            index += 1
+        elif arg in _SWITCH_TRACK_FLAGS or name == "--track":
+            tracks_remote_branch = True
+        elif arg == "-" or not arg.startswith("-"):
+            positionals.append(arg)
+
+    if created is not None:
+        # `git checkout -b feature2 main`: the target is feature2; main is only
+        # where the new branch starts.
+        return _branch_is_protected_or_unreadable(created)
+    if tracks_remote_branch:
+        # `git checkout --track origin/main` creates a local `main` and switches to it.
+        positionals = positionals + [name.rsplit("/", 1)[-1] for name in positionals]
+    # Every positional is judged, not only the first: an option value the
+    # grammar above does not know would otherwise stand in front of the branch.
+    return any(_branch_is_protected_or_unreadable(name) for name in positionals)
+
+
+def switches_to_protected_branch(command: str) -> bool:
+    """True iff some `git checkout` / `git switch` in *command* switches to
+    main/master, or to a target the guard cannot read.
+
+    The branch gate reads the current branch before the command runs, so
+    without this `git checkout main && git merge feature` is judged on the old
+    branch. Unreadable targets count because they may be main: `-`, a token
+    starting `@{`, one holding a live `$` or backtick, and any checkout in a
+    command that could not be tokenized.
+
+    Not a switch to a branch: `--detach` / `-d`, and a file restore (`git
+    checkout main -- README.md`). With `-b` / `-B` / `-c` / `-C` / `--orphan`
+    the target is the branch being created, not its start point.
+
+    Known limit: `git checkout main file.py` without `--` is read as a switch
+    to main (fails toward block).
+
+    Never raises — returns False when there is no checkout or switch.
+    """
+    records, parsed = _marked_records(command)
+    for record in records:
+        if record["subcommand"] not in _SWITCH_SUBCOMMANDS:
+            continue
+        if not parsed:
+            return True
+        args = [arg for arg in record["args"] if arg not in _CLOSING_GROUP_TOKENS]
+        if _switch_args_target_protected(args):
+            return True
+    return False
+
+
+class PushVerdict(NamedTuple):
+    """What classify_push decided about the pushes in one command."""
+
+    action: str  # "allow" | "block_protected" | "block_unreadable"
+    detail: str  # the refspec, option or config value that decided it; "" for allow
+
+
+_PUSH_ALLOWED = PushVerdict("allow", "")
+_PUSH_VERDICT_RANK = {"allow": 0, "block_unreadable": 1, "block_protected": 2}
+
+# Every long option of `git push` (builtin/push.c). git accepts any unambiguous
+# prefix of one (`--del`, `--mirr`), so a name is resolved against this list
+# before it is judged.
+_PUSH_LONG_OPTS = (
+    "--verbose", "--quiet", "--repo", "--all", "--branches", "--mirror",
+    "--delete", "--tags", "--dry-run", "--porcelain", "--force",
+    "--force-with-lease", "--force-if-includes", "--recurse-submodules",
+    "--thin", "--receive-pack", "--exec", "--set-upstream", "--progress",
+    "--prune", "--verify", "--follow-tags", "--signed", "--atomic",
+    "--push-option", "--ipv4", "--ipv6",
+)
+
+# Long options that push every branch, main included.
+_PUSH_EVERY_BRANCH_OPTS = frozenset({"--all", "--branches", "--mirror"})
+
+# Options whose value is the NEXT token. (`--repo` takes one too, but is
+# refused outright: it replaces the remote the guard reads.)
+_PUSH_OPTS_WITH_SEPARATE_VALUE = frozenset({
+    "--receive-pack", "--exec", "--push-option", "--recurse-submodules",
+})
+
+# Long options that may carry an attached `=value`. On any other long option an
+# `=value` is something git rejects, so the guard does not guess at it.
+_PUSH_OPTS_WITH_ATTACHED_VALUE = frozenset({
+    "--force-with-lease", "--recurse-submodules", "--signed", "--push-option",
+    "--receive-pack", "--exec",
+})
+
+
+def _worse_push_verdict(current: PushVerdict, candidate: PushVerdict) -> PushVerdict:
+    """The more severe of two verdicts; *current* wins a tie."""
+    if _PUSH_VERDICT_RANK[candidate.action] > _PUSH_VERDICT_RANK[current.action]:
+        return candidate
+    return current
+
+
+def _canonical_push_option(name: str) -> str | None:
+    """Resolve a long option *name* (no `=value`) the way git does.
+
+    Returns the full option for an exact name or an unambiguous prefix, *name*
+    itself for something git push does not know (a `--no-...` negation
+    included), and None for a prefix that fits several options.
+    """
+    if name in _PUSH_LONG_OPTS or name.startswith("--no-"):
+        return name
+    candidates = [option for option in _PUSH_LONG_OPTS if option.startswith(name)]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None if candidates else name
+
+
+def _word_is_unreadable(marked_word: str) -> bool:
+    """True iff a remote or refspec is empty, a glob, or produced at run time."""
+    return not marked_word or "*" in marked_word or _has_live_expansion(marked_word)
+
+
+def _refspec_verdict(marked_refspec: str, delete_mode: bool) -> PushVerdict:
+    """Judge one refspec `[+]<src>[:<dst>]` by the branch it writes to."""
+    shown = marked_refspec.translate(_UNMARK_LIVE) or "(empty refspec)"
+    if _word_is_unreadable(marked_refspec):
+        return PushVerdict("block_unreadable", shown)
+    refspec = marked_refspec.removeprefix("+")
+    _source, has_colon, after_colon = refspec.partition(":")
+    if delete_mode and has_colon:
+        return PushVerdict("block_unreadable", shown)  # git rejects `--delete a:b`
+    destination = after_colon if has_colon else refspec
+    if not destination:
+        return PushVerdict("block_unreadable", shown)  # `feature:` and a bare `:`
+    if destination.startswith("refs/heads/"):
+        destination = destination.removeprefix("refs/heads/")
+    elif destination.startswith("heads/"):
+        destination = destination.removeprefix("heads/")  # `HEAD:heads/main` updates main
+    elif destination.startswith("refs/"):
+        if destination.startswith("refs/tags/"):
+            return _PUSH_ALLOWED
+        return PushVerdict("block_unreadable", shown)  # `refs/for/main` and the like
+    if destination in _PROTECTED_BRANCHES:
+        return PushVerdict("block_protected", shown)
+    return _PUSH_ALLOWED
+
+
+def _explicit_push_verdict(args: list[str]) -> tuple[PushVerdict, bool]:
+    """Judge one `git push` invocation by what its *args* say.
+
+    *args* are the tokens after `push`, live `$`/backticks still marked.
+    Returns ``(verdict, names_a_refspec)``; with no refspec the destination
+    comes from the repository's configuration, which the caller looks up.
+    """
+    verdict = _PUSH_ALLOWED
+    delete_mode = False
+    positionals: list[str] = []
+    only_positionals = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if only_positionals or arg == "-" or not arg.startswith("-"):
+            positionals.append(arg)
+            continue
+        if arg == "--":
+            only_positionals = True
+            continue
+        shown = arg.translate(_UNMARK_LIVE)
+        if _has_live_expansion(arg):
+            verdict = _worse_push_verdict(verdict, PushVerdict("block_unreadable", shown))
+            continue
+        if not arg.startswith("--"):
+            # A short cluster: `-d` deletes; `-o` takes a value, attached
+            # (`-oci.skip`) or, when it ends the cluster, the next token.
+            for position, letter in enumerate(arg[1:], start=1):
+                if letter == "d":
+                    delete_mode = True
+                elif letter == "o":
+                    if position == len(arg) - 1:
+                        index += 1
+                    break
+            continue
+        name, has_value, _value = arg.partition("=")
+        option = _canonical_push_option(name)
+        if option is None or option == "--repo":
+            verdict = _worse_push_verdict(verdict, PushVerdict("block_unreadable", shown))
+            if option == "--repo" and not has_value:
+                index += 1
+        elif has_value:
+            if option not in _PUSH_OPTS_WITH_ATTACHED_VALUE:
+                verdict = _worse_push_verdict(verdict, PushVerdict("block_unreadable", shown))
+        elif option in _PUSH_EVERY_BRANCH_OPTS:
+            verdict = _worse_push_verdict(verdict, PushVerdict("block_protected", shown))
+        elif option == "--delete":
+            delete_mode = True
+        elif option in _PUSH_OPTS_WITH_SEPARATE_VALUE:
+            index += 1
+
+    if positionals and _word_is_unreadable(positionals[0]):
+        shown_remote = positionals[0].translate(_UNMARK_LIVE) or "(empty remote)"
+        verdict = _worse_push_verdict(verdict, PushVerdict("block_unreadable", shown_remote))
+    refspecs = positionals[1:]
+    for refspec in refspecs:
+        if refspec == "HEAD" and not delete_mode:
+            # Pushes the current branch to its own name; the current-branch
+            # check covers the case where that is main.
+            continue
+        verdict = _worse_push_verdict(verdict, _refspec_verdict(refspec, delete_mode))
+    return verdict, bool(refspecs)
+
+
+def _remote_branch_of(tracking_name: str) -> str:
+    """`origin/main` (or `refs/remotes/origin/main`) gives `main`."""
+    return tracking_name.removeprefix("refs/remotes/").partition("/")[2]
+
+
+def _implicit_push_verdict(cwd: str | None, timeout: float) -> PushVerdict:
+    """Where a `git push` with no refspec goes, read from the repository in *cwd*.
+
+    Each step is one `git` subprocess bounded by *timeout*:
+      1. `push.default` is `matching`, or
+      2. any `remote.<name>.push` refspec is configured: unreadable (either can
+         push main alongside the current branch);
+      3. `@{push}` resolves: protected iff its branch is main/master;
+      4. otherwise `@{upstream}`: the same test (a branch tracking origin/main
+         pushes there as soon as `push.default` is `upstream`);
+      5. a timeout or an OS error in any step: unreadable.
+    No upstream at all is allowed: git refuses that push, or pushes the
+    current branch to its own name.
+    """
+    base = ["git", "-C", cwd] if cwd else ["git"]
+
+    def ask(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([*base, *args], capture_output=True, text=True, timeout=timeout)
+
+    try:
+        if ask("config", "--get", "push.default").stdout.strip().lower() == "matching":
+            return PushVerdict("block_unreadable", "push.default=matching")
+        remote_push_keys = ask("config", "--get-regexp", r"^remote\..*\.push$").stdout.split()
+        if remote_push_keys:
+            return PushVerdict("block_unreadable", remote_push_keys[0])
+        for reference in ("@{push}", "@{upstream}"):
+            answer = ask("rev-parse", "--abbrev-ref", "--symbolic-full-name", reference)
+            if answer.returncode != 0:
+                continue
+            tracking_name = answer.stdout.strip()
+            if _remote_branch_of(tracking_name) in _PROTECTED_BRANCHES:
+                return PushVerdict("block_protected", tracking_name)
+            return _PUSH_ALLOWED
+        return _PUSH_ALLOWED
+    except subprocess.TimeoutExpired:
+        return PushVerdict("block_unreadable", "git did not answer in time")
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return PushVerdict("block_unreadable", "git could not be run")
+
+
+def classify_push(command: str, cwd: str | None, *, timeout: float = 3.0) -> PushVerdict:
+    """Decide whether the `git push` invocations in *command* may write to main/master.
+
+    ``block_protected``: a destination is main/master (`HEAD:main`,
+    `x:refs/heads/main`, `+main`, `:main`, `--delete main`), every branch is
+    pushed (`--all`, `--branches`, `--mirror`), or a push with no refspec goes
+    to main by the repository's configuration.
+    ``block_unreadable``: the guard cannot confirm the destination is not main:
+    `--repo`, an `=value` on an option that takes none, a remote or refspec
+    that is empty, a glob or produced at run time, an empty destination, a
+    destination under `refs/` other than `refs/heads/` and `refs/tags/`, a
+    command that could not be tokenized, `push.default=matching`, a configured
+    `remote.<name>.push`, or git not answering within *timeout* seconds.
+    ``allow``: everything else, a command with no push included.
+
+    Several refspecs or several pushes: the worst verdict wins, protected over
+    unreadable. *cwd* is only used for a push with no refspec; None means the
+    process's own working directory.
+
+    Never raises.
+    """
+    if not isinstance(command, str):
+        return _PUSH_ALLOWED
+    try:
+        # Read directly, not through _marked_records: a parse bug must end in
+        # the except below (block), not in "no push found" (allow).
+        scanned = _scan_command(command)
+        records = _parse_invocations(list(scanned.marked_tokens))
+        pushes = [record for record in records if record["subcommand"] == "push"]
+        if not pushes:
+            return _PUSH_ALLOWED
+        if not scanned.parsed:
+            return PushVerdict("block_unreadable", "unbalanced quote")
+        verdict = _PUSH_ALLOWED
+        destination_from_config = False
+        for record in pushes:
+            args = [arg for arg in record["args"] if arg not in _CLOSING_GROUP_TOKENS]
+            explicit, names_a_refspec = _explicit_push_verdict(args)
+            verdict = _worse_push_verdict(verdict, explicit)
+            destination_from_config = destination_from_config or not names_a_refspec
+        if destination_from_config and verdict.action != "block_protected":
+            lookup_dir = cwd if isinstance(cwd, str) and cwd else None
+            verdict = _worse_push_verdict(verdict, _implicit_push_verdict(lookup_dir, timeout))
+        return verdict
+    except Exception:  # noqa: BLE001 — fail-safe toward block: the caller only asks about a command that has a push, and an unjudged push must not pass.
+        return PushVerdict("block_unreadable", "the push could not be parsed")

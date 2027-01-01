@@ -7,7 +7,9 @@ hook with deterministic execution order:
 PreToolUse on Bash:
   1. Staging checks — block a git add/stage, anywhere in the command, that is
      broad, names a secret file, or cannot be read; block git commit -a
-  2. Branch check — block commit/push/merge on main/master
+  2. Branch and push checks — block commit/merge/rebase/push and a non
+     fast-forward pull on main/master, also when the same command switches to
+     main first; block a push to main/master from any branch
   3. Verification checklist — require test+lint PASSED before commit/push
   Track verification commands for checklist state.
 
@@ -384,37 +386,60 @@ def is_commit_or_push(command: str) -> bool:
     return git.has_git_subcommand(command, "commit", "push")
 
 
-def is_commit_push_or_merge(command: str) -> bool:
-    """Return True if the command contains a git commit, push, or merge anywhere.
+def branch_gated_operations(command: str) -> set[str]:
+    """Return the git operations in *command* that the branch gate must judge.
 
-    Scans every git invocation in the chain rather than only the first, so
-    chained commands like `git add f && git commit -m x` are not misclassified by
-    first-subcommand extraction (which would return 'add' and skip the branch
-    check entirely).
+    A commit, merge or rebase anywhere in the command; a pull that is not
+    `--ff-only`; a push, unless every push in the command only deletes remote
+    branches. Scans every git invocation in the chain rather than only the
+    first, so `git add f && git commit -m x` is seen as a commit.
+
+    Left out on purpose: `git pull --ff-only` only moves a branch forward to
+    what the remote already has, and a delete-only push writes no commit
+    anywhere (whether it may delete THAT branch is classify_push's question).
     """
-    return git.has_git_subcommand(command, "commit", "push", "merge")
+    operations = git.git_subcommands(command) & git.BRANCH_GATED_SUBCOMMANDS
+    if "pull" in operations and not git.pulls_without_ff_only(command):
+        operations.discard("pull")
+    if "push" in operations and is_delete_only_push(command):
+        operations.discard("push")
+    return operations
+
+
+def is_checked_commit_or_push(command: str) -> bool:
+    """True iff *command* has a commit, or a push that is not delete-only.
+
+    These are the operations the digest-sync gate and the verification
+    checklist apply to. A delete-only push chained with a commit is still
+    checked for the commit.
+    """
+    subcommands = git.git_subcommands(command)
+    if "commit" in subcommands:
+        return True
+    return "push" in subcommands and not is_delete_only_push(command)
 
 
 def is_delete_only_push(command: str) -> bool:
-    """Return True iff command is a push that deletes remote branches and nothing else.
+    """Return True iff EVERY push in command deletes remote branches and nothing else.
 
     Two supported forms:
     - Flag form:   git push [opts] --delete|-d <remote> <branch>...
     - Colon form:  git push [opts] <remote> :<ref>... (every refspec starts with ':')
 
     Mixed pushes (some refspecs are deletions, some are normal) return False so
-    the safety guards still apply. On any parsing uncertainty, returns False
+    the safety guards still apply, and so does a command with a second push
+    that is not a deletion. On any parsing uncertainty, returns False
     (fail-safe: guards stay ON).
-    """
-    # Isolate the push invocation's post-subcommand args; None => no push at all.
-    push_args = None
-    for sub, args in git.git_invocations(command):
-        if sub == "push":
-            push_args = args
-            break
-    if push_args is None:
-        return False
 
+    This only says the push sends no commits. It does not say the deletion is
+    allowed: git.classify_push refuses `:main` and `--delete main`.
+    """
+    pushes = [args for sub, args in git.git_invocations(command) if sub == "push"]
+    return bool(pushes) and all(_push_args_delete_only(args) for args in pushes)
+
+
+def _push_args_delete_only(push_args: list[str]) -> bool:
+    """True iff one push invocation's args (the tokens after `push`) only delete."""
     # --- Flag form: --delete or -d present among the push args ---
     if "--delete" in push_args or "-d" in push_args:
         return True
@@ -1068,6 +1093,55 @@ def _handle_post_tool_use(ev: dict) -> None:
     state.save_state(state_file, st)
 
 
+AMBIGUOUS_DIRECTORY_MESSAGE = (
+    "Ambiguous working directory for a commit/push/merge in a compound "
+    "command — the safety guard can't confirm which repo/branch it targets.\n"
+    "Run it as a SINGLE command with an absolute repo path:\n"
+    "  git -C /abs/repo commit -m \"...\"\n"
+    "Known rationalization: 'I know which dir it runs in' — the guard must "
+    "confirm the branch itself; use the -C form so it can."
+)
+ON_PROTECTED_BRANCH_MESSAGE = (
+    "Create a feature branch first. Direct commits to "
+    "main/master are not allowed. Run: git checkout -b <feature-name>"
+)
+REBASE_ON_MAIN_MESSAGE = (
+    "`git rebase` on main is blocked. Rebase on a feature branch, or update "
+    "main with `git fetch origin main:main`."
+)
+PULL_ON_MAIN_MESSAGE = (
+    "`git pull` on main is blocked. Use `git fetch origin main:main`, or "
+    "`git pull --ff-only`."
+)
+CHAINED_CHECKOUT_MESSAGE = (
+    "This command switches to main (or to a branch the guard cannot read) and "
+    "then runs a commit, merge, rebase, pull or push in the same call. Run the "
+    "checkout as its own call."
+)
+PUSH_TO_MAIN_MESSAGE = (
+    "Direct push to main/master is not allowed from any branch. Open a PR."
+)
+PUSH_UNREADABLE_MESSAGE = (
+    "Cannot confirm this push does not target main/master. Name the remote and "
+    "branch literally, for example `git push -u origin HEAD`."
+)
+
+
+def _protected_branch_message(operations: set[str]) -> str:
+    """The block message for *operations* run while the branch is main/master."""
+    if operations & {"commit", "merge", "push"}:
+        return ON_PROTECTED_BRANCH_MESSAGE
+    if "rebase" in operations:
+        return REBASE_ON_MAIN_MESSAGE
+    return PULL_ON_MAIN_MESSAGE
+
+
+def _event_cwd(ev: dict) -> str | None:
+    """The working directory the event names, or None when it names none."""
+    cwd = ev.get("cwd")
+    return cwd if isinstance(cwd, str) and cwd else None
+
+
 def main():
     ev = event.parse_event()
     if not ev:
@@ -1203,37 +1277,51 @@ def main():
         )
         return
 
-    # --- 2. Branch check (commit/push/merge) ---
-    # ORDERING DEPENDENCY (do not reorder): this gate returns early on BOTH an
-    # ambiguous working directory AND a protected branch. The later best-effort
-    # sites — the codex digest-sync gate (~:1330) and the verification checklist
-    # (~:1340), which still call resolve_commit_target_root/resolve_command_target_dir
-    # — therefore only ever run on a commit whose target dir resolved cleanly to a
-    # NON-protected branch. Weakening this early-return would expose those sites to
-    # the ambiguous-cwd cases that resolve_branch_check_target exists to reject.
-    if is_commit_push_or_merge(command) and not is_delete_only_push(command):
+    # --- 2. Branch and push checks (commit/merge/rebase/pull/push) ---
+    # ORDERING DEPENDENCY (do not reorder): for a gated operation this section
+    # returns early on BOTH an ambiguous working directory AND a protected
+    # branch. The later best-effort sites — the codex digest-sync gate and the
+    # verification checklist, which still call resolve_commit_target_root /
+    # resolve_command_target_dir — therefore only ever run on a commit or push
+    # whose target dir resolved cleanly to a NON-protected branch. Weakening
+    # this early-return would expose those sites to the ambiguous-cwd cases
+    # that resolve_branch_check_target exists to reject.
+    #
+    # The four checks, in order:
+    #   a. the current branch is main/master: every gated operation is refused;
+    #   b. a push names main as its destination, or a destination the guard
+    #      cannot read, from ANY branch. It runs for a delete-only push too
+    #      (`git push origin :main`), which is not a gated operation, and
+    #      before (d) because an explicit refspec needs no directory;
+    #   c. the command switches to main itself before a gated operation: the
+    #      branch read in (a) is the one from before that switch;
+    #   d. the directory cannot be confirmed.
+    gated_operations = branch_gated_operations(command)
+    has_push = git.has_git_subcommand(command, "push")
+    if gated_operations or has_push:
         root, ambiguous = git.resolve_branch_check_target(command)
-        if ambiguous:
-            output.block(
-                "Ambiguous working directory for a commit/push/merge in a compound "
-                "command — the safety guard can't confirm which repo/branch it targets.\n"
-                "Run it as a SINGLE command with an absolute repo path:\n"
-                "  git -C /abs/repo commit -m \"...\"\n"
-                "Known rationalization: 'I know which dir it runs in' — the guard must "
-                "confirm the branch itself; use the -C form so it can."
-            )
+        if gated_operations and not ambiguous and git.is_protected_branch(cwd=root):
+            output.block(_protected_branch_message(gated_operations))
             return
-        if git.is_protected_branch(cwd=root):
-            output.block(
-                "Create a feature branch first. Direct commits to "
-                "main/master are not allowed. Run: git checkout -b <feature-name>"
-            )
+        if has_push:
+            push_verdict = git.classify_push(command, _event_cwd(ev) if ambiguous else root)
+            if push_verdict.action == "block_protected":
+                output.block(f"{PUSH_TO_MAIN_MESSAGE}\nDestination: {push_verdict.detail}")
+                return
+            if push_verdict.action == "block_unreadable":
+                output.block(f"{PUSH_UNREADABLE_MESSAGE}\nUnreadable: {push_verdict.detail}")
+                return
+        if gated_operations and git.switches_to_protected_branch(command):
+            output.block(CHAINED_CHECKOUT_MESSAGE)
+            return
+        if gated_operations and ambiguous:
+            output.block(AMBIGUOUS_DIRECTORY_MESSAGE)
             return
 
     # --- 2.5 Codex digest-sync gate (inline --check) ---
     # Runs BEFORE the docs-only exemption: entries/digest are .md and would
     # otherwise be skipped by is_docs_only_commit's early return.
-    if is_commit_or_push(command) and not is_delete_only_push(command):
+    if is_checked_commit_or_push(command):
         target_root = resolve_commit_target_root(command)
         digest_block = check_codex_digest_sync(command, target_root)
         if digest_block:
@@ -1241,7 +1329,7 @@ def main():
             return
 
     # --- 3. Verification checklist (commit/push) ---
-    if is_commit_or_push(command) and not is_delete_only_push(command):
+    if is_checked_commit_or_push(command):
         # Evaluate the docs-only exemption against the repo the commit actually
         # targets (parsed from `cd <path> && git ...`), NOT the hook process cwd.
         target_root = resolve_commit_target_root(command)

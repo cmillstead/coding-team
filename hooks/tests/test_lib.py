@@ -2229,3 +2229,287 @@ class TestBranchCheckExceptionTotality:
         )
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == [None, True]
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 15: switches_to_protected_branch, PushVerdict, classify_push
+# ---------------------------------------------------------------------------
+
+def _run_git(args: list[str], cwd: Path) -> None:
+    """Run a real git command in *cwd*; fail the test if git fails."""
+    subprocess.run(
+        ["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True,
+        env={**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@test.com",
+             "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@test.com"},
+    )
+
+
+def _clone_on_branch(root: Path, branch: str, upstream: str | None) -> Path:
+    """Build a bare origin and a clone with `main` pushed, then start *branch* in it.
+
+    *upstream* is None (no upstream), "own" (tracking `origin/<branch>`) or
+    "main" (tracking `origin/main`). Returns the clone.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    origin = root / "origin.git"
+    _run_git(["init", "--bare", "-b", "main", str(origin)], root)
+    clone = root / "clone"
+    _run_git(["init", "-b", "main", str(clone)], root)
+    (clone / "README.md").write_text("# clone\n")
+    _run_git(["add", "README.md"], clone)
+    _run_git(["commit", "-m", "chore: initial"], clone)
+    _run_git(["remote", "add", "origin", str(origin)], clone)
+    _run_git(["push", "-u", "origin", "main"], clone)
+    _run_git(["checkout", "-b", branch], clone)
+    if upstream == "own":
+        _run_git(["push", "-u", "origin", branch], clone)
+    elif upstream == "main":
+        _run_git(["branch", "--set-upstream-to=origin/main"], clone)
+    return clone
+
+
+def _classify_push_from(process_cwd: Path, command: str) -> list:
+    """classify_push(command, None) in a child whose working directory is *process_cwd*."""
+    result = subprocess.run(
+        ["python3", "-c",
+         f"import sys; sys.path.insert(0, {str(HOOKS_DIR)!r})\n"
+         "import json\n"
+         "from _lib import git\n"
+         f"print(json.dumps(git.classify_push({command!r}, None)))\n"],
+        capture_output=True, text=True, timeout=30, cwd=str(process_cwd),
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.fixture(scope="module")
+def clone_tracking_main(tmp_path_factory):
+    """A clone on `feature-a`, which tracks `origin/main`. Never modified by a test."""
+    return _clone_on_branch(tmp_path_factory.mktemp("tracking-main"), "feature-a", "main")
+
+
+@pytest.fixture(scope="module")
+def clone_tracking_own(tmp_path_factory):
+    """A clone on `feature`, which tracks `origin/feature`. Never modified by a test."""
+    return _clone_on_branch(tmp_path_factory.mktemp("tracking-own"), "feature", "own")
+
+
+class TestClassifyPush:
+    def test_verdict_is_a_push_verdict_with_the_two_named_fields(self):
+        # Act
+        fields = _git_lib("git.classify_push('git push origin HEAD:main', None)._asdict()")
+        is_verdict = _git_lib(
+            "isinstance(git.classify_push('git push origin HEAD:main', None), git.PushVerdict)"
+        )
+        # Assert
+        assert fields == {"action": "block_protected", "detail": "HEAD:main"}
+        assert is_verdict is True
+
+    @pytest.mark.parametrize("command,expected", [
+        ("git push origin feature", ["allow", ""]),
+        ("git push -u origin HEAD", ["allow", ""]),
+        ("git status", ["allow", ""]),
+        ("echo git push origin main", ["allow", ""]),
+        ('git commit -m "git push origin main"', ["allow", ""]),
+        ("git push origin HEAD:main", ["block_protected", "HEAD:main"]),
+        ("git push origin +main", ["block_protected", "+main"]),
+        ("git push origin feature:refs/heads/master", ["block_protected", "feature:refs/heads/master"]),
+        ("git push -d origin main", ["block_protected", "main"]),
+        ("git push --all", ["block_protected", "--all"]),
+        ("git push --mirror origin", ["block_protected", "--mirror"]),
+        ('git push origin "$BRANCH"', ["block_unreadable", "$BRANCH"]),
+        ("git push origin feature:", ["block_unreadable", "feature:"]),
+        ("git push origin HEAD:refs/for/main", ["block_unreadable", "HEAD:refs/for/main"]),
+        ("git push --repo=origin feature", ["block_unreadable", "--repo=origin"]),
+        ("git push origin --delete=main", ["block_unreadable", "--delete=main"]),
+        ('git push origin "feature', ["block_unreadable", "unbalanced quote"]),
+        # Several refspecs, several pushes: the worst verdict wins.
+        ('git push origin "$BRANCH" main', ["block_protected", "main"]),
+        ("git push origin feature && git push origin HEAD:main", ["block_protected", "HEAD:main"]),
+        # A second line is a separate command, never a refspec.
+        ("git push origin feature\nmain", ["allow", ""]),
+    ])
+    def test_explicit_refspec_verdict_does_not_depend_on_cwd(self, command, expected, tmp_path):
+        # Act
+        without_cwd = _git_lib(f"git.classify_push({command!r}, None)")
+        with_cwd = _git_lib(f"git.classify_push({command!r}, {str(tmp_path)!r})")
+        # Assert
+        assert without_cwd == expected
+        assert with_cwd == expected
+
+    @pytest.mark.parametrize("command", ["git push", "git push origin", "git push -u"])
+    def test_no_refspec_on_a_branch_tracking_origin_main_is_protected(
+        self, command, clone_tracking_main
+    ):
+        # Act
+        verdict = _git_lib(f"git.classify_push({command!r}, {str(clone_tracking_main)!r})")
+        # Assert
+        assert verdict == ["block_protected", "origin/main"]
+
+    def test_no_refspec_on_a_branch_tracking_its_own_remote_branch_is_allowed(
+        self, clone_tracking_own
+    ):
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone_tracking_own)!r})")
+        # Assert
+        assert verdict == ["allow", ""]
+
+    def test_no_refspec_with_no_upstream_is_allowed(self, tmp_path):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "no-upstream", "feature-b", None)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["allow", ""]
+
+    def test_no_refspec_on_a_detached_head_is_allowed(self, tmp_path):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "detached", "feature-b", None)
+        _run_git(["checkout", "--detach"], clone)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["allow", ""]
+
+    def test_no_refspec_with_push_default_upstream_is_protected(self, tmp_path):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "upstream-mode", "feature-a", "main")
+        _run_git(["config", "push.default", "upstream"], clone)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["block_protected", "origin/main"]
+
+    def test_no_refspec_with_push_default_matching_is_unreadable(self, tmp_path):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "matching", "feature", "own")
+        _run_git(["config", "push.default", "matching"], clone)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["block_unreadable", "push.default=matching"]
+
+    def test_no_refspec_with_a_configured_remote_push_refspec_is_unreadable(self, tmp_path):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "remote-push", "feature", "own")
+        _run_git(["config", "remote.origin.push", "refs/heads/*:refs/heads/*"], clone)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["block_unreadable", "remote.origin.push"]
+
+    def test_no_refspec_without_cwd_is_resolved_in_the_process_working_directory(
+        self, clone_tracking_main, clone_tracking_own
+    ):
+        # Act
+        from_tracking_main = _classify_push_from(clone_tracking_main, "git push")
+        from_tracking_own = _classify_push_from(clone_tracking_own, "git push")
+        # Assert
+        assert from_tracking_main == ["block_protected", "origin/main"]
+        assert from_tracking_own == ["allow", ""]
+
+    def test_timeout_is_unreadable(self, clone_tracking_own):
+        # Act
+        timed_out = _git_lib(
+            f"git.classify_push('git push', {str(clone_tracking_own)!r}, timeout=0)"
+        )
+        in_time = _git_lib(f"git.classify_push('git push', {str(clone_tracking_own)!r})")
+        # Assert
+        assert timed_out == ["block_unreadable", "git did not answer in time"]
+        assert in_time == ["allow", ""]
+
+    def test_timeout_does_not_touch_an_explicit_refspec(self, clone_tracking_own):
+        # Act
+        verdict = _git_lib(
+            f"git.classify_push('git push origin feature', {str(clone_tracking_own)!r}, timeout=0)"
+        )
+        # Assert
+        assert verdict == ["allow", ""]
+
+
+class TestSwitchesToProtectedBranch:
+    @pytest.mark.parametrize("command,expected", [
+        ("git checkout main", True),
+        ("git switch main", True),
+        ("git switch master", True),
+        ("git checkout -B main origin/main", True),
+        ("git switch -C main origin/main", True),
+        ("git checkout --orphan main", True),
+        ("git log && git checkout main", True),
+        ("git status\ngit checkout main", True),
+        ("git -C /repo checkout main", True),
+        ("(git checkout main)", True),
+        # Not the first positional: an option value sits in front of it.
+        ("git checkout --conflict merge main", True),
+        # `git checkout --track origin/main` creates and checks out a local main.
+        ("git checkout --track origin/main", True),
+        # Nothing follows the `--`, so this is still a switch.
+        ("git checkout main --", True),
+        # Unreadable targets: each may be main.
+        ("git checkout -", True),
+        ('git checkout "$BASE"', True),
+        ("git checkout $BASE", True),
+        ("git checkout `cat base.txt`", True),
+        ("git checkout @{-1}", True),
+        # A parse failure leaves nothing to rely on.
+        ('git checkout "main', True),
+        # A new branch that merely starts from main.
+        ("git checkout -b feature2 main", False),
+        ("git switch -c feature2 main", False),
+        ("git switch --create feature2 main", False),
+        # A file restore, a detached checkout.
+        ("git checkout main -- README.md", False),
+        ("git checkout -- main", False),
+        ("git checkout --detach main", False),
+        ("git switch -d main", False),
+        # Other branches and other commands.
+        ("git checkout feature", False),
+        ("git checkout maintenance", False),
+        ("git checkout origin/main", False),
+        ("git checkout '$BASE'", False),
+        ("git status", False),
+        ("git merge main", False),
+        ("echo git checkout main", False),
+        ('git commit -m "git checkout main"', False),
+        ("", False),
+    ])
+    def test_truth_table(self, command, expected):
+        assert _git_lib(f"git.switches_to_protected_branch({command!r})") is expected
+
+
+class TestPushAndSwitchHelpersNeverRaise:
+    @pytest.mark.parametrize("expression,expected", [
+        ("git.classify_push(None, None)", ["allow", ""]),
+        ("git.classify_push('', None)", ["allow", ""]),
+        ("git.classify_push('git push origin ' + 'a' * 100000, None)", ["allow", ""]),
+        ("git.classify_push('git push origin main ' + 'a ' * 50000, None)", ["block_protected", "main"]),
+        ("git.classify_push(['git', 'push'], None)", ["allow", ""]),
+        ("git.switches_to_protected_branch(None)", False),
+        ("git.switches_to_protected_branch('')", False),
+        ("git.switches_to_protected_branch('git checkout ' + 'a' * 100000)", False),
+        ("git.switches_to_protected_branch('x ' * 50000 + '&& git checkout main')", True),
+        ("git.switches_to_protected_branch(['git', 'checkout', 'main'])", False),
+    ])
+    def test_odd_input_gets_an_answer(self, expression, expected):
+        assert _git_lib(expression) == expected
+
+
+class TestBranchCheckTargetWithALiveValue:
+    @pytest.mark.parametrize("command", [
+        'git -C "$(pwd)" commit -m "fix: x"',
+        'git -C "$PWD" push',
+        'git -C "${PWD}" merge feature',
+        'git --git-dir="$PWD/.git" rebase main',
+        'git --work-tree "$PWD" pull',
+    ])
+    def test_live_global_target_is_ambiguous(self, command):
+        assert _git_lib(f"git.resolve_branch_check_target({command!r})") == [None, True]
+
+    def test_literal_dollar_in_a_global_target_is_a_plain_directory(self, tmp_path):
+        # Arrange
+        command = f"git -C '{tmp_path}/$literal' commit -m x"
+        # Act
+        root, ambiguous = _git_lib(f"git.resolve_branch_check_target({command!r})")
+        # Assert
+        assert ambiguous is False
+        assert root.endswith("$literal")

@@ -3898,3 +3898,526 @@ class TestRecencyWindowNotEvictedByChurn:
             assert "NOT run" in result.parsed["reason"] or "MUST run" in result.parsed["reason"]
         finally:
             os.chdir(old_cwd)
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 15: pull/rebase on main, a checkout chained in front of a gated
+# operation, and a push whose destination is main
+# ---------------------------------------------------------------------------
+
+_ON_MAIN_RULE = "Create a feature branch first"
+_AMBIGUOUS_DIR_RULE = "Ambiguous working directory"
+_PULL_ON_MAIN_RULE = "`git pull` on main is blocked"
+_REBASE_ON_MAIN_RULE = "`git rebase` on main is blocked"
+_CHAINED_CHECKOUT_RULE = "This command switches to main (or to a branch the guard cannot read)"
+_PUSH_TO_MAIN_RULE = "Direct push to main/master is not allowed from any branch. Open a PR."
+_PUSH_UNREADABLE_RULE = (
+    "Cannot confirm this push does not target main/master. Name the remote and "
+    "branch literally, for example `git push -u origin HEAD`."
+)
+_BRANCH_AND_PUSH_RULES = (
+    _ON_MAIN_RULE, _AMBIGUOUS_DIR_RULE, _PULL_ON_MAIN_RULE, _REBASE_ON_MAIN_RULE,
+    _CHAINED_CHECKOUT_RULE, _PUSH_TO_MAIN_RULE, _PUSH_UNREADABLE_RULE,
+)
+
+
+def _make_clone_with_origin(root: Path) -> Path:
+    """Build a bare `origin.git` and a clone on `main` with `main` pushed; return the clone.
+
+    The clone has no build markers, so the verification checklist does not
+    apply and any block the guard prints comes from a staging, branch or push rule.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    origin = root / "origin.git"
+    _git(["init", "--bare", "-b", "main", str(origin)], cwd=root)
+    clone = root / "clone"
+    clone.mkdir()
+    _make_repo_on_branch(clone, branch="main")
+    _git(["remote", "add", "origin", str(origin)], cwd=clone)
+    _git(["push", "-u", "origin", "main"], cwd=clone)
+    return clone
+
+
+def _start_branch(clone: Path, branch: str, upstream: str | None = None) -> None:
+    """Create and check out *branch* in *clone*.
+
+    *upstream* is None (no upstream), "own" (pushed, tracking `origin/<branch>`)
+    or "main" (tracking `origin/main`).
+    """
+    _git(["checkout", "-b", branch], cwd=clone)
+    if upstream == "own":
+        _git(["push", "-u", "origin", branch], cwd=clone)
+    elif upstream == "main":
+        _git(["branch", "--set-upstream-to=origin/main"], cwd=clone)
+
+
+@pytest.fixture(scope="module")
+def clone_on_main(tmp_path_factory):
+    """A clone sitting on `main`, which tracks `origin/main`. Never modified by a test."""
+    return _make_clone_with_origin(tmp_path_factory.mktemp("on-main"))
+
+
+@pytest.fixture(scope="module")
+def clone_on_feature(tmp_path_factory):
+    """A clone sitting on `feature`, which tracks `origin/feature`. Never modified by a test."""
+    clone = _make_clone_with_origin(tmp_path_factory.mktemp("on-feature"))
+    _start_branch(clone, "feature", upstream="own")
+    return clone
+
+
+@pytest.fixture
+def fresh_clone(tmp_path):
+    """A clone on `main` of its own, for a test that changes branches or config."""
+    return _make_clone_with_origin(tmp_path / "fresh")
+
+
+class TestPullOnMain:
+    @pytest.mark.parametrize("command", ["git pull", "git pull --rebase", "git pull origin main"])
+    def test_plain_pull_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_PULL_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git pull --ff-only origin main",
+        "git pull --ff-only",
+        "git fetch origin main:main",
+    ])
+    def test_fast_forward_update_on_main_is_silent(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", ["git pull", "git pull --rebase", "git fetch origin main:main"])
+    def test_pull_on_a_feature_branch_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_ff_only_followed_by_rebase_flag_is_not_a_fast_forward(self, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason("git pull --ff-only --rebase", clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_PULL_ON_MAIN_RULE), reason
+
+
+class TestRebaseOnMain:
+    @pytest.mark.parametrize("command", [
+        "git rebase origin/main",
+        "git rebase -i HEAD~2",
+        "git status && git rebase feature",
+        "git rebase --continue",
+    ])
+    def test_rebase_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_REBASE_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git rebase main",
+        "git rebase origin/main",
+        # The word is inside the commit message: this is a commit, not a rebase.
+        'git commit -m "docs: explain rebase"',
+    ])
+    def test_rebase_on_a_feature_branch_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestCheckoutChainedInFrontOfAGatedOperation:
+    """The branch is read before the command runs, so a checkout inside it must be counted."""
+
+    @pytest.mark.parametrize("command", [
+        "git checkout main && git merge feature",
+        'git switch main && git commit -m "fix: x"',
+        "git checkout main && git rebase feature",
+        "git checkout main && git pull",
+        "git checkout -B main origin/main && git push",
+        "git checkout main\ngit merge feature",
+        "git switch -C main origin/main && git push origin feature",
+        "git checkout master && git merge feature",
+        # `git checkout main --` is still a switch: nothing follows the `--`.
+        "git checkout main -- && git merge feature",
+        "git checkout --track origin/main && git merge feature",
+        # An unreadable target may be main.
+        "git checkout - && git merge feature",
+        'git checkout "$BASE" && git pull',
+        "git checkout @{-1} && git merge feature",
+        "git checkout `cat base.txt` && git merge feature",
+    ])
+    def test_switch_to_main_then_gated_operation_is_blocked(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_CHAINED_CHECKOUT_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git checkout main",
+        "git switch main",
+        "git checkout main && git pull --ff-only",
+        "git fetch origin main:main && git checkout main && git branch -d feature",
+        # A new branch started from main: the target is feature2.
+        'git checkout -b feature2 main && git commit -m "fix: x"',
+        'git switch -c feature2 main && git commit -m "fix: x"',
+        # A file restore, not a switch.
+        'git checkout main -- README.md && git commit -m "fix: x" README.md',
+        "git checkout --detach main",
+        'git checkout feature && git commit -m "fix: x"',
+        # An unreadable target with nothing gated after it.
+        'git checkout "$BASE"',
+        "git checkout -",
+        'git checkout "$BASE" && git pull --ff-only',
+        # skills/release/SKILL.md:132-134, exactly as written.
+        'git fetch origin "$BASE":"$BASE"   # fast-forward LOCAL base to the merged origin/base via a FETCH\n'
+        'git checkout "$BASE"\n'
+        'git branch -d "$FEATURE"           # only if the local feature branch still exists',
+        # skills/release/pointer-amend-recipe.md step 2.
+        "git -C skills/coding-team checkout main\ngit -C skills/coding-team pull --ff-only",
+    ])
+    def test_switch_without_a_gated_operation_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestPushWithAnExplicitRefspec:
+    @pytest.mark.parametrize("command", [
+        "git push origin HEAD:main",
+        "git push origin feature:refs/heads/main",
+        "git push origin HEAD:heads/main",
+        "git push origin +main",
+        "git push origin main",
+        "git push origin :main",
+        "git push origin --delete main",
+        "git push origin -d main",
+        "git push -d origin main",
+        "git push origin feature main",
+        "git push --mirror",
+        "git push --all",
+        "git push --branches origin",
+        "git push -o ci.skip origin HEAD:main",
+        "git push --force-with-lease=main origin main",
+        "git push origin HEAD:master",
+        "git push -fd origin main",
+        "git push origin :main 2>&1",
+        "git push -- origin HEAD:main",
+        "(git push origin HEAD:main)",
+        "git push origin feature\ngit push origin HEAD:main",
+    ])
+    def test_push_to_main_from_a_feature_branch_is_blocked(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git push origin feature",
+        "git push -u origin HEAD",
+        "git push origin --delete old-feature",
+        "git push origin -d old-feature",
+        "git push origin :old-feature",
+        "git push origin :old-feature 2>&1",
+        "git push --force-with-lease origin feature",
+        "git push --force-with-lease=feature origin feature",
+        "git push origin v1.2.3",
+        "git push -o ci.skip origin feature",
+        "git push origin feature:refs/heads/feature",
+        "git push origin HEAD:refs/tags/v1",
+        # A name that merely starts with "main".
+        "git push origin maintenance",
+        "git push origin main-fix:main-fix",
+    ])
+    def test_push_elsewhere_from_a_feature_branch_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_delete_of_another_branch_while_on_main_is_silent(self, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason("git push origin :old-feature 2>&1", clone_on_main, make_event)
+        # Assert
+        assert reason == "", reason
+
+    def test_delete_only_push_does_not_exempt_a_commit_chained_after_it(
+        self, make_event, clone_on_main
+    ):
+        # Arrange
+        command = 'git push origin -d old-feature && git commit -m "fix: x"'
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_ON_MAIN_RULE), reason
+
+    def test_delete_only_push_does_not_exempt_a_second_push(self, make_event, clone_on_main):
+        # Arrange
+        command = "git push origin -d old-feature && git push origin feature"
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_ON_MAIN_RULE), reason
+
+
+class TestPushWithNoRefspec:
+    @pytest.mark.parametrize("command", ["git push", "git push origin", "git push -u"])
+    def test_branch_tracking_origin_main_is_blocked(self, command, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-a", upstream="main")
+        # Act
+        reason = _guard_reason(command, fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    def test_branch_tracking_origin_main_with_push_default_upstream_is_blocked(
+        self, make_event, fresh_clone
+    ):
+        # Arrange
+        _start_branch(fresh_clone, "feature-a", upstream="main")
+        _git(["config", "push.default", "upstream"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason
+
+    def test_branch_tracking_origin_main_named_with_dash_c_is_blocked(
+        self, make_event, fresh_clone, tmp_path
+    ):
+        """The lookup runs in the repository the command names, not where the hook starts."""
+        # Arrange
+        _start_branch(fresh_clone, "feature-a", upstream="main")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        _make_repo_on_branch(elsewhere, branch="feat/elsewhere")
+        # Act
+        reason = _guard_reason(f"git -C {fresh_clone} push", elsewhere, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason
+
+    @pytest.mark.parametrize("command", ["git push", "git push origin"])
+    def test_branch_tracking_its_own_remote_branch_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_branch_with_no_upstream_is_silent(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-b")
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason == "", reason
+
+    def test_push_default_matching_is_blocked_as_unreadable(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-c", upstream="own")
+        _git(["config", "push.default", "matching"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), reason
+        assert "push.default=matching" in reason
+
+    def test_configured_remote_push_refspec_is_blocked_as_unreadable(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-c", upstream="own")
+        _git(["config", "remote.origin.push", "refs/heads/*:refs/heads/*"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), reason
+        assert "remote.origin.push" in reason
+
+    def test_explicit_refspec_is_not_affected_by_push_default_matching(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-c", upstream="own")
+        _git(["config", "push.default", "matching"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push origin feature-c", fresh_clone, make_event)
+        # Assert
+        assert reason == "", reason
+
+
+class TestPushTheGuardCannotRead:
+    @pytest.mark.parametrize("command", [
+        "git push origin HEAD:refs/for/main",
+        "git push origin 'refs/heads/*:refs/heads/*'",
+        'git push origin "$BRANCH"',
+        "git push origin $(git branch --show-current)",
+        'git push origin "feature',
+        "git push origin --delete=main",
+        "git push --repo=origin feature",
+        "git push --repo origin feature",
+        "git push origin feature:",
+        'git push "$REMOTE" feature',
+        "git push origin `git branch --show-current`",
+        "git push origin --mirror=fetch",
+    ])
+    def test_unreadable_push_is_blocked(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        # A literal dollar in single quotes is a name, not an expansion.
+        "git push origin 'fix-$5-bug'",
+        "git push --signed=if-asked --recurse-submodules=check origin feature",
+        "git push --recurse-submodules check --receive-pack git-receive-pack origin feature",
+    ])
+    def test_readable_push_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestMultiLineBlocksWithAPush:
+    """A second line after `git push` is a separate command, never a refspec."""
+
+    @pytest.mark.parametrize("command", [
+        # phases/ci-fix-protocol.md:70-73
+        'git push\ngh pr checks "$PR_NUM" --watch --fail-fast',
+        # skills/release/SKILL.md:101-104, with a backtick and `*` in the body
+        'git push -u origin HEAD\ngh pr create --title "t" --body "uses `code` and *bold*"',
+    ])
+    def test_skill_block_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestGlobalTargetTheGuardCannotRead:
+    """`git -C "$(pwd)" commit`: the branch gate cannot tell which repository that is."""
+
+    @pytest.mark.parametrize("command", [
+        'git -C "$(pwd)" commit -m "fix: x"',
+        'git -C "${PWD}" merge feature',
+        'git -C "$PWD" rebase feature',
+        'git -C "$PWD" pull',
+        'git --git-dir "$PWD/.git" commit -m "fix: x"',
+        'git --work-tree="$PWD" commit -m "fix: x"',
+        'git -C "`pwd`" merge feature',
+        # The readable commit is judged through the same first target.
+        'git -C "$PWD" status && git commit -m "fix: x"',
+    ])
+    def test_gated_operation_with_a_live_target_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_AMBIGUOUS_DIR_RULE), f"{command!r}: {reason!r}"
+
+    def test_push_with_a_live_target_is_blocked(self, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason('git -C "$PWD" push origin feature', clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_AMBIGUOUS_DIR_RULE), reason
+
+    def test_gated_operation_with_a_live_target_is_blocked_on_a_feature_branch_too(
+        self, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason('git -C "$PWD" commit -m "fix: x"', clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_AMBIGUOUS_DIR_RULE), reason
+
+    @pytest.mark.parametrize("command", [
+        'git -C "$(pwd)" status',
+        'git -C "$PWD" log --oneline -3',
+        'git -C "${PWD}" diff',
+        'git -C "$PWD" add README.md',
+        'git -C "$PWD" pull --ff-only',
+        # A literal dollar in single quotes is a directory name like any other.
+        "git -C '$PWD' status",
+    ])
+    def test_read_only_command_with_a_live_target_is_silent(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        '(git commit -m "feat: x")',
+        "(git merge feature)",
+        "out=$(git push origin main)",
+        "(git rebase feature)",
+        "(git pull)",
+    ])
+    def test_grouped_gated_operation_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert [rule for rule in _BRANCH_AND_PUSH_RULES if rule in reason], (
+            f"{command!r} was not blocked by a branch or push rule: {reason!r}"
+        )
+
+
+class TestAllowedFlowsStayAllowed:
+    @pytest.mark.parametrize("command", [
+        "git checkout main",
+        "git branch -d old-feature",
+        "git branch -D old-feature",
+        "git push",
+        "git push -u origin HEAD",
+        "git push origin -d old-feature",
+        "git fetch origin main:main",
+        "git status",
+        "git log --oneline -5",
+        "git stash",
+        "git merge main",
+        "git merge origin/main",
+    ])
+    def test_everyday_command_on_a_feature_branch_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git pull --ff-only",
+        "git fetch origin main:main",
+        "git branch -d old-feature",
+        "git checkout -b feature-next",
+        "git status",
+        "git log --oneline -5",
+        "git stash",
+        "git push origin -d old-feature",
+    ])
+    def test_everyday_command_on_main_is_silent(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command,rule", [
+        ('git commit -m "fix: x"', _ON_MAIN_RULE),
+        ("git merge feature", _ON_MAIN_RULE),
+        ("git push", _ON_MAIN_RULE),
+        ("git push origin feature", _ON_MAIN_RULE),
+        ("git push -u origin HEAD", _ON_MAIN_RULE),
+    ])
+    def test_commit_merge_and_push_on_main_are_still_blocked(
+        self, command, rule, make_event, clone_on_main
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(rule), f"{command!r}: {reason!r}"
