@@ -319,7 +319,7 @@ This deploys hooks to `~/.claude/hooks/`, agents to `~/.claude/agents/`, rules t
 
 Blocking hooks (`write-guard.py`, `git-safety-guard.py`) have their stdout/exit code forwarded verbatim by the dispatcher — no rewriting or re-serialization, so the block decision reaches Claude Code byte-identical to running the handler directly.
 
-Shared utilities live in `hooks/_lib/`: `event.py`, `git.py`, `graduated_checks.py`, `output.py`, `state.py`, and `suppression.py` are used across multiple hooks; `c5_detect.py` (C5-tier risk signal detection) and `active_plan.py` (active plan file resolution) back the dispatcher routing logic specifically.
+Shared utilities live in `hooks/_lib/`: `event.py`, `git.py`, `output.py`, and `state.py` are used across multiple hooks; `graduated_checks.py` is called from `write-guard.py`, and `c5_detect.py` (C5-tier risk signal detection) backs `graduated_checks.py`; `active_plan.py` (active plan file resolution) is used by `write-guard.py`, `clean-tree-gate.py` and `coding-team-lifecycle.py`.
 
 A hook that gives the model a non-blocking note must print it with `_lib.output.context` (`hookSpecificOutput.additionalContext`); a top-level `{"decision":"allow","reason":...}` is not delivered to the model. To re-run the contract probe that established this: `bash scripts/hook-contract-probe/run.sh <scratch-dir>` (a path that does not exist yet, outside this repo and outside `~/.claude`).
 
@@ -480,7 +480,6 @@ hooks/                            # Claude Code hooks, deployed to ~/.claude/hoo
     graduated_checks.py           #     registry of graduated Codex-learning checks
     output.py                     #     output formatting
     state.py                      #     session state management
-    suppression.py                #     suppression logic
     c5_detect.py                  #     C5-tier risk signal detection
     active_plan.py                #     active plan file resolution
     paul_review.py                #     PAUL plan-review PASS validation (shared by both fences)
@@ -491,6 +490,8 @@ scripts/                          # deployment and infrastructure scripts
   deploy.sh                       #   sync hooks, agents, rules, config from repo to ~/.claude/
   statusline-command.sh           #   Claude Code status line formatting
   probe-live-hooks.sh             #   runs the deployed hooks against sample events; run after every hook edit
+  check-indexes.py                #   checks that agents, reference-file tables and skills indexes are consistent and no file names a dead artifact (run in CI)
+  check-model-tiers.py            #   checks that no agents/*.md or phases/*.md file hardcodes an agent model tier
   hook-contract-probe/            #   checks which hook output shapes Claude Code delivers to the model
 agents/                           # native agent definitions (deployed to ~/.claude/agents/)
   ct-implementer.md               #   implementer agent template

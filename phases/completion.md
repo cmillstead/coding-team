@@ -49,7 +49,7 @@ Which option?
 ```
 
 6. **Execute choice:**
-   - **Merge locally:** checkout base -> pull -> merge -> verify tests on merged result -> delete feature branch -> cleanup worktree if applicable
+   - **Merge locally** (only when the base branch is not main/master; on main/master the guard blocks local merges and plain pulls, so use the PR option): checkout base -> `git pull --ff-only` -> merge -> verify tests on merged result -> delete feature branch -> cleanup worktree if applicable
    - **Push and create PR:** push -> create PR with summary and test plan -> follow the **CI Fix Protocol** below.
      Do NOT leave a failing-CI PR open without explicit user choice. If the user does not respond (session ending, context above 80%), close the PR and delete the branch: `gh pr close --delete-branch`. An orphan PR with failing CI generates email noise indefinitely.
    - **Keep as-is:** report branch name and worktree path, done

@@ -158,8 +158,8 @@ def _verified_repo_route_root() -> str | None:
     at all -- including CI.
 
     No fallback: git resolution failing returns None, and None denies.
-    resolve_commit_target_root is left byte-identical so its call sites at
-    :1011, :1023 and :1033 are unaffected.
+    resolve_commit_target_root is left byte-identical so its call sites in
+    main() are unaffected.
 
     Takes no command: route 2 only ever runs for a command that
     _is_plain_local_git_commit has already accepted, and such a command commits
@@ -418,6 +418,7 @@ _SCRIPT_PREFIX_KINDS: tuple[tuple[str, frozenset[str]], ...] = (
     ("test", frozenset({_TEST_KIND})),
     ("lint", frozenset({_LINT_KIND})),
     ("typecheck", frozenset({_LINT_KIND})),
+    ("type-check", frozenset({_LINT_KIND})),
     ("check", _BOTH_KINDS),
 )
 _MAKE_TARGET_KINDS: dict[str, frozenset[str]] = {
@@ -602,6 +603,36 @@ def _package_script_kinds(name: str, arguments: list[str]) -> frozenset[str]:
     return frozenset()
 
 
+# script runner -> the flags that name the directory it runs in. Written
+# `flag <dir>`; the long ones also `flag=<dir>`.
+_RUNNER_DIRECTORY_FLAGS: dict[str, frozenset[str]] = {
+    "npm": frozenset({"--prefix"}),
+    "pnpm": frozenset({"-C", "--dir"}),
+    "yarn": frozenset({"--cwd"}),
+    "bun": frozenset({"--cwd"}),
+}
+
+
+def _without_directory_flag(name: str, arguments: list[str]) -> list[str]:
+    """*arguments* of the script runner *name* without ONE leading directory flag.
+
+    `npm --prefix /abs test` reads as `npm test`. Only a flag in the first
+    position is skipped, with its value; a flag with no value leaves nothing
+    behind it, and a second directory flag is left where it is, so neither
+    classifies.
+    """
+    flags = _RUNNER_DIRECTORY_FLAGS.get(name)
+    if not flags or not arguments:
+        return arguments
+    first = arguments[0]
+    if first in flags:
+        return arguments[2:]
+    flag, separator, value = first.partition("=")
+    if separator and value and flag in flags and flag.startswith("--"):
+        return arguments[1:]
+    return arguments
+
+
 def _head_kinds(tokens: list[str], is_python_module: bool) -> frozenset[str]:
     """Kinds of the runner at the front of *tokens* (prefixes already stripped)."""
     if not tokens:
@@ -610,6 +641,7 @@ def _head_kinds(tokens: list[str], is_python_module: bool) -> frozenset[str]:
     arguments = tokens[1:]
     if _runs_without_verifying(name, arguments):
         return frozenset()
+    arguments = _without_directory_flag(name, arguments)
     if name == "unittest":
         return frozenset({_TEST_KIND}) if is_python_module else frozenset()
     if name in _TEST_HEADS:
@@ -1157,10 +1189,10 @@ def check_codex_digest_sync(command: str, target_root: str) -> str | None:
     robustness of a grammar-free check is the deliberate design choice, and the
     parsing it would require is exactly the C10 anti-pattern this rewrite removed.
 
-    NOTE — ``git -c k=v commit`` style global-option invocations are not detected
-    by the shared ``is_commit_or_push`` guard that gates this function in
-    main(); that is a pre-existing limitation of that guard, tracked separately,
-    and is NOT addressed here.
+    NOTE — main() calls this function only for a command that
+    ``is_checked_commit_or_push`` accepts. That check reads git's global
+    options, so ``git -c k=v commit`` and ``git -C <dir> commit`` reach this
+    gate like a plain ``git commit``.
 
     Trigger / check:
       - The to-be-committed candidate set is the UNION of staged
@@ -1369,7 +1401,7 @@ _RUNS_THAT_COUNT = (
     "Runs that count — tests: pytest, python -m pytest/unittest, jest, vitest, bun test, "
     "cargo test, go test, npm/pnpm/yarn test, `npm run test*`, `make test`, `make check`. "
     "Lint: ruff check, eslint, tsc, mypy, pyright, pylint, flake8, shellcheck, cargo clippy, "
-    "go vet, golangci-lint, `npm run lint*`/`typecheck*`, `make lint`, `make check`, `bash -n`. "
+    "go vet, golangci-lint, `npm run lint*`/`typecheck*`/`type-check*`, `make lint`, `make check`, `bash -n`. "
     "Wrappers understood: rtk, env, time, timeout, uv run, poetry run, pipenv run, pnpm exec, "
     "npx, python -m. The run must be its own command: no pipe, no `;`, not backgrounded, "
     "not timed out."
@@ -1380,6 +1412,8 @@ _NOT_CONFIRMED_ADVICE = (
     "Re-run it on its own as a plain command, with a timeout long enough for it to "
     "finish (the Bash result already contains the output and the exit code), and "
     "commit after it passes.\n\n"
+    "The run named above may have been started by another agent in this session; "
+    "the record is shared by the whole session.\n"
     "A failure that was already there before your change still blocks. Fix it or "
     'report it to the user; "pre-existing" is not a reason to commit.'
 )

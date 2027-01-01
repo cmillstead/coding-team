@@ -7,10 +7,9 @@ from _lib.event import (
     get_tool_result,
     is_post_tool_use,
 )
-from _lib.state import get_state_file, load_state, save_state
+from _lib.state import get_state_file, load_state
 from _lib.git import extract_git_command, is_protected_branch, extract_file_paths
 from _lib.output import block, allow, context
-from _lib.suppression import is_recently_clean, mark_clean
 
 __all__ = [
     "parse_event",
@@ -20,13 +19,10 @@ __all__ = [
     "is_post_tool_use",
     "get_state_file",
     "load_state",
-    "save_state",
     "extract_git_command",
     "is_protected_branch",
     "extract_file_paths",
     "block",
     "allow",
     "context",
-    "is_recently_clean",
-    "mark_clean",
 ]

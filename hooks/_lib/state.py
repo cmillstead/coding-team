@@ -39,14 +39,6 @@ def load_state(path: Path, default: dict | None = None) -> dict:
         return default or {}
 
 
-def save_state(path: Path, state: dict) -> None:
-    """Write JSON state to a file, ignoring write errors."""
-    try:
-        path.write_text(json.dumps(state))
-    except OSError:
-        pass
-
-
 LOCK_RETRY_SECONDS = 0.05
 
 
@@ -192,11 +184,3 @@ def update_state(path: Path, default: dict, mutate: Callable[[dict], None],
         pass
     _record_write_failure(path)
     return False
-
-
-def is_stale(state: dict, max_age: int = 7200) -> bool:
-    """Check if state's last_updated timestamp is older than max_age seconds."""
-    last_updated = state.get("last_updated")
-    if last_updated is None:
-        return True
-    return (time.time() - last_updated) > max_age

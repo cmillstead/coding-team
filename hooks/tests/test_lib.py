@@ -165,7 +165,7 @@ class TestGetStateFile:
 
 
 # ---------------------------------------------------------------------------
-# load_state / save_state
+# load_state
 # ---------------------------------------------------------------------------
 
 class TestLoadSaveState:
@@ -199,19 +199,24 @@ class TestLoadSaveState:
         assert result.returncode == 0
         assert "{}" in result.stdout
 
-    def test_save_then_load(self, tmp_path):
-        state_file = tmp_path / "roundtrip.json"
-        data = {"counter": 42, "items": ["a", "b"]}
-        result = run_python(
-            f"from _lib.state import save_state, load_state; from pathlib import Path; import json; "
-            f"p = Path({str(state_file)!r}); "
-            f"save_state(p, {json.dumps(data)}); "
-            f"print(json.dumps(load_state(p)))",
+    def test_unlocked_write_and_uncalled_helpers_are_gone(self):
+        # Arrange
+        code = (
+            "import importlib.util\n"
+            "import _lib\n"
+            "import _lib.state as s\n"
+            "print([n for n in ('save_state', 'is_stale') if hasattr(s, n)])\n"
+            "names = ('save_state', 'is_recently_clean', 'mark_clean')\n"
+            "print([n for n in names if hasattr(_lib, n) or n in _lib.__all__])\n"
+            "print(importlib.util.find_spec('_lib.suppression') is None)\n"
+            "print(all(callable(getattr(_lib, n)) for n in ('load_state', 'get_state_file')))\n"
+            "print(callable(s.update_state))\n"
         )
-        assert result.returncode == 0
-        parsed = json.loads(result.stdout)
-        assert parsed["counter"] == 42
-        assert parsed["items"] == ["a", "b"]
+        # Act
+        result = run_python(code)
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["[]", "[]", "True", "True", "True"]
 
 
 # ---------------------------------------------------------------------------

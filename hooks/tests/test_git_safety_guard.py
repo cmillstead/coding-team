@@ -2111,8 +2111,9 @@ class TestBranchCheckChainingBypass:
     so the condition `git_subcmd in ('commit', 'push', 'merge')` is False
     and the branch check is skipped — a direct commit to main slips through.
 
-    Fix: replace the fragile first-token condition with is_commit_push_or_merge(command),
-    which uses a regex to find commit/push/merge *anywhere* in the command.
+    Fix: the branch check asks branch_gated_operations(command), which reads
+    every git invocation in the command and so finds a commit, merge, rebase,
+    pull or push *anywhere* in it.
     """
 
     def test_chained_add_then_commit_blocked_on_main(self, run_hook, make_event, tmp_path):
@@ -3637,31 +3638,17 @@ class TestHeadAnchoredMentionsAllowed:
 
 
 class TestMakeCheckSatisfiesChecklist:
-    """Defect 1 (TRK-176): `make check` IS recorded as a verification,
-    but the checklist's has_tests/has_lint regexes never matched the literal
-    string 'make check' (it contains neither 'test' nor a lint token), so a repo
-    whose canonical verification is `make check` was falsely blocked. The fix adds
-    `make` as a SUBSTRING token (like the existing pytest/ruff tokens) and excludes
-    commit/push from being recorded, so a commit's own message cannot self-satisfy
-    its checklist."""
+    """Defect 1 (TRK-176): a repo whose verification is a `make` target.
 
-    def test_make_check_satisfies_checklist(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """(a) A genuine recorded `make check` run satisfies BOTH has_tests and
-        has_lint -> the commit is silently ALLOWED."""
-        _write_verification_state(tmp_state_dir, [_verification_entry("make check", ["lint", "test"])])
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.returncode == 0, f"hook must exit 0; stderr={result.stderr!r}"
-            assert result.stdout.strip() == "", (
-                "make check should satisfy BOTH has_tests and has_lint -> silent allow; "
-                f"got: {result.stdout!r}"
-            )
-        finally:
-            os.chdir(old_cwd)
+    The guard classifies the recorded command itself: `make check` counts as
+    both a test run and a lint run, `make test` as a test run only, `make lint`
+    as a lint run only. A commit or push is never recorded as a run, so a
+    commit's own message cannot satisfy its checklist. That `make check` alone
+    allows the commit is covered by
+    TestCommitGateNeedsPassingRuns.test_make_check_alone_allows.
+
+    The `gate` fixture these tests take is defined further down this module.
+    """
 
     def test_commit_message_make_check_does_not_self_satisfy(self, run_hook, make_event, tmp_state_dir, tmp_path):
         """(d) SCOPE-REGRESSION GUARD (GREEN before AND after the fix, like (c)):
@@ -3689,42 +3676,31 @@ class TestMakeCheckSatisfiesChecklist:
         finally:
             os.chdir(old_cwd)
 
-    def test_make_test_alone_still_blocks_on_missing_lint(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """`make test` satisfies has_tests but NOT has_lint -> commit still BLOCKS
-        on missing lint. Pins the asymmetric make-token behavior so a regex
-        regression that collapsed (?:check|test) or widened make\\s+test to satisfy
-        lint would be caught."""
-        _write_verification_state(tmp_state_dir, [_verification_entry("make test", ["test"])])
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.parsed is not None, f"expected block JSON, got: {result.stdout!r}"
-            assert result.parsed["decision"] == "block"
-            # blocks specifically on lint (tests are satisfied by `make test`)
-            assert _MISSING_LINT_LINE in result.parsed["reason"]
-            assert _MISSING_TESTS_LINE not in result.parsed["reason"]
-        finally:
-            os.chdir(old_cwd)
+    def test_make_test_alone_still_blocks_on_missing_lint(self, gate):
+        """A passed `make test`, recorded by the guard itself, is a test run and
+        not a lint run: the commit still blocks, on lint only."""
+        # Arrange
+        run_id = gate.ok("make test")
+        # Act
+        reason = gate.commit()
+        # Assert
+        (entry,) = gate.entries()
+        assert entry["tool_use_id"] == run_id
+        assert entry["kinds"] == ["test"]
+        _assert_checklist_missing(reason, tests=False, lint=True)
 
-    def test_make_lint_alone_still_blocks_on_missing_tests(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """`make lint` satisfies has_lint but NOT has_tests -> commit still BLOCKS
-        on missing tests."""
-        _write_verification_state(tmp_state_dir, [_verification_entry("make lint", ["lint"])])
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.parsed is not None, f"expected block JSON, got: {result.stdout!r}"
-            assert result.parsed["decision"] == "block"
-            assert _MISSING_TESTS_LINE in result.parsed["reason"]
-            assert _MISSING_LINT_LINE not in result.parsed["reason"]
-        finally:
-            os.chdir(old_cwd)
+    def test_make_lint_alone_still_blocks_on_missing_tests(self, gate):
+        """A passed `make lint`, recorded by the guard itself, is a lint run and
+        not a test run: the commit still blocks, on tests only."""
+        # Arrange
+        run_id = gate.ok("make lint")
+        # Act
+        reason = gate.commit()
+        # Assert
+        (entry,) = gate.entries()
+        assert entry["tool_use_id"] == run_id
+        assert entry["kinds"] == ["lint"]
+        _assert_checklist_missing(reason, tests=True, lint=False)
 
 
 class TestRecencyWindowNotEvictedByChurn:
@@ -4967,6 +4943,18 @@ _CLASSIFIED_FORMS = [
     ("bash -n a.sh b.sh", _LINT),
     ("pytest -q -o log_cli=true", _TEST),
     ("OTHER_ADDOPTS=x pytest -q", _TEST),
+    # a script runner told which directory to run in (whole-branch QA)
+    ("npm --prefix /abs test", _TEST),
+    ("npm --prefix=/abs run lint", _LINT),
+    ("npm --prefix /abs run test:unit", _TEST),
+    ("pnpm -C /abs test", _TEST),
+    ("pnpm --dir /abs run lint", _LINT),
+    ("pnpm --dir=/abs test", _TEST),
+    ("yarn --cwd /abs test", _TEST),
+    ("yarn --cwd=/abs lint", _LINT),
+    ("bun --cwd /abs test", _TEST),
+    ("bun --cwd=/abs run lint", _LINT),
+    ("npm run type-check", _LINT),
 ]
 
 _UNCLASSIFIED_FORMS = [
@@ -5006,6 +4994,14 @@ _UNCLASSIFIED_FORMS = [
     "go build ./...",
     "bun install",
     "npm install",
+    "npm --prefix /abs install",
+    "npm --prefix",
+    "npm --prefix test",
+    "npm --prefix= test",
+    "npm --prefix /abs --prefix /other test",
+    "npm --prefix /abs test --if-present",
+    "pnpm -C=/abs test",
+    "yarn --prefix /abs test",
     "npm run build",
     "make build",
     "make",
@@ -5297,7 +5293,7 @@ _RUNS_THAT_COUNT = (
     "Runs that count — tests: pytest, python -m pytest/unittest, jest, vitest, bun test, "
     "cargo test, go test, npm/pnpm/yarn test, `npm run test*`, `make test`, `make check`. "
     "Lint: ruff check, eslint, tsc, mypy, pyright, pylint, flake8, shellcheck, cargo clippy, "
-    "go vet, golangci-lint, `npm run lint*`/`typecheck*`, `make lint`, `make check`, `bash -n`. "
+    "go vet, golangci-lint, `npm run lint*`/`typecheck*`/`type-check*`, `make lint`, `make check`, `bash -n`. "
     "Wrappers understood: rtk, env, time, timeout, uv run, poetry run, pipenv run, pnpm exec, "
     "npx, python -m. The run must be its own command: no pipe, no `;`, not backgrounded, "
     "not timed out."
@@ -5442,6 +5438,8 @@ class TestCommitGateNeedsPassingRuns:
             "Re-run it on its own as a plain command, with a timeout long enough for it to "
             "finish (the Bash result already contains the output and the exit code), and "
             "commit after it passes.\n\n"
+            "The run named above may have been started by another agent in this session; "
+            "the record is shared by the whole session.\n"
             "A failure that was already there before your change still blocks. Fix it or "
             'report it to the user; "pre-existing" is not a reason to commit.'
         )
