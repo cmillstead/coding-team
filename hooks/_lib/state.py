@@ -99,17 +99,29 @@ def _replace_atomically(path: Path, state: dict) -> None:
 
 
 def _record_write_failure(path: Path) -> None:
-    """Append the current time to `<path>.write-failed`; best effort."""
+    """Append the current time to `<path>.write-failed`; best effort.
+
+    The file is created 0600 and never opened through a symlink: a link planted
+    at that name must not make this append to, or create, a file elsewhere.
+    """
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
     try:
-        with _sibling(path, ".write-failed").open("a") as handle:
-            handle.write(f"{time.time()}\n")
+        failure_fd = os.open(_sibling(path, ".write-failed"), flags, 0o600)
+        try:
+            os.write(failure_fd, f"{time.time()}\n".encode())
+        finally:
+            os.close(failure_fd)
     except OSError:
         pass  # nowhere left to record it; update_state still returns False
 
 
 def _update_under_lock(path: Path, default: dict, mutate: Callable[[dict], None],
                        lock_timeout: float) -> bool:
-    lock_fd = os.open(_sibling(path, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    # O_NOFOLLOW: a symlink planted at the lock's name raises OSError here, which
+    # the caller treats as "lock not taken"; its target is never opened or created.
+    lock_fd = os.open(
+        _sibling(path, ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600,
+    )
     try:
         if not _take_lock(lock_fd, lock_timeout):
             return False

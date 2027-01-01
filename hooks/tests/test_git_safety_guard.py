@@ -5154,6 +5154,141 @@ class TestClassifyVerificationCommand:
         assert guard_module.classify("pytest --collect-only && ruff check .") == _LINT
 
 
+_PREFIX_TIME_BUDGET_SECONDS = 1.0
+_HOOK_TIME_BUDGET_SECONDS = 5.0
+
+
+class TestPrefixStrippingIsLinearAndCapped:
+    @pytest.mark.parametrize("prefix,count", [
+        ("! ", 50000),
+        ("rtk ", 50000),
+        ("A=1 ", 50000),
+        ("env ", 50000),
+        ("uv run ", 30000),
+        ("timeout 5 ", 30000),
+        ("time -p ", 30000),
+    ])
+    def test_a_long_run_of_prefixes_is_fast_and_not_classified(self, guard_module, prefix, count):
+        # Arrange
+        command = prefix * count + "pytest -q"
+        # Act
+        started = time.perf_counter()
+        kinds = guard_module.classify(command)
+        elapsed = time.perf_counter() - started
+        # Assert
+        assert kinds == _NEITHER
+        assert elapsed < _PREFIX_TIME_BUDGET_SECONDS, f"{elapsed:.2f}s for {len(command)} bytes"
+
+    @pytest.mark.parametrize("flags", [
+        "--with x " * 30000,
+        "--frozen " * 50000,
+    ])
+    def test_a_long_run_of_wrapper_flags_is_fast(self, guard_module, flags):
+        # Arrange
+        command = f"uv run {flags}pytest -q"
+        # Act
+        started = time.perf_counter()
+        kinds = guard_module.classify(command)
+        elapsed = time.perf_counter() - started
+        # Assert
+        assert kinds == _TEST
+        assert elapsed < _PREFIX_TIME_BUDGET_SECONDS, f"{elapsed:.2f}s for {len(command)} bytes"
+
+    @pytest.mark.parametrize("command", [
+        "! ! pytest -q",
+        "FOO=1 BAR=2 rtk env X=1 pytest -q",
+        "! " * 16 + "pytest -q",
+        "rtk " * 16 + "pytest -q",
+        "A=1 " * 15 + "python3 -m pytest -q",
+        "! " * 14 + "uv run timeout 60 pytest -q",
+    ])
+    def test_up_to_sixteen_prefixes_still_classify(self, guard_module, command):
+        assert guard_module.classify(command) == _TEST
+
+    @pytest.mark.parametrize("command", [
+        "! " * 17 + "pytest -q",
+        "rtk " * 17 + "pytest -q",
+        "A=1 " * 17 + "pytest -q",
+        "! " * 15 + "uv run timeout 60 pytest -q",
+    ])
+    def test_a_seventeenth_prefix_leaves_the_segment_unclassified(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+    def test_the_cap_is_per_segment(self, guard_module):
+        command = "! " * 17 + "pytest -q && " + "! " * 16 + "ruff check ."
+        assert guard_module.classify(command) == _LINT
+
+    def test_a_300_kb_prefix_does_not_silence_the_push_rule(self, make_event, clone_on_feature):
+        # Arrange
+        command = "! " * 150_000 + "git push origin main"
+        assert len(command) > 300_000
+        # Act
+        started = time.perf_counter()
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        elapsed = time.perf_counter() - started
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason[:200]
+        assert elapsed < _HOOK_TIME_BUDGET_SECONDS, f"{elapsed:.2f}s"
+
+
+class TestOnlyRealAndOperatorsSplit:
+    @pytest.mark.parametrize("command", [
+        "echo '&&' pytest -q",
+        'echo "&&" pytest',
+        "echo \\&\\& pytest",
+        "grep -rn '&&' pytest",
+        "echo 'x' '&&' ruff check .",
+    ])
+    def test_a_quoted_or_escaped_and_is_an_argument(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+    @pytest.mark.parametrize("command,expected", [
+        ("ruff check . && pytest -q", _BOTH),
+        ("cd /repo && pytest -q", _TEST),
+        ("grep -rn '&&' src && pytest -q", _TEST),
+    ])
+    def test_a_real_and_still_splits(self, guard_module, command, expected):
+        assert guard_module.classify(command) == expected
+
+
+class TestRunnersInsideShellConstructs:
+    @pytest.mark.parametrize("command,expected", [
+        ("(cd sub && pytest)", _TEST),
+        ("(cd sub && ruff check . && pytest -q)", _BOTH),
+        ("{ cd sub && pytest; }", _TEST),
+        ("[ -f Makefile ] && make check", _BOTH),
+    ])
+    def test_a_runner_after_and_inside_a_group_is_a_real_run(self, guard_module, command, expected):
+        assert guard_module.classify(command) == expected
+
+    @pytest.mark.parametrize("command", [
+        # inside a substitution
+        "echo $(true && pytest -q)",
+        'echo "$(true && pytest -q)"',
+        "echo `true && pytest -q`",
+        "x=$(cd sub && pytest -q)",
+        # inside [[ ... ]]
+        "[[ -f x && pytest ]]",
+        # inside a function definition
+        "f() { true && pytest; }",
+        "f () { true && pytest; }",
+        "function f { true && pytest; }",
+        # inside a loop or conditional body
+        "while false; do x && pytest; done",
+        "until true; do x && pytest; done",
+        "if true; then true && pytest -q; fi",
+        "if false; then :; else true && pytest -q; fi",
+        "if false; then :; elif true && pytest -q; then :; fi",
+        "for f in a b; do true && pytest -q; done",
+        "case x in x) true && pytest -q;; esac",
+        # one such construct anywhere leaves the whole command unclassified
+        "pytest -q && if true; then echo ok; fi",
+        "ruff check . && for f in a b; do echo $f; done",
+    ])
+    def test_a_runner_inside_a_construct_is_not_counted(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+
 class TestOnlyRunnerCommandsAreRecorded:
     """What the PreToolUse recorder writes to the state file."""
 

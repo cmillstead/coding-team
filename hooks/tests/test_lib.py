@@ -2964,6 +2964,26 @@ class TestUpdateStateNeverRaises:
         assert path.read_text() == original
         assert len(_failure_lines(path)) == 1
 
+    def test_failure_file_is_created_private(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        # Act
+        result = _update_state_in_child(path, "raise RuntimeError('boom')")
+        # Assert
+        assert json.loads(result.stdout) is False
+        failed = path.with_name(path.name + ".write-failed")
+        assert len(_failure_lines(path)) == 1
+        assert failed.stat().st_mode & 0o777 == 0o600
+
+    def test_lock_file_is_created_private(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        # Act
+        result = _update_state_in_child(path, "state['x'] = 1")
+        # Assert
+        assert json.loads(result.stdout) is True
+        assert path.with_name(path.name + ".lock").stat().st_mode & 0o777 == 0o600
+
     def test_the_default_passed_in_is_not_changed(self, tmp_path):
         # Arrange
         path = tmp_path / "state.json"
@@ -2982,3 +3002,125 @@ class TestUpdateStateNeverRaises:
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == {"items": []}
         assert json.loads(path.read_text()) == {"items": ["one"]}
+
+
+class TestUpdateStateSideFilesDoNotFollowSymlinks:
+    """`<path>.lock` and `<path>.write-failed` are never opened through a symlink."""
+
+    def test_failure_file_symlinked_to_an_existing_file_leaves_it_alone(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        victim = tmp_path / "victim.txt"
+        victim.write_bytes(b"do not append here\n")
+        path.with_name(path.name + ".write-failed").symlink_to(victim)
+        # Act
+        result = _update_state_in_child(path, "raise RuntimeError('boom')")
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is False
+        assert victim.read_bytes() == b"do not append here\n"
+        assert not path.exists()
+
+    def test_failure_file_as_a_dangling_symlink_creates_nothing(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        target = tmp_path / "not-there.txt"
+        path.with_name(path.name + ".write-failed").symlink_to(target)
+        # Act
+        result = _update_state_in_child(path, "raise RuntimeError('boom')")
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is False
+        assert not target.exists()
+        assert not path.exists()
+
+    def test_lock_symlinked_to_an_existing_file_is_a_lock_not_taken(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        original = '{"items": ["kept"]}'
+        path.write_text(original)
+        victim = tmp_path / "victim.txt"
+        victim.write_bytes(b"not a lock\n")
+        path.with_name(path.name + ".lock").symlink_to(victim)
+        # Act
+        result = _update_state_in_child(path, "state['items'] = ['overwritten']", lock_timeout=0.2)
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is False
+        assert path.read_text() == original
+        assert victim.read_bytes() == b"not a lock\n"
+        assert len(_failure_lines(path)) == 1
+
+    def test_lock_as_a_dangling_symlink_is_a_lock_not_taken(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        target = tmp_path / "not-there.lock"
+        path.with_name(path.name + ".lock").symlink_to(target)
+        # Act
+        result = _update_state_in_child(path, "state['x'] = 1", lock_timeout=0.2)
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is False
+        assert not target.exists()
+        assert not path.exists()
+        assert len(_failure_lines(path)) == 1
+
+
+# ---------------------------------------------------------------------------
+# and_segments: the command line split at real `&&` operators (plan Task 16)
+# ---------------------------------------------------------------------------
+
+class TestAndSegments:
+    @pytest.mark.parametrize("command,expected", [
+        ("ruff check . && pytest -q", [["ruff", "check", "."], ["pytest", "-q"]]),
+        ("ruff check .&&pytest -q", [["ruff", "check", "."], ["pytest", "-q"]]),
+        ("pytest -q", [["pytest", "-q"]]),
+        ("a && b && c", [["a"], ["b"], ["c"]]),
+        ("a 2>&1 && b", [["a"], ["b"]]),
+        ("a &>/dev/null && b", [["a"], ["b"]]),
+        # Only `&&` splits; the other separators stay in the segment as tokens.
+        ("a || b; c | d & e", [["a", "||", "b", ";", "c", "|", "d", "&", "e"]]),
+        ("a && b\nc && d", [["a"], ["b", ";", "c"], ["d"]]),
+        ("(cd sub && pytest)", [["(cd", "sub"], ["pytest", ")"]]),
+        ("a &&", [["a"], []]),
+        ("", [[]]),
+        # A quoted or escaped `&&` is a word, not an operator.
+        ("echo '&&' pytest -q", [["echo", "&&", "pytest", "-q"]]),
+        ('echo "&&" pytest', [["echo", "&&", "pytest"]]),
+        ("echo \\&\\& pytest", [["echo", "&&", "pytest"]]),
+        ("grep -rn '&&' pytest", [["grep", "-rn", "&&", "pytest"]]),
+        ("echo 'a && b' && c", [["echo", "a && b"], ["c"]]),
+        # An `&&` inside a substitution belongs to the substitution's own command.
+        ("echo $(true && pytest -q)", [["echo", "$(true && pytest -q)"]]),
+        ("echo `true && pytest -q`", [["echo", "`true && pytest -q`"]]),
+        ('echo "$(true && pytest -q)" && ls', [["echo", "$(true && pytest -q)"], ["ls"]]),
+        ("x=$(a && b) && c", [["x=$(a && b)"], ["c"]]),
+    ])
+    def test_segments(self, command, expected):
+        assert _git_lib(f"git.and_segments({command!r})") == [expected, True]
+
+    @pytest.mark.parametrize("command", [
+        "pytest -q 'unbalanced",
+        'a && echo "open',
+        "echo $(true && pytest",
+    ])
+    def test_unparseable_command_has_no_segments(self, command):
+        assert _git_lib(f"git.and_segments({command!r})") == [[], False]
+
+    @pytest.mark.parametrize("value", ["None", "7", "['a']", "{'a': 1}"])
+    def test_non_string_has_no_segments(self, value):
+        assert _git_lib(f"git.and_segments({value})") == [[], False]
+
+    def test_a_heredoc_body_is_not_part_of_the_command_line(self):
+        command = "bash <<EOF && ls\ntrue && pytest -q\nEOF\n"
+        segments, parsed = _git_lib(f"git.and_segments({command!r})")
+        assert parsed is True
+        assert segments[0] == ["bash"]
+        assert ["pytest", "-q"] not in segments
+        assert all("pytest" not in segment for segment in segments)
+
+    def test_tokens_are_unchanged_by_the_segment_bookkeeping(self):
+        command = "a 2>&1 && b '&&' c; d"
+        assert _git_lib(f"git.tokenize_checked({command!r})") == [
+            ["a", "&&", "b", "&&", "c", ";", "d"], True,
+        ]

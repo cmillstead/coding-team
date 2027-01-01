@@ -361,7 +361,6 @@ def is_secret_file(filepath: str) -> str | None:
 _TEST_KIND = "test"
 _LINT_KIND = "lint"
 
-_SEGMENT_SEPARATOR = "&&"
 _NEGATION = "!"
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_]\w*=")
 _PYTHON_RE = re.compile(r"^python[0-9.]*$")
@@ -446,22 +445,36 @@ def _basename(token: str) -> str:
     return token.rsplit("/", 1)[-1]
 
 
-def _strip_wrapper(name: str, tokens: list[str]) -> list[str] | None:
-    """The tokens behind the wrapper *name* that leads *tokens*; None when it is no wrapper.
+# More prefixes than this in front of one segment's head: not classified. No
+# real command stacks that many, and the bound keeps the work per segment small.
+_MAX_PREFIXES = 16
 
-    A flag that is not in the wrapper's row is left in front of the result, so
-    it becomes the head and the segment classifies as nothing.
+# A command holding one of these words runs (part of) itself inside a loop, a
+# conditional, a `[[ ... ]]` test or a function body, where a runner may never
+# run or its result is not the command's. Such a command is not classified.
+_UNCOUNTED_CONSTRUCT_WORDS = frozenset({
+    "do", "then", "else", "elif", "case", "[[", "function",
+})
+
+
+def _wrapper_end(name: str, tokens: list[str], start: int) -> int | None:
+    """Index of the first token behind the wrapper *name* at ``tokens[start]``.
+
+    None when it is no wrapper. A flag that is not in the wrapper's row is
+    where the result points, so that flag becomes the head and the segment
+    classifies as nothing. Reads *tokens* in place: no copies.
     """
     wrapper = _VERIFICATION_WRAPPERS.get(name)
     if wrapper is None:
         return None
     subcommand, flags, value_flags = wrapper
-    index = 1
+    count = len(tokens)
+    index = start + 1
     if subcommand is not None:
-        if tokens[1:2] != [subcommand]:
+        if index >= count or tokens[index] != subcommand:
             return None
-        index = 2
-    while index < len(tokens):
+        index += 1
+    while index < count:
         token = tokens[index]
         if token in flags or (name == "env" and _ASSIGNMENT_RE.match(token)):
             index += 1
@@ -470,33 +483,51 @@ def _strip_wrapper(name: str, tokens: list[str]) -> list[str] | None:
         else:
             break
     if name == "timeout":
-        if index >= len(tokens) or not _TIMEOUT_DURATION_RE.match(tokens[index]):
-            return []
+        if index >= count or not _TIMEOUT_DURATION_RE.match(tokens[index]):
+            return count
         index += 1
-    return tokens[index:]
+    return min(index, count)
 
 
-def _strip_prefixes(segment: list[str]) -> tuple[list[str], bool]:
-    """Strip `!`, `NAME=value` and wrappers off the front of *segment*.
+def _head_position(segment: list[str]) -> tuple[int, bool] | None:
+    """Where the head of *segment* starts, behind `!`, `NAME=value` and wrappers.
 
-    Returns ``(tokens starting at the head, the head is a module run by
-    `python -m`)``. `python -m` ends the stripping: the module must follow it
-    directly.
+    Returns ``(index of the head, the head is a module run by `python -m`)``,
+    or None when more than _MAX_PREFIXES prefixes lead the segment. `python
+    -m` ends the stripping: the module must follow it directly.
+
+    One pass with an index: the time is linear in the segment, whatever it holds.
     """
-    rest = segment
-    while rest:
-        first = rest[0]
+    count = len(segment)
+    index = 0
+    for _ in range(_MAX_PREFIXES + 1):
+        if index >= count:
+            return index, False
+        first = segment[index]
         if first == _NEGATION or _ASSIGNMENT_RE.match(first):
-            rest = rest[1:]
+            index += 1
             continue
         name = _basename(first)
-        if _PYTHON_RE.match(name) and rest[1:2] == ["-m"]:
-            return rest[2:], True
-        stripped = _strip_wrapper(name, rest)
-        if stripped is None:
-            break
-        rest = stripped
-    return rest, False
+        if _PYTHON_RE.match(name) and index + 1 < count and segment[index + 1] == "-m":
+            return index + 2, True
+        after_wrapper = _wrapper_end(name, segment, index)
+        if after_wrapper is None:
+            return index, False
+        index = after_wrapper
+    return None
+
+
+def _has_uncounted_construct(segments: list[list[str]]) -> bool:
+    """True when the command holds a loop, conditional, `[[` or function definition."""
+    previous = ""
+    for segment in segments:
+        for token in segment:
+            if token in _UNCOUNTED_CONSTRUCT_WORDS:
+                return True
+            if token == ")" and previous.endswith("("):
+                return True  # `name() { ...` / `name () { ...`: a function definition
+            previous = token
+    return False
 
 
 def _script_kinds(script: str | None) -> frozenset[str]:
@@ -565,43 +596,62 @@ def _head_kinds(tokens: list[str], is_python_module: bool) -> frozenset[str]:
 def _segment_kinds(segment: list[str]) -> frozenset[str]:
     if any(token in _NON_VERIFYING_FLAGS for token in segment):
         return frozenset()
-    head_tokens, is_python_module = _strip_prefixes(segment)
-    return _head_kinds(head_tokens, is_python_module)
+    position = _head_position(segment)
+    if position is None:
+        return frozenset()
+    head_index, is_python_module = position
+    return _head_kinds(segment[head_index:], is_python_module)
 
 
 def classify(command: str) -> set[str]:
     """Which kinds of verification *command* runs: a subset of {"test", "lint"}.
 
-    The command is tokenised by `git.tokenize_checked` (a command it cannot
-    parse classifies as nothing) and split into segments at each unquoted
-    `&&`. Only `&&` splits: a runner behind `;`, `|`, `||`, a newline, or
-    inside `( ... )`, `$( ... )` or an `if` is not the head of a segment and
-    is not counted. Each segment is read from its head:
+    The command line is cut into segments by `git.and_segments`, at each `&&`
+    OPERATOR. A quoted or escaped `&&` (`echo '&&' pytest`) is an argument and
+    cuts nothing. A command that cannot be parsed classifies as nothing.
 
-    1. Prefixes are stripped until none is left: `!`, `NAME=value`, and the
-       wrappers in `_VERIFICATION_WRAPPERS` (`rtk`, `time`, `env`, `timeout
-       DURATION`, `uv run`, `poetry run`, `pipenv run`, `pnpm exec`, `npx`,
-       and `python[N] -m`, recognised by basename) with only the flags listed
-       there. Any other flag after a wrapper: not classified.
+    Each segment is read from its head:
+
+    1. Prefixes are stripped: `!`, `NAME=value`, and the wrappers in
+       `_VERIFICATION_WRAPPERS` (`rtk`, `time`, `env`, `timeout DURATION`,
+       `uv run`, `poetry run`, `pipenv run`, `pnpm exec`, `npx`, and
+       `python[N] -m`, recognised by basename) with only the flags listed
+       there. Any other flag after a wrapper: not classified. More than
+       `_MAX_PREFIXES` prefixes in front of one head: not classified.
     2. The head is the basename of the first token left, plus the next token
        where the tables say so (`ruff check`, `cargo test`, `go vet`,
        `bash -n`, `npm run <script>`, `make <target>`). Whole tokens only.
     3. A segment holding one of `_NON_VERIFYING_FLAGS` (`--collect-only`,
        `--exit-zero`, `--help`, ...) does not count.
 
-    The result is the union over the segments. Never raises.
+    The result is the union over the segments.
+
+    What is NOT counted, because the runner is not the head of a segment:
+      * a runner behind `;`, `|`, `||`, `&` or a newline (`echo hi; pytest`);
+      * a runner directly behind an opening `(` or `{` (`(pytest)`,
+        `{ pytest; }`). One behind an `&&` inside such a group IS counted
+        (`(cd sub && pytest)` is a real run in a subshell);
+      * anything inside `$( ... )` or backticks, or in a heredoc fed to a
+        shell: those are commands of their own and are in no segment, also
+        when they hold an `&&` (`echo $(true && pytest)`).
+
+    And a command classifies as nothing AS A WHOLE when any token of it is one
+    of `_UNCOUNTED_CONSTRUCT_WORDS` (`do`, `then`, `else`, `elif`, `case`,
+    `[[`, `function`) or it defines a function (`name() { ... }`): inside a
+    loop, a conditional, a `[[ ... ]]` test or a function body a runner may
+    never run. The rule is by token, so it is deliberately blunt: a runner
+    elsewhere in such a command (`pytest -q && if ...; then ...; fi`) and a
+    command with one of those words as a plain argument (`grep then f &&
+    pytest`) are not counted either.
+
+    Never raises.
     """
-    tokens, parsed = git.tokenize_checked(command)
-    if not parsed:
+    segments, parsed = git.and_segments(command)
+    if not parsed or _has_uncounted_construct(segments):
         return set()
     kinds: set[str] = set()
-    segment: list[str] = []
-    for token in [*tokens, _SEGMENT_SEPARATOR]:
-        if token == _SEGMENT_SEPARATOR:
-            kinds |= _segment_kinds(segment)
-            segment = []
-        else:
-            segment.append(token)
+    for segment in segments:
+        kinds |= _segment_kinds(segment)
     return kinds
 
 

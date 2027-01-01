@@ -327,8 +327,13 @@ class _ShellScan:
         self._shell_pipelines: set[int] = set()
         self._pipelines = 0
         self._substitution_depth = 0
+        # The command line itself, cut at each `&&` OPERATOR (never at a quoted
+        # or escaped `&&`, never inside a substitution or a heredoc body).
+        self.and_segment_texts: list[str] = []
+        self._next_scan_is_the_command_line = False
 
     def run(self) -> str:
+        self._next_scan_is_the_command_line = True
         return self._scan(0, len(self.text), None)[0]
 
     def text_without_heredoc_bodies(self) -> str:
@@ -358,6 +363,11 @@ class _ShellScan:
         paren_depth = 0
         self._pipelines += 1
         pipeline = self._pipelines
+        # Only the scan run() starts is the command line; every nested scan (a
+        # substitution body, a heredoc fed to a shell) is a command of its own.
+        is_command_line = self._next_scan_is_the_command_line
+        self._next_scan_is_the_command_line = False
+        and_operator_positions: list[int] = []  # indexes into `out`
 
         def emit(piece: str) -> None:
             if drop == _KEEP:
@@ -558,7 +568,9 @@ class _ShellScan:
                 ):
                     run_end += 1
                 separator = text[index:run_end]
-                end_word(True)
+                end_word(True)  # also resets `drop`, so the emit below always appends
+                if is_command_line and separator == "&&":
+                    and_operator_positions.append(len(out))
                 emit(" " + separator + " ")
                 if separator not in ("|", "|&"):
                     self._pipelines += 1
@@ -618,6 +630,11 @@ class _ShellScan:
         end_word(True)
         if in_single or in_double or closer is not None:
             self.unbalanced = True
+        if is_command_line:
+            segment_start = 0
+            for position in (*and_operator_positions, len(out)):
+                self.and_segment_texts.append("".join(out[segment_start:position]))
+                segment_start = position + 1  # step over the ` && ` piece itself
         return "".join(out), end
 
     def _matching_close(self, index: int, end: int, brackets: str, depth: int) -> int:
@@ -756,6 +773,9 @@ class _Scanned(NamedTuple):
     # heredocs fed to a shell), whose place in the order of execution is not
     # known. 0 (the default, and the fallback scan) claims no order at all.
     outer_token_count: int = 0
+    # The command line itself (no lifted commands), still shlex-ready text with
+    # live markers, cut at each `&&` operator. Empty for the fallback scan.
+    and_segment_texts: tuple[str, ...] = ()
 
 
 @functools.lru_cache(maxsize=8)
@@ -795,6 +815,7 @@ def _scan_command(command: str) -> _Scanned:
             normalized=" ; ".join(pieces).translate(_UNMARK_LIVE),
             without_heredoc_bodies=scan.text_without_heredoc_bodies(),
             outer_token_count=outer_token_count,
+            and_segment_texts=tuple(scan.and_segment_texts),
         )
     except Exception:  # noqa: BLE001 — tokeniser fail-safe, see the docstring.
         tokens = tuple(command.split())
@@ -867,6 +888,41 @@ def tokenize_checked(command: str) -> tuple[list[str], bool]:
         return [], False  # checked BEFORE the cache: an unhashable value would raise there
     scanned = _scan_command(command)
     return list(scanned.tokens), scanned.parsed
+
+
+def and_segments(command: str) -> tuple[list[list[str]], bool]:
+    """Tokens of the command line itself, split at each real `&&` operator.
+
+    Returns ``(segments, ok)``; each segment is the list of tokens between two
+    `&&` operators (other separators, `;` `|` `||` `&`, stay in it as tokens).
+    tokenize_checked cannot give this: shlex strips quotes, so a quoted or
+    escaped `&&` (`echo '&&' x`, `echo \\&\\& x`) comes out as the same token as
+    the operator. Here the cut is made by the scan, where the difference is
+    still known, so such a word stays an argument inside its segment.
+
+    Only the command line is returned. A command that runs inside it (a
+    `$( ... )` or backtick body, a heredoc fed to a shell) is a command of its
+    own: its `&&` does not cut the line, and its tokens are not in any segment
+    (the substitution stays one token, as in tokenize_checked).
+
+    ``ok`` is False, with no segments, when the command is not a string or
+    could not be parsed (an unbalanced quote or substitution).
+
+    Never raises.
+    """
+    if not isinstance(command, str):
+        return [], False  # checked BEFORE the cache: an unhashable value would raise there
+    scanned = _scan_command(command)
+    if not scanned.parsed:
+        return [], False
+    segments: list[list[str]] = []
+    for text in scanned.and_segment_texts:
+        try:
+            marked = shlex.split(text)
+        except ValueError:
+            return [], False
+        segments.append([token.translate(_UNMARK_LIVE) for token in marked])
+    return segments, True
 
 
 def git_parse_failed(command: str) -> bool:
