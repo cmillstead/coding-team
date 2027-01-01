@@ -1951,15 +1951,17 @@ class TestPostToolUseCapture:
             os.chdir(old_cwd)
 
     def test_post_tool_use_does_not_record_commit(self, run_hook, make_event, tmp_state_dir):
-        """PostToolUse recording gate excludes commit/push: a `git commit` whose
-        MESSAGE contains a verification token (`pytest`) must NOT be appended to
-        the verification state, so it cannot self-satisfy a later commit's
+        """PostToolUse recording gate excludes commit/push: a command that runs a
+        real test runner AND a `git commit` must NOT be appended to the
+        verification state, so it cannot self-satisfy a later commit's
         checklist. Pins the second recording gate (is_commit_or_push at
         _handle_post_tool_use).
 
-        Non-vacuous: the message contains `pytest`, so is_verification(command)
-        is True; WITHOUT the is_commit_or_push guard, _handle_post_tool_use would
-        append the commit command. The `tool_result` key routes the event to the
+        Non-vacuous: the command's first `&&` segment is `pytest -q`, so
+        is_verification(command) is True; WITHOUT the is_commit_or_push guard,
+        _handle_post_tool_use would append the command. (A commit whose MESSAGE
+        merely mentions pytest is no longer a verification at all, so it could
+        not pin this guard.) The `tool_result` key routes the event to the
         PostToolUse branch (main() discriminates on `"tool_result" in ev`), which
         is the gate under test.
         """
@@ -1970,7 +1972,7 @@ class TestPostToolUseCapture:
         before = json.loads(state_file.read_text())["verifications"]
 
         # PostToolUse event: the `tool_result` key routes to _handle_post_tool_use.
-        commit_command = 'git commit -m "test: add pytest coverage"'
+        commit_command = 'pytest -q && git commit -m "test: add pytest coverage"'
         event = make_event("Bash", command=commit_command,
                            tool_result={"stdout": "", "exit_code": 0})
         result = run_hook("git-safety-guard.py", event)
@@ -3709,7 +3711,7 @@ class TestHeadAnchoredMentionsAllowed:
 
 
 class TestMakeCheckSatisfiesChecklist:
-    """Defect 1 (TRK-176): `make check` IS recorded by VERIFICATION_PATTERNS,
+    """Defect 1 (TRK-176): `make check` IS recorded as a verification,
     but the checklist's has_tests/has_lint regexes never matched the literal
     string 'make check' (it contains neither 'test' nor a lint token), so a repo
     whose canonical verification is `make check` was falsely blocked. The fix adds
@@ -4961,3 +4963,224 @@ class TestBackgroundOperatorMakesTheOrderUnknown:
         reason = _guard_reason(command, clone_on_feature, make_event)
         # Assert
         assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 16: one verification classifier, anchored at the command head
+# ---------------------------------------------------------------------------
+
+_TEST, _LINT, _BOTH, _NEITHER = {"test"}, {"lint"}, {"test", "lint"}, set()
+
+# One row per accepted form of the grammar in `classify`'s docstring.
+_CLASSIFIED_FORMS = [
+    ("pytest -q", _TEST),
+    (".venv/bin/pytest -q", _TEST),
+    ("py.test", _TEST),
+    ("python -m pytest", _TEST),
+    ("python3 -m pytest", _TEST),
+    ("python3 -m pytest -q hooks/tests/test_lib.py", _TEST),
+    ("python3.11 -m pytest", _TEST),
+    (".venv/bin/python -m pytest", _TEST),
+    ("python3 -m unittest discover", _TEST),
+    ("rtk pytest -q", _TEST),
+    ("FOO=1 BAR=2 pytest", _TEST),
+    ("! pytest -q", _TEST),
+    ("env FOO=1 pytest", _TEST),
+    ("env -u FOO pytest", _TEST),
+    ("env -i FOO=1 -- pytest", _TEST),
+    ("/usr/bin/env pytest", _TEST),
+    ("time pytest", _TEST),
+    ("time -p pytest", _TEST),
+    ("timeout 600 pytest -q", _TEST),
+    ("timeout -k 5 600 pytest", _TEST),
+    ("timeout --preserve-status -s TERM 600 python3 -m pytest", _TEST),
+    ("uv run pytest", _TEST),
+    ("uv run --frozen --with x pytest", _TEST),
+    ("poetry run pytest", _TEST),
+    ("pipenv run pytest", _TEST),
+    ("npx jest", _TEST),
+    ("npx -y vitest run", _TEST),
+    ("npx --package jest jest", _TEST),
+    ("pnpm exec vitest", _TEST),
+    ("bun test", _TEST),
+    ("cargo test", _TEST),
+    ("cargo +nightly test", _TEST),
+    ("go test ./...", _TEST),
+    ("npm test", _TEST),
+    ("npm run test:unit", _TEST),
+    ("pnpm test", _TEST),
+    ("pnpm run test", _TEST),
+    ("pnpm test:unit", _TEST),
+    ("yarn test", _TEST),
+    ("yarn run test", _TEST),
+    ("bun run test", _TEST),
+    ("make test", _TEST),
+    ("make -C sub -j4 test", _TEST),
+    ("make -f Other.mk -s -k -j test", _TEST),
+    ("rtk timeout 600 uv run pytest", _TEST),
+    ("ruff check .", _LINT),
+    ("rtk ruff check .", _LINT),
+    ("ruff check /abs/repo/hooks/tests/test_x.py", _LINT),
+    ("uv run ruff check", _LINT),
+    ("python3 -m mypy src", _LINT),
+    ("python3 -m ruff check .", _LINT),
+    ("npx tsc --noEmit", _LINT),
+    ("npx eslint .", _LINT),
+    ("./node_modules/.bin/eslint .", _LINT),
+    ("pyright", _LINT),
+    ("pylint src", _LINT),
+    ("flake8", _LINT),
+    ("mypy src", _LINT),
+    ("shellcheck a.sh", _LINT),
+    ("cargo clippy", _LINT),
+    ("go vet ./...", _LINT),
+    ("golangci-lint run", _LINT),
+    ("npm run lint", _LINT),
+    ("npm run typecheck", _LINT),
+    ("yarn lint", _LINT),
+    ("pnpm lint", _LINT),
+    ("make lint", _LINT),
+    ("bash -n a.sh", _LINT),
+    ("pytest hooks/tests/test_lint_warning_enforcer.py", _TEST),
+    ("make check", _BOTH),
+    ("npm run check", _BOTH),
+    ("ruff check . && pytest -q", _BOTH),
+    ("cd /repo && echo hi && cargo test --workspace && cargo clippy --workspace", _BOTH),
+    ("ruff check .&&pytest -q", _BOTH),
+    ("pytest -q 2>&1", _TEST),
+]
+
+_UNCLASSIFIED_FORMS = [
+    # a mention is not a run
+    "pytester",
+    "cat pytest.ini",
+    "grep -c pytest Makefile",
+    'git commit -m "run pytest"',
+    "echo pytest",
+    "echo 'ruff check . && pytest -q'",
+    "ls hooks/tests/test_lib.py",
+    "",
+    # a wrapper followed by a flag that is not in its row
+    "python3 -X dev -m pytest",
+    "uv run --unknown-flag pytest",
+    "rtk -v pytest",
+    "timeout --kill-after=5 600 pytest",
+    "npx --quiet jest",
+    "env -S pytest",
+    "time -v pytest",
+    # a wrapper with nothing behind it
+    "timeout 600",
+    "uv run",
+    "python3 -m",
+    "env",
+    # runners outside the grammar
+    "tox",
+    "nox",
+    "hatch run test",
+    "./scripts/run-tests.sh",
+    "bazel test //...",
+    "dotnet test",
+    # the right tool, the wrong subcommand
+    "ruff format .",
+    "ruff",
+    "cargo build",
+    "go build ./...",
+    "bun install",
+    "npm install",
+    "npm run build",
+    "make build",
+    "make",
+    "make -j 4 test",
+    "make --unknown test",
+    "bash a.sh",
+    "unittest",
+    "uv pytest",
+    # flags that make the tool exit 0 without verifying
+    "pytest --collect-only",
+    "pytest --co -q",
+    "pytest --setup-plan",
+    "pytest --fixtures",
+    "pytest --help",
+    "pytest -h",
+    "pytest --version",
+    "ruff check --exit-zero",
+    "ruff check --show-files",
+    "ruff check -V",
+    "cargo test --no-run",
+    "npm run test --if-present",
+    "npx jest --passWithNoTests",
+    "npx jest --listTests",
+    "go test -h",
+    # the runner is not the head of an `&&` segment
+    "echo hi; pytest -q",
+    "true || pytest -q",
+    "echo $(pytest -q)",
+    "x=$(pytest -q)",
+    "( pytest -q )",
+    "if pytest -q; then echo ok; fi",
+    # tokenisation failed
+    "pytest -q 'unbalanced",
+]
+
+
+@pytest.fixture(scope="module")
+def guard_module():
+    return _load_hook_module()
+
+
+class TestClassifyVerificationCommand:
+    @pytest.mark.parametrize("command,expected", _CLASSIFIED_FORMS)
+    def test_accepted_form(self, guard_module, command, expected):
+        assert guard_module.classify(command) == expected
+
+    @pytest.mark.parametrize("command", _UNCLASSIFIED_FORMS)
+    def test_form_that_is_not_a_verification(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+    @pytest.mark.parametrize("command", [None, 7, ["pytest"]])
+    def test_non_string_command_is_not_a_verification(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+    @pytest.mark.parametrize("command,expected", [
+        ("pytest -q", True),
+        ("ruff check .", True),
+        ("grep -c pytest Makefile", False),
+        ("ruff format .", False),
+    ])
+    def test_is_verification_follows_classify(self, guard_module, command, expected):
+        assert guard_module.is_verification(command) is expected
+
+    def test_one_runner_in_an_and_chain_is_enough(self, guard_module):
+        assert guard_module.classify("pytest --collect-only && ruff check .") == _LINT
+
+
+class TestOnlyRunnerCommandsAreRecorded:
+    """What the PreToolUse recorder writes to the state file."""
+
+    def _recorded(self, session_id: str) -> list[str]:
+        session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
+        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
+        if not state_file.exists():
+            return []
+        return [entry["command"] for entry in json.loads(state_file.read_text())["verifications"]]
+
+    @pytest.mark.parametrize("command", [
+        "grep -c pytest Makefile",
+        "cat pytest.ini",
+        "ruff format .",
+        "pytest --collect-only",
+    ])
+    def test_a_mention_of_a_runner_writes_no_entry(self, command, run_hook, make_event, tmp_state_dir):
+        # Act
+        result = run_hook("git-safety-guard.py", make_event("Bash", command=command))
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert self._recorded(tmp_state_dir) == []
+
+    @pytest.mark.parametrize("command", ["rtk pytest -q", "pytest -q", "ruff check ."])
+    def test_a_real_runner_writes_one_entry(self, command, run_hook, make_event, tmp_state_dir):
+        # Act
+        result = run_hook("git-safety-guard.py", make_event("Bash", command=command))
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert self._recorded(tmp_state_dir) == [command]

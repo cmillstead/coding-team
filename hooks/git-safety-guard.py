@@ -48,29 +48,6 @@ STALE_SECONDS = 7200  # 2 hours
 RECENCY_WINDOW_SECONDS = 1800  # 30 minutes — the pre-completion checklist's recency bound
 MAX_VERIFICATIONS = 500  # safety backstop only; the window prune above is the real bound
 
-VERIFICATION_PATTERNS = [
-    r'\bnpm\s+test\b',
-    r'\bnpm\s+run\s+test\b',
-    r'\bnpx\s+jest\b',
-    r'\bnpx\s+vitest\b',
-    r'\bnpx\s+pytest\b',
-    r'\bpytest\b',
-    r'\bcargo\s+test\b',
-    r'\bgo\s+test\b',
-    r'\bnpm\s+run\s+lint\b',
-    r'\bnpx\s+eslint\b',
-    r'\bnpx\s+tsc\s+--noEmit\b',
-    r'\btsc\s+--noEmit\b',
-    r'\bmypy\b',
-    r'\bruff\s+check\b',
-    r'\bcargo\s+clippy\b',
-    r'\bmake\s+test\b',
-    r'\bmake\s+lint\b',
-    r'\bmake\s+check\b',
-    r'\bbash\s+-n\b',
-    r'\bshellcheck\b',
-]
-
 COMMIT_PREFIXES = ["feat:", "fix:", "test:", "docs:", "refactor:", "chore:"]
 
 EXTRA_COMMIT_PREFIX_RE_ENV = "GIT_SAFETY_EXTRA_COMMIT_PREFIX_RE"
@@ -378,8 +355,258 @@ def is_secret_file(filepath: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Verification classifier: which test / lint runner a command runs
+# ---------------------------------------------------------------------------
+_TEST_KIND = "test"
+_LINT_KIND = "lint"
+
+_SEGMENT_SEPARATOR = "&&"
+_NEGATION = "!"
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_]\w*=")
+_PYTHON_RE = re.compile(r"^python[0-9.]*$")
+_TIMEOUT_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+_MAKE_JOBS_RE = re.compile(r"^-j\d+$")
+
+# wrapper basename -> (word that must follow it or None, flags skipped, flags
+# skipped together with their value). Any other flag after the wrapper leaves
+# the segment unclassified.
+_VERIFICATION_WRAPPERS: dict[str, tuple[str | None, frozenset[str], frozenset[str]]] = {
+    "rtk": (None, frozenset(), frozenset()),
+    "time": (None, frozenset({"-p"}), frozenset()),
+    "env": (None, frozenset({"-i", "--"}), frozenset({"-u"})),
+    "timeout": (
+        None,
+        frozenset({"--preserve-status", "--foreground", "-v"}),
+        frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    ),
+    "uv": (
+        "run",
+        frozenset({"--frozen", "--locked", "--no-sync", "--isolated", "--all-extras",
+                   "--dev", "--no-dev", "-q", "--"}),
+        frozenset({"--with", "--python", "-p", "--project", "--directory", "--group",
+                   "--extra"}),
+    ),
+    "poetry": ("run", frozenset(), frozenset()),
+    "pipenv": ("run", frozenset(), frozenset()),
+    "pnpm": ("exec", frozenset(), frozenset()),
+    "npx": (
+        None,
+        frozenset({"-y", "--yes", "--no-install", "--"}),
+        frozenset({"-p", "--package"}),
+    ),
+}
+
+_TEST_HEADS = frozenset({"pytest", "py.test", "jest", "vitest"})
+_LINT_HEADS = frozenset({
+    "eslint", "tsc", "mypy", "pyright", "pylint", "flake8", "shellcheck", "golangci-lint",
+})
+# head basename -> {the word after it: kind}
+_SUBCOMMAND_HEADS: dict[str, dict[str, str]] = {
+    "ruff": {"check": _LINT_KIND},
+    "bun": {"test": _TEST_KIND},
+    "cargo": {"test": _TEST_KIND, "clippy": _LINT_KIND},
+    "go": {"test": _TEST_KIND, "vet": _LINT_KIND},
+    "bash": {"-n": _LINT_KIND},  # a syntax check: lint, never a test run
+}
+_BOTH_KINDS = frozenset({_TEST_KIND, _LINT_KIND})
+# prefix of a package script name or exact `make` target -> kinds
+_SCRIPT_PREFIX_KINDS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("test", frozenset({_TEST_KIND})),
+    ("lint", frozenset({_LINT_KIND})),
+    ("typecheck", frozenset({_LINT_KIND})),
+    ("check", _BOTH_KINDS),
+)
+_MAKE_TARGET_KINDS: dict[str, frozenset[str]] = {
+    "test": frozenset({_TEST_KIND}),
+    "lint": frozenset({_LINT_KIND}),
+    "check": _BOTH_KINDS,
+}
+_MAKE_VALUE_FLAGS = frozenset({"-C", "-f"})
+_MAKE_FLAGS = frozenset({"-s", "-k", "-j"})
+# script runners: the words after which a script name is read (None: directly)
+_SCRIPT_RUNNERS: dict[str, tuple[str | None, ...]] = {
+    "npm": ("run",),
+    "pnpm": ("run", None),
+    "yarn": ("run", None),
+    "bun": ("run",),
+}
+_NPM_TEST_RUNNERS = frozenset({"npm", "pnpm", "yarn"})
+
+# Flags that make a runner exit 0 without verifying anything.
+_NON_VERIFYING_FLAGS = frozenset({
+    "--collect-only", "--co", "--setup-plan", "--setup-only", "--fixtures", "--markers",
+    "--exit-zero", "--show-files", "--show-settings", "--no-run", "--if-present",
+    "--passWithNoTests", "--listTests", "--list", "--dry-run", "--help", "-h",
+    "--version", "-V",
+})
+
+
+def _basename(token: str) -> str:
+    return token.rsplit("/", 1)[-1]
+
+
+def _strip_wrapper(name: str, tokens: list[str]) -> list[str] | None:
+    """The tokens behind the wrapper *name* that leads *tokens*; None when it is no wrapper.
+
+    A flag that is not in the wrapper's row is left in front of the result, so
+    it becomes the head and the segment classifies as nothing.
+    """
+    wrapper = _VERIFICATION_WRAPPERS.get(name)
+    if wrapper is None:
+        return None
+    subcommand, flags, value_flags = wrapper
+    index = 1
+    if subcommand is not None:
+        if tokens[1:2] != [subcommand]:
+            return None
+        index = 2
+    while index < len(tokens):
+        token = tokens[index]
+        if token in flags or (name == "env" and _ASSIGNMENT_RE.match(token)):
+            index += 1
+        elif token in value_flags:
+            index += 2
+        else:
+            break
+    if name == "timeout":
+        if index >= len(tokens) or not _TIMEOUT_DURATION_RE.match(tokens[index]):
+            return []
+        index += 1
+    return tokens[index:]
+
+
+def _strip_prefixes(segment: list[str]) -> tuple[list[str], bool]:
+    """Strip `!`, `NAME=value` and wrappers off the front of *segment*.
+
+    Returns ``(tokens starting at the head, the head is a module run by
+    `python -m`)``. `python -m` ends the stripping: the module must follow it
+    directly.
+    """
+    rest = segment
+    while rest:
+        first = rest[0]
+        if first == _NEGATION or _ASSIGNMENT_RE.match(first):
+            rest = rest[1:]
+            continue
+        name = _basename(first)
+        if _PYTHON_RE.match(name) and rest[1:2] == ["-m"]:
+            return rest[2:], True
+        stripped = _strip_wrapper(name, rest)
+        if stripped is None:
+            break
+        rest = stripped
+    return rest, False
+
+
+def _script_kinds(script: str | None) -> frozenset[str]:
+    if script is None:
+        return frozenset()
+    for prefix, kinds in _SCRIPT_PREFIX_KINDS:
+        if script.startswith(prefix):
+            return kinds
+    return frozenset()
+
+
+def _make_kinds(arguments: list[str]) -> frozenset[str]:
+    """Kinds of the first `make` target, after the flags the grammar skips."""
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        if token in _MAKE_VALUE_FLAGS:
+            index += 2
+        elif token in _MAKE_FLAGS or _MAKE_JOBS_RE.match(token):
+            index += 1
+        else:
+            break
+    if index >= len(arguments):
+        return frozenset()
+    return _MAKE_TARGET_KINDS.get(arguments[index], frozenset())
+
+
+def _package_script_kinds(name: str, arguments: list[str]) -> frozenset[str]:
+    """Kinds of `npm test` / `<runner> run <script>` / `pnpm <script>` and the like."""
+    first = arguments[0] if arguments else None
+    if name in _NPM_TEST_RUNNERS and first == "test":
+        return frozenset({_TEST_KIND})
+    for lead in _SCRIPT_RUNNERS[name]:
+        if lead is None:
+            return _script_kinds(first)
+        if first == lead:
+            return _script_kinds(arguments[1] if len(arguments) > 1 else None)
+    return frozenset()
+
+
+def _head_kinds(tokens: list[str], is_python_module: bool) -> frozenset[str]:
+    """Kinds of the runner at the front of *tokens* (prefixes already stripped)."""
+    if not tokens:
+        return frozenset()
+    name = _basename(tokens[0])
+    arguments = tokens[1:]
+    if name == "unittest":
+        return frozenset({_TEST_KIND}) if is_python_module else frozenset()
+    if name in _TEST_HEADS:
+        return frozenset({_TEST_KIND})
+    if name in _LINT_HEADS:
+        return frozenset({_LINT_KIND})
+    if name == "cargo" and arguments and arguments[0].startswith("+"):
+        arguments = arguments[1:]
+    if name in _SUBCOMMAND_HEADS and arguments:
+        kind = _SUBCOMMAND_HEADS[name].get(arguments[0])
+        if kind is not None:
+            return frozenset({kind})
+    if name in _SCRIPT_RUNNERS:
+        return _package_script_kinds(name, arguments)
+    if name == "make":
+        return _make_kinds(arguments)
+    return frozenset()
+
+
+def _segment_kinds(segment: list[str]) -> frozenset[str]:
+    if any(token in _NON_VERIFYING_FLAGS for token in segment):
+        return frozenset()
+    head_tokens, is_python_module = _strip_prefixes(segment)
+    return _head_kinds(head_tokens, is_python_module)
+
+
+def classify(command: str) -> set[str]:
+    """Which kinds of verification *command* runs: a subset of {"test", "lint"}.
+
+    The command is tokenised by `git.tokenize_checked` (a command it cannot
+    parse classifies as nothing) and split into segments at each unquoted
+    `&&`. Only `&&` splits: a runner behind `;`, `|`, `||`, a newline, or
+    inside `( ... )`, `$( ... )` or an `if` is not the head of a segment and
+    is not counted. Each segment is read from its head:
+
+    1. Prefixes are stripped until none is left: `!`, `NAME=value`, and the
+       wrappers in `_VERIFICATION_WRAPPERS` (`rtk`, `time`, `env`, `timeout
+       DURATION`, `uv run`, `poetry run`, `pipenv run`, `pnpm exec`, `npx`,
+       and `python[N] -m`, recognised by basename) with only the flags listed
+       there. Any other flag after a wrapper: not classified.
+    2. The head is the basename of the first token left, plus the next token
+       where the tables say so (`ruff check`, `cargo test`, `go vet`,
+       `bash -n`, `npm run <script>`, `make <target>`). Whole tokens only.
+    3. A segment holding one of `_NON_VERIFYING_FLAGS` (`--collect-only`,
+       `--exit-zero`, `--help`, ...) does not count.
+
+    The result is the union over the segments. Never raises.
+    """
+    tokens, parsed = git.tokenize_checked(command)
+    if not parsed:
+        return set()
+    kinds: set[str] = set()
+    segment: list[str] = []
+    for token in [*tokens, _SEGMENT_SEPARATOR]:
+        if token == _SEGMENT_SEPARATOR:
+            kinds |= _segment_kinds(segment)
+            segment = []
+        else:
+            segment.append(token)
+    return kinds
+
+
 def is_verification(command: str) -> bool:
-    return any(re.search(p, command) for p in VERIFICATION_PATTERNS)
+    return bool(classify(command))
 
 
 def is_commit_or_push(command: str) -> bool:

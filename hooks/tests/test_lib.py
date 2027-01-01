@@ -2802,3 +2802,183 @@ class TestBackgroundOperatorOrder:
         assert _git_lib(
             f"git.switches_to_protected_branch_before_gated_operation({command!r})"
         ) is expected
+
+
+# ---------------------------------------------------------------------------
+# update_state: read-modify-write under an exclusive lock (plan Task 16)
+# ---------------------------------------------------------------------------
+
+def _update_state_in_child(path: Path, mutate_body: str, *, default: str = "{}",
+                           lock_timeout: float = 2.0) -> subprocess.CompletedProcess:
+    """Call the real `state.update_state` in a child process; it prints the return value.
+
+    *mutate_body* is the body of `mutate(state)`, one statement per line.
+    """
+    body = "\n".join(f"    {line}" for line in mutate_body.splitlines())
+    return run_python(
+        "import json\n"
+        "from pathlib import Path\n"
+        "from _lib import state as state_lib\n"
+        "def mutate(state):\n"
+        f"{body}\n"
+        f"written = state_lib.update_state(Path({str(path)!r}), {default}, mutate, "
+        f"lock_timeout={lock_timeout!r})\n"
+        "print(json.dumps(written))\n"
+    )
+
+
+def _failure_lines(path: Path) -> list[str]:
+    failed = path.with_name(path.name + ".write-failed")
+    return failed.read_text().splitlines() if failed.exists() else []
+
+
+class TestUpdateStateWithTheLockHeld:
+    """U1: a writer that cannot take the lock leaves the state file alone."""
+
+    @pytest.mark.parametrize("existing", [None, '{"items": ["kept"]}'])
+    def test_lock_held_elsewhere_means_no_write_and_one_failure_line(self, tmp_path, existing):
+        import fcntl
+
+        # Arrange
+        path = tmp_path / "state.json"
+        if existing is not None:
+            path.write_text(existing)
+        lock_path = path.with_name(path.name + ".lock")
+        with lock_path.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            # Act
+            blocked = _update_state_in_child(
+                path, "state['items'] = ['overwritten']", lock_timeout=0.3,
+            )
+            # Assert
+            assert blocked.returncode == 0, blocked.stderr
+            assert json.loads(blocked.stdout) is False
+            if existing is None:
+                assert not path.exists()
+            else:
+                assert path.read_text() == existing
+            lines = _failure_lines(path)
+            assert len(lines) == 1, lines
+            assert float(lines[0]) > 0
+            fcntl.flock(held, fcntl.LOCK_UN)
+
+        # Act: the lock is free again
+        written = _update_state_in_child(path, "state['items'] = ['written']")
+        # Assert
+        assert written.returncode == 0, written.stderr
+        assert json.loads(written.stdout) is True
+        assert json.loads(path.read_text()) == {"items": ["written"]}
+        assert len(_failure_lines(path)) == 1
+
+
+class TestUpdateStateUnderRealConcurrency:
+    """U2: 20 processes appending at once lose nothing."""
+
+    def test_twenty_concurrent_writers_all_land(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        code = (
+            f"import sys; sys.path.insert(0, {str(HOOKS_DIR)!r})\n"
+            "from pathlib import Path\n"
+            "from _lib import state as state_lib\n"
+            "item = sys.argv[1]\n"
+            "def mutate(state):\n"
+            "    state.setdefault('items', []).append(item)\n"
+            f"written = state_lib.update_state(Path({str(path)!r}), {{}}, mutate, lock_timeout=30.0)\n"
+            "sys.exit(0 if written else 1)\n"
+        )
+        # Act
+        writers = [
+            subprocess.Popen(["python3", "-c", code, f"item-{number}"])
+            for number in range(20)
+        ]
+        exit_codes = [writer.wait(timeout=60) for writer in writers]
+        # Assert
+        assert exit_codes == [0] * 20
+        items = json.loads(path.read_text())["items"]
+        assert sorted(items) == sorted(f"item-{number}" for number in range(20))
+        assert _failure_lines(path) == []
+        leftovers = sorted(
+            entry.name for entry in tmp_path.iterdir()
+            if entry.name not in {"state.json", "state.json.lock"}
+        )
+        assert leftovers == [], f"temp files left behind: {leftovers}"
+
+
+class TestUpdateStateNeverRaises:
+    """U3: every failure is a False return, never an exception."""
+
+    def test_unwritable_directory(self, tmp_path):
+        # Arrange
+        locked_dir = tmp_path / "locked"
+        locked_dir.mkdir()
+        path = locked_dir / "state.json"
+        locked_dir.chmod(0o555)
+        try:
+            # Act
+            result = _update_state_in_child(path, "state['x'] = 1", lock_timeout=0.2)
+        finally:
+            locked_dir.chmod(0o755)
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is False
+        assert list(locked_dir.iterdir()) == []
+
+    def test_missing_directory(self, tmp_path):
+        # Arrange
+        path = tmp_path / "absent" / "state.json"
+        # Act
+        result = _update_state_in_child(path, "state['x'] = 1", lock_timeout=0.2)
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is False
+        assert not path.parent.exists()
+
+    @pytest.mark.parametrize("corrupt", ["not valid json {{{", "[1, 2]", ""])
+    def test_corrupt_file_is_treated_as_the_default(self, tmp_path, corrupt):
+        # Arrange
+        path = tmp_path / "state.json"
+        path.write_text(corrupt)
+        # Act
+        result = _update_state_in_child(
+            path, "state['items'].append('new')", default="{'items': ['from-default']}",
+        )
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is True
+        assert json.loads(path.read_text()) == {"items": ["from-default", "new"]}
+        assert _failure_lines(path) == []
+
+    def test_mutate_that_raises_writes_nothing(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        original = '{"items": ["kept"]}'
+        path.write_text(original)
+        # Act
+        result = _update_state_in_child(
+            path, "state['items'].append('half-done')\nraise RuntimeError('boom')",
+        )
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) is False
+        assert path.read_text() == original
+        assert len(_failure_lines(path)) == 1
+
+    def test_the_default_passed_in_is_not_changed(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        # Act
+        result = run_python(
+            "import json\n"
+            "from pathlib import Path\n"
+            "from _lib import state as state_lib\n"
+            "default = {'items': []}\n"
+            "def mutate(state):\n"
+            "    state['items'].append('one')\n"
+            f"state_lib.update_state(Path({str(path)!r}), default, mutate)\n"
+            "print(json.dumps(default))\n"
+        )
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {"items": []}
+        assert json.loads(path.read_text()) == {"items": ["one"]}

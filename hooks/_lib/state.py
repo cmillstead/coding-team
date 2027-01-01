@@ -1,9 +1,13 @@
 """Session state management utilities for Claude Code hooks."""
 
+import copy
+import fcntl
 import hashlib
 import json
 import os
+import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -41,6 +45,106 @@ def save_state(path: Path, state: dict) -> None:
         path.write_text(json.dumps(state))
     except OSError:
         pass
+
+
+LOCK_RETRY_SECONDS = 0.05
+
+
+def _sibling(path: Path, suffix: str) -> Path:
+    """The file next to *path* named `<path><suffix>`."""
+    return path.with_name(path.name + suffix)
+
+
+def _take_lock(lock_fd: int, lock_timeout: float) -> bool:
+    """Take an exclusive flock on *lock_fd*, retrying until *lock_timeout* seconds passed."""
+    deadline = time.monotonic() + lock_timeout
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(LOCK_RETRY_SECONDS)
+
+
+def _load_for_update(path: Path, default: dict) -> dict:
+    """The dict stored at *path*; a copy of *default* when it is missing or not a JSON dict.
+
+    A file that exists but cannot be read raises OSError: its content is
+    unknown, so the caller must not replace it.
+    """
+    try:
+        loaded = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):  # ValueError: bad JSON or bad UTF-8
+        return copy.deepcopy(default)
+    return loaded if isinstance(loaded, dict) else copy.deepcopy(default)
+
+
+def _replace_atomically(path: Path, state: dict) -> None:
+    """Write *state* to a temp file beside *path*, then rename it over *path*."""
+    payload = json.dumps(state)
+    temp_fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(temp_fd, "w") as handle:
+            handle.write(payload)
+        os.replace(temp_name, path)
+    except BaseException:
+        # Not swallowed: the temp file is removed and the error goes on up.
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass  # already renamed or already gone; the original error matters
+        raise
+
+
+def _record_write_failure(path: Path) -> None:
+    """Append the current time to `<path>.write-failed`; best effort."""
+    try:
+        with _sibling(path, ".write-failed").open("a") as handle:
+            handle.write(f"{time.time()}\n")
+    except OSError:
+        pass  # nowhere left to record it; update_state still returns False
+
+
+def _update_under_lock(path: Path, default: dict, mutate: Callable[[dict], None],
+                       lock_timeout: float) -> bool:
+    lock_fd = os.open(_sibling(path, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if not _take_lock(lock_fd, lock_timeout):
+            return False
+        state = _load_for_update(path, default)
+        mutate(state)
+        _replace_atomically(path, state)
+        return True
+    finally:
+        os.close(lock_fd)  # closing the descriptor releases the flock
+
+
+def update_state(path: Path, default: dict, mutate: Callable[[dict], None],
+                 *, lock_timeout: float = 2.0) -> bool:
+    """Read-modify-write under an exclusive lock. True if the new state was written.
+
+    The lock is an flock on `<path>.lock`, retried every 50 ms for up to
+    *lock_timeout* seconds. With the lock held: load *path* (a copy of
+    *default* when it is missing or corrupt), call ``mutate(state)``, write a
+    temp file in the same directory and rename it over *path*.
+
+    When the lock is not taken, or anything fails on the way (an OSError, a
+    *mutate* that raises, a state that is not JSON-serialisable), *path* is
+    left exactly as it was: an unlocked write could put an older snapshot over
+    a newer one. One line holding ``time.time()`` is appended to
+    `<path>.write-failed` and False is returned.
+
+    Never raises.
+    """
+    try:
+        if _update_under_lock(path, default, mutate, lock_timeout):
+            return True
+    except Exception:  # noqa: BLE001 — *mutate* is the caller's code and may raise anything; the failure is recorded below.
+        pass
+    _record_write_failure(path)
+    return False
 
 
 def is_stale(state: dict, max_age: int = 7200) -> bool:
