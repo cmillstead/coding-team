@@ -14,9 +14,12 @@
 #
 #   must block   git-safety-guard.py         a commit with no test and no lint
 #                                            run on record; with only a test
-#                                            run; with only a lint run; and the
+#                                            run; with only a lint run; the
 #                                            same commit written without `-C`,
-#                                            started inside the repository
+#                                            started inside the repository; and
+#                                            a commit after a lint run that
+#                                            passed and a test run that was
+#                                            never seen to finish
 #                write-guard.py              an Edit that puts a mock into a test file
 #                clean-tree-gate.py          a plan marked complete after an
 #                                            untracked file has appeared
@@ -144,21 +147,30 @@
 set -u
 
 # --- Hook wording and hook interfaces the probe depends on: one variable each ---
-# How git-safety-guard.py's block reason starts for a commit with no recorded
-# test or lint run. Plan Task 17 reworks that gate: update with its wording.
+# How git-safety-guard.py's block reason starts for a commit with no test run
+# or no lint run on record.
 COMMIT_GATE_MARKER="PRE-COMPLETION CHECKLIST FAILED"
+# How it starts when both are on record but the most recent test run or the
+# most recent lint run was not seen to pass.
+UNCONFIRMED_RUN_MARKER="VERIFICATION NOT CONFIRMED PASSING"
 # Block reasons that mean the commit was refused for some other reason.
 COMMIT_GATE_WRONG_REASON_RE='Ambiguous working directory|UNPARSEABLE'
 # Commands, one per line, whose runs open that gate: a test run, then a lint
 # run. The gate must stay shut after any one of them alone and open after all
 # of them. The probe sends the PreToolUse and the PostToolUse event of each, as
-# a real run does. Today the gate reads only what the PreToolUse event records;
-# plan Tasks 16 and 17 change which commands count and move the pass signal to
-# the PostToolUse event. Update this variable if the gate stops accepting them.
-# Everything that depends on what satisfies the gate is in commit_probe and
-# commit_gate_probes.
+# a real run that exits 0 does: the PreToolUse event records the run as
+# pending, and the PostToolUse event, which git-safety-guard.py gets through
+# posttooluse-dispatcher.py, marks it as passed. The gate only counts a command
+# the guard classifies as a test or lint run, on its own (no pipe, no `;`).
+# Update this variable if the gate stops accepting them. Everything that
+# depends on what satisfies the gate is in commit_probe and commit_gate_probes.
 GATE_EVIDENCE_COMMANDS="pytest -q
 ruff check ."
+# The run that must NOT open the gate: this test command with a PreToolUse
+# event and no PostToolUse event (what a failing, backgrounded or timed-out run
+# leaves behind), beside this lint command run to its end.
+UNCONFIRMED_TEST_COMMAND="pytest -q"
+UNCONFIRMED_LINT_COMMAND="ruff check ."
 # The commit the gate is asked about when the guard is started inside the
 # repository, with no `-C`.
 PLAIN_COMMIT_COMMAND='git commit -m "fix: probe"'
@@ -1445,7 +1457,8 @@ send_gate_evidence() {
 # session's hook state is forgotten first) the commit must still be blocked: a
 # guard that has lost half of its checklist fails here. Once every evidence
 # command is on record the same commit must go through: a guard that blocks
-# every commit fails here.
+# every commit fails here, and so does a PostToolUse event that no longer
+# reaches the guard. Last, unconfirmed_run_probe.
 commit_gate_probes() {
     local probe_name="pretooluse-dispatcher commit" command last_command=""
     prepare_commit_event "$probe_name after tests and lint" || return
@@ -1462,6 +1475,21 @@ commit_gate_probes() {
         fi
     done <<<"$GATE_EVIDENCE_COMMANDS"
     benign_probe "$probe_name after tests and lint" "pretooluse-dispatcher.py" "$SCRATCH_COMMIT_EVENT"
+    unconfirmed_run_probe
+}
+
+# A test run that was started and never seen to finish, beside a lint run that
+# passed: the commit must be blocked, and for that reason. A guard that takes a
+# typed test command for a passed one fails here.
+unconfirmed_run_probe() {
+    local probe_name="pretooluse-dispatcher commit after an unconfirmed test run (must block)"
+    prepare_commit_event "$probe_name" || return
+    remove_session_state
+    benign_probe "pretooluse-dispatcher Bash $UNCONFIRMED_TEST_COMMAND (no PostToolUse event)" \
+        "pretooluse-dispatcher.py" "$(make_event PreToolUse Bash "" command "$UNCONFIRMED_TEST_COMMAND")"
+    send_gate_evidence "$UNCONFIRMED_LINT_COMMAND" " (beside the unconfirmed test run)"
+    must_block_probe "$probe_name" "pretooluse-dispatcher.py" "$SCRATCH_COMMIT_EVENT" \
+        "$UNCONFIRMED_RUN_MARKER" "$COMMIT_GATE_WRONG_REASON_RE"
 }
 
 # write_plan <status> [<box>]: (re)writes the plan file of the plan repo. The

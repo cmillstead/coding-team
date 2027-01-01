@@ -2905,6 +2905,73 @@ class TestUpdateStateUnderRealConcurrency:
         assert leftovers == [], f"temp files left behind: {leftovers}"
 
 
+_WRITE_FAILED_LIMIT_BYTES = 64 * 1024
+
+
+class TestWriteFailureFileStaysSmall:
+    """U4 (plan Task 17): a successful update cuts a failure file that has grown
+    past 64 kB down to its last line."""
+
+    @staticmethod
+    def _failed(path: Path) -> Path:
+        return path.with_name(path.name + ".write-failed")
+
+    @staticmethod
+    def _failure_lines_over_the_limit() -> list[str]:
+        lines = [f"{1_700_000_000 + number}.25" for number in range(6000)]
+        assert len("\n".join(lines)) > _WRITE_FAILED_LIMIT_BYTES
+        return lines
+
+    def test_large_failure_file_is_cut_to_its_last_line(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        lines = self._failure_lines_over_the_limit()
+        self._failed(path).write_text("\n".join(lines) + "\n")
+        # Act
+        written = _update_state_in_child(path, "state['x'] = 1")
+        # Assert
+        assert json.loads(written.stdout) is True
+        assert self._failed(path).read_text() == lines[-1] + "\n"
+
+    def test_failure_file_at_the_limit_is_left_alone(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        content = ("1700000000.25\n" * 6000)[:_WRITE_FAILED_LIMIT_BYTES]
+        self._failed(path).write_text(content)
+        assert self._failed(path).stat().st_size == _WRITE_FAILED_LIMIT_BYTES
+        # Act
+        written = _update_state_in_child(path, "state['x'] = 1")
+        # Assert
+        assert json.loads(written.stdout) is True
+        assert self._failed(path).read_text() == content
+
+    def test_failed_update_appends_and_does_not_cut(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        lines = self._failure_lines_over_the_limit()
+        self._failed(path).write_text("\n".join(lines) + "\n")
+        # Act
+        result = _update_state_in_child(path, "raise RuntimeError('boom')")
+        # Assert
+        assert json.loads(result.stdout) is False
+        after = self._failed(path).read_text().splitlines()
+        assert after[:-1] == lines
+        assert float(after[-1]) > float(lines[-1])
+
+    def test_symlinked_failure_file_is_not_cut_through_the_link(self, tmp_path):
+        # Arrange
+        path = tmp_path / "state.json"
+        target = tmp_path / "elsewhere.txt"
+        content = "\n".join(self._failure_lines_over_the_limit()) + "\n"
+        target.write_text(content)
+        self._failed(path).symlink_to(target)
+        # Act
+        written = _update_state_in_child(path, "state['x'] = 1")
+        # Assert
+        assert json.loads(written.stdout) is True
+        assert target.read_text() == content
+
+
 class TestUpdateStateNeverRaises:
     """U3: every failure is a False return, never an exception."""
 

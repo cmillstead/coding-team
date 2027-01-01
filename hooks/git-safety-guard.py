@@ -10,13 +10,16 @@ PreToolUse on Bash:
   2. Branch and push checks — block commit/merge/rebase/push and a non
      fast-forward pull on main/master, also when the same command switches to
      main first; block a push to main/master from any branch
-  3. Verification checklist — require test+lint PASSED before commit/push
-  Track verification commands for checklist state.
+  3. Verification checklist — block a commit/push unless the most recent
+     test run and the most recent lint run of the last 30 minutes were seen
+     to pass
+  Record each test or lint command as a pending run.
 
 PostToolUse on Bash:
-  Capture exit codes from verification commands (lint, test, typecheck).
-  Used by the PreToolUse commit gate to verify tests/lint actually PASSED,
-  not just that they were run.
+  Mark the run the PreToolUse event recorded as passed. Claude Code sends
+  this event only when the command exited 0, or when the call was
+  backgrounded or timed out, which the event says; a run whose exit status
+  the shell hides (a pipe, `;`, `&`) is never marked. Prints nothing.
 """
 
 import os
@@ -30,6 +33,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from _lib import event, git, state, output
@@ -438,7 +442,37 @@ _NON_VERIFYING_FLAGS = frozenset({
     "--exit-zero", "--show-files", "--show-settings", "--no-run", "--if-present",
     "--passWithNoTests", "--listTests", "--list", "--dry-run", "--help", "-h",
     "--version", "-V",
+    "--collectonly", "--fixtures-per-test", "--funcargs", "--print-config", "--env-info",
+    "--init", "--showConfig", "--listFilesOnly", "--install-types", "--just-print",
+    "--recon", "--question",
 })
+# The same, for flags that only mean it to ONE runner (`pytest -q`, `pytest -c
+# FILE` and `pytest -n 4` are ordinary runs). head basename -> flags, matched
+# anywhere behind the head, bare or as `flag=value`.
+_HEAD_NON_VERIFYING_FLAGS: dict[str, frozenset[str]] = {
+    "make": frozenset({"-n", "-q", "-i"}),
+    "go": frozenset({"-list", "-c"}),
+    "ruff": frozenset({"-e"}),
+    "bash": frozenset({"-c"}),
+}
+_PYTEST_HEADS = frozenset({"pytest", "py.test"})
+# Options handed to pytest from outside its visible command line: what they
+# hold is not judged, so a run that takes them is not counted.
+_PYTEST_ADDOPTS_ASSIGNMENT = "PYTEST_ADDOPTS="
+_PYTEST_ADDOPTS_OVERRIDES = ("addopts=", "-oaddopts=", "--override-ini=addopts=")
+
+
+def _runs_without_verifying(name: str, arguments: list[str]) -> bool:
+    """True when the runner *name* gets an argument that makes it exit 0 unverified."""
+    flags = _HEAD_NON_VERIFYING_FLAGS.get(name, frozenset())
+    if any(argument.split("=", 1)[0] in flags for argument in arguments):
+        return True
+    if name in _PYTEST_HEADS:
+        return any(argument.startswith(_PYTEST_ADDOPTS_OVERRIDES) for argument in arguments)
+    if name == "bash" and arguments[:1] == ["-n"]:
+        # `bash -n` with no file checks its stdin, which the scan does not see.
+        return all(argument.startswith("-") for argument in arguments[1:])
+    return False
 
 
 def _basename(token: str) -> str:
@@ -574,6 +608,8 @@ def _head_kinds(tokens: list[str], is_python_module: bool) -> frozenset[str]:
         return frozenset()
     name = _basename(tokens[0])
     arguments = tokens[1:]
+    if _runs_without_verifying(name, arguments):
+        return frozenset()
     if name == "unittest":
         return frozenset({_TEST_KIND}) if is_python_module else frozenset()
     if name in _TEST_HEADS:
@@ -600,6 +636,8 @@ def _segment_kinds(segment: list[str]) -> frozenset[str]:
     if position is None:
         return frozenset()
     head_index, is_python_module = position
+    if any(token.startswith(_PYTEST_ADDOPTS_ASSIGNMENT) for token in segment[:head_index]):
+        return frozenset()
     return _head_kinds(segment[head_index:], is_python_module)
 
 
@@ -622,7 +660,11 @@ def classify(command: str) -> set[str]:
        where the tables say so (`ruff check`, `cargo test`, `go vet`,
        `bash -n`, `npm run <script>`, `make <target>`). Whole tokens only.
     3. A segment holding one of `_NON_VERIFYING_FLAGS` (`--collect-only`,
-       `--exit-zero`, `--help`, ...) does not count.
+       `--exit-zero`, `--help`, ...) does not count. Nor does a runner given
+       one of its own such flags (`_HEAD_NON_VERIFYING_FLAGS`: `make -n`,
+       `go test -c`, `ruff check -e`, `bash -n -c`), `bash -n` with no file,
+       or a pytest run that takes options from outside its command line
+       (a `PYTEST_ADDOPTS=` assignment in front, `-o addopts=...`).
 
     The result is the union over the segments.
 
@@ -1277,58 +1319,348 @@ def _prune_verifications(verifications: list) -> list:
     OVER-blocking (a genuine pass could be dropped and a commit wrongly blocked),
     never toward under-blocking, so it is the safe direction."""
     now = time.time()
-    in_window = [v for v in verifications if now - v.get("time", 0) < RECENCY_WINDOW_SECONDS]
+    in_window = [
+        v for v in verifications
+        if isinstance(v, dict) and _is_finite_number(v.get("time"))
+        and now - v["time"] < RECENCY_WINDOW_SECONDS
+    ]
     return in_window[-MAX_VERIFICATIONS:]
 
 
-def _extract_exit_code(tool_result) -> int | None:
-    """Extract exit code from Bash tool_result."""
-    if isinstance(tool_result, dict):
-        # CC provides exit_code in structured result
-        if "exit_code" in tool_result:
-            return int(tool_result["exit_code"])
-        # Fallback: check stdout for common exit code patterns (not reliably parseable)
-        pass
-    elif isinstance(tool_result, str):
-        pass
-    else:
-        return None
-    # If the tool_result is from a failed command, CC typically wraps it
-    # in an error block — we can't reliably extract exit code from text
-    return None
+# ---------------------------------------------------------------------------
+# Verification state: which test and lint runs were seen to pass
+# ---------------------------------------------------------------------------
+# One entry per run: {"command", "time", "tool_use_id", "kinds", "status"}.
+# The PreToolUse event of the call appends it as pending. The PostToolUse event
+# of the same call turns it into passed: Claude Code sends that event only when
+# the command exited 0, or when the call was backgrounded or hit the Bash
+# timeout, and then the event says so (payloads:
+# docs/reports/2026-12-30-hook-contract-probe.md). So a run that failed, was
+# interrupted, or was never seen to finish simply stays pending.
+_VERIFICATION_STATE_PREFIX = "claude-verification"
+_STATUS_PENDING = "pending"
+_STATUS_PASSED = "passed"
+_STATUSES = frozenset({_STATUS_PENDING, _STATUS_PASSED})
+_WRITE_FAILED_SUFFIX = ".write-failed"
+_WRITE_FAILED_TAIL_BYTES = 4096
+
+# A `tool_response` key with one of these in its lower-cased name means the
+# call did not finish in the foreground (`backgroundTaskId`,
+# `backgroundOutputPath`, `timedOutAfterMs`). Matched by part of the name so a
+# later key of the same family also fails toward "not passed".
+_UNFINISHED_KEY_PARTS = ("background", "timedout", "timeout")
+# None of these is in today's success payload. They are refused so that a
+# later payload that reports a failure through PostToolUse cannot unlock a commit.
+_ERROR_FLAG_KEYS = ("is_error", "isError")
+_EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode")
+# The characters the shell operators `;`, `|`, `||`, `&`, `|&` are made of.
+_OPERATOR_CHARS = frozenset(";|&")
+
+_RUNS_THAT_COUNT = (
+    "Runs that count — tests: pytest, python -m pytest/unittest, jest, vitest, bun test, "
+    "cargo test, go test, npm/pnpm/yarn test, `npm run test*`, `make test`, `make check`. "
+    "Lint: ruff check, eslint, tsc, mypy, pyright, pylint, flake8, shellcheck, cargo clippy, "
+    "go vet, golangci-lint, `npm run lint*`/`typecheck*`, `make lint`, `make check`, `bash -n`. "
+    "Wrappers understood: rtk, env, time, timeout, uv run, poetry run, pipenv run, pnpm exec, "
+    "npx, python -m. The run must be its own command: no pipe, no `;`, not backgrounded, "
+    "not timed out."
+)
+_NOT_CONFIRMED_ADVICE = (
+    "It did not finish with exit status 0, or its exit status could not be observed "
+    "(piped, `;`-chained, backgrounded, timed out or interrupted).\n"
+    "Re-run it on its own as a plain command, with a timeout long enough for it to "
+    "finish (the Bash result already contains the output and the exit code), and "
+    "commit after it passes."
+)
+_STATE_WRITE_FAILED_MESSAGE = (
+    "VERIFICATION STATE WRITE FAILED\n\n"
+    "A test or lint result could not be recorded (state file locked or unwritable), "
+    "so the recorded results may be out of date.\n"
+    "Re-run the tests and the linter, each as its own command, then commit."
+)
 
 
-def _handle_post_tool_use(ev: dict) -> None:
-    """PostToolUse: capture exit codes from verification commands."""
-    command = event.get_command(ev)
-    if not command or not is_verification(command) or is_commit_or_push(command):
+def _is_finite_number(value) -> bool:
+    """True for an int or float that is a real number (not a bool, NaN or infinity)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return float("-inf") < value < float("inf")
+
+
+def _exit_status_observable(command) -> bool:
+    """True when the exit status of *command* is the exit status of the runner in it.
+
+    False when, outside quotes, the command has a pipe (`|`, `|&`, `||`), a
+    `;`, a newline, a background `&`, a `$( ... )` or a backtick, or a
+    segment that starts with `!`; and when it cannot be parsed. `&&` chains
+    and redirections (`> out.txt 2>&1`, `&> out.txt`) leave the status
+    observable: `git.and_segments` cuts at the first and drops the second.
+
+    Read from the scan's tokens, which have lost their quotes, so two shapes
+    are refused that the shell would run as one plain command: an argument
+    that is nothing but operator characters (`-k '|'`) and a quoted `$(` or
+    backtick. Both fail toward "not observable".
+    """
+    segments, parsed = git.and_segments(command)
+    if not parsed:
+        return False
+    has_token = False
+    for segment in segments:
+        if segment and segment[0] == _NEGATION:
+            return False
+        for token in segment:
+            has_token = True
+            if "$(" in token or "`" in token:
+                return False
+            if token and _OPERATOR_CHARS.issuperset(token):
+                return False
+    return has_token
+
+
+def _has_failure_marker(holder: dict) -> bool:
+    """True when *holder* (the event, or its `tool_response`) reports a failure."""
+    if any(holder.get(key) for key in _ERROR_FLAG_KEYS) or holder.get("error"):
+        return True
+    for key in _EXIT_CODE_KEYS:
+        if key in holder:
+            code = holder[key]
+            # A value that is not an int counts as non-zero.
+            if isinstance(code, bool) or not isinstance(code, int) or code != 0:
+                return True
+    return False
+
+
+def _post_event_shows_clean_finish(ev: dict) -> bool:
+    """True when the PostToolUse event *ev* is that of a call that ran in the
+    foreground to its end and reports no failure."""
+    tool_input = ev.get("tool_input")
+    response = ev.get("tool_response")
+    if not isinstance(tool_input, dict) or not isinstance(response, dict):
+        return False
+    if tool_input.get("run_in_background") or response.get("interrupted"):
+        return False
+    for key in response:
+        lowered = str(key).lower()
+        if any(part in lowered for part in _UNFINISHED_KEY_PARTS):
+            return False
+    return not (_has_failure_marker(ev) or _has_failure_marker(response))
+
+
+def _read_verification_state() -> dict:
+    """The session's verification state as stored; {} when it is missing,
+    unreadable or not a JSON object. Read without the lock: every writer
+    replaces the file by rename, so a reader sees one whole version."""
+    try:
+        loaded = state.load_state(state.get_state_file(_VERIFICATION_STATE_PREFIX), {})
+    except ValueError:  # bytes that are not UTF-8
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _state_is_stale(st: dict) -> bool:
+    """True when nothing was written to *st* for STALE_SECONDS, or it does not say."""
+    last_updated = st.get("last_updated")
+    return not _is_finite_number(last_updated) or time.time() - last_updated > STALE_SECONDS
+
+
+def _update_verifications(change: Callable[[list], None]) -> None:
+    """Apply *change* to the session's list of runs, under the state lock.
+
+    The list handed to *change* holds only readable in-window entries, and is
+    empty when the stored state is stale or malformed. When the write does not
+    happen, `state.update_state` has left a line in `<state>.write-failed`,
+    which the commit gate reads: there is nothing else to do here.
+    """
+    def mutate(st: dict) -> None:
+        entries = st.get("verifications")
+        if not isinstance(entries, list) or _state_is_stale(st):
+            entries = []
+        entries = _prune_verifications(entries)
+        change(entries)
+        st["verifications"] = entries[-MAX_VERIFICATIONS:]
+        st["last_updated"] = time.time()
+
+    state.update_state(state.get_state_file(_VERIFICATION_STATE_PREFIX), {}, mutate)
+
+
+def _record_pending_run(ev: dict, command: str) -> None:
+    """PreToolUse: append *command* as a pending run when it is a test or lint run."""
+    kinds = sorted(classify(command))
+    if not kinds or is_commit_or_push(command):
         return
-
-    tool_result = ev.get("tool_result", "")
-    exit_code = _extract_exit_code(tool_result)
-
-    # Heuristic: if tool_result contains "error" or "Error" lines indicative
-    # of lint/test failures, treat as non-zero even without explicit exit code.
-    # CC Bash tool sets exit_code in the result dict when available.
-    if exit_code is None and isinstance(tool_result, str):
-        # Check if the output was from a command that CC reported as failed
-        # CC wraps failed commands with "Exit code: N" in some contexts
-        import re as _re
-        m = _re.search(r'Exit code:\s*(\d+)', tool_result)
-        if m:
-            exit_code = int(m.group(1))
-
-    state_file = state.get_state_file("claude-verification")
-    st = state.load_state(state_file, {"verifications": [], "last_updated": time.time()})
-    if state.is_stale(st):
-        st = {"verifications": [], "last_updated": time.time()}
-    st["verifications"].append({
+    tool_use_id = ev.get("tool_use_id")
+    entry = {
         "command": command,
         "time": time.time(),
-        "exit_code": exit_code,
-    })
-    st["verifications"] = _prune_verifications(st["verifications"])
-    state.save_state(state_file, st)
+        "tool_use_id": tool_use_id if isinstance(tool_use_id, str) else None,
+        "kinds": kinds,
+        "status": _STATUS_PENDING,
+    }
+    _update_verifications(lambda entries: entries.append(entry))
+
+
+def _record_post_tool_use(ev: dict) -> None:
+    """PostToolUse: mark the run this event belongs to as passed, if it passed.
+
+    Which entry, in this order:
+      1. The event has a `tool_use_id`. Not a non-empty string: nothing is
+         done. An entry with that id: that entry, whatever the event's command
+         says (it is the `rtk`-rewritten one and may not classify).
+      2. No `tool_use_id` key, or an id no entry has: only when the event's
+         own command is a test or lint run, the most recent pending entry with
+         that command, or else a new entry.
+    The entry becomes passed only when the event shows a clean finish AND the
+    exit status of the entry's command is the runner's; otherwise it is left
+    as it is. Prints nothing.
+    """
+    has_id = "tool_use_id" in ev
+    tool_use_id = ev.get("tool_use_id")
+    if has_id and not (isinstance(tool_use_id, str) and tool_use_id):
+        return
+    command = event.get_command(ev)
+    if not isinstance(command, str):
+        command = ""
+    kinds = [] if is_commit_or_push(command) else sorted(classify(command))
+    if not kinds:
+        # Most Bash calls end here, with no lock taken and nothing written.
+        recorded = _read_verification_state().get("verifications")
+        if not has_id or not isinstance(recorded, list) or not any(
+            isinstance(entry, dict) and entry.get("tool_use_id") == tool_use_id
+            for entry in recorded
+        ):
+            return
+    finished_clean = _post_event_shows_clean_finish(ev)
+
+    def settle(entries: list) -> None:
+        entry = None
+        if has_id:
+            entry = next(
+                (run for run in reversed(entries) if run.get("tool_use_id") == tool_use_id), None,
+            )
+        if entry is None:
+            if not kinds:
+                return
+            entry = next(
+                (run for run in reversed(entries)
+                 if run.get("status") == _STATUS_PENDING and run.get("command") == command),
+                None,
+            )
+        if entry is None:
+            entry = {
+                "command": command,
+                "time": time.time(),
+                "tool_use_id": tool_use_id,
+                "kinds": kinds,
+                "status": _STATUS_PENDING,
+            }
+            entries.append(entry)
+        if finished_clean and _exit_status_observable(entry.get("command")):
+            entry["status"] = _STATUS_PASSED
+
+    _update_verifications(settle)
+
+
+def _runs_in_window(st: dict, now: float) -> list[dict]:
+    """The entries of *st* the gate may judge: readable, complete, inside the window.
+
+    An entry without `kinds` or `status`, or with a value of the wrong type,
+    is left out, so the gate treats it as a run that never happened.
+    """
+    entries = st.get("verifications")
+    if not isinstance(entries, list):
+        return []
+    runs = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not _is_finite_number(entry.get("time")):
+            continue
+        if not now - entry["time"] < RECENCY_WINDOW_SECONDS:
+            continue
+        status = entry.get("status")
+        if (
+            isinstance(entry.get("command"), str)
+            and isinstance(entry.get("kinds"), list)
+            and isinstance(status, str) and status in _STATUSES
+        ):
+            runs.append(entry)
+    return runs
+
+
+def _newest_write_failure(state_file: Path) -> float | None:
+    """The newest time in `<state_file>.write-failed`; None when it holds none.
+
+    Reads the end of the file only (lines are appended in time order) and
+    never through a symlink.
+    """
+    failed = state_file.with_name(state_file.name + _WRITE_FAILED_SUFFIX)
+    try:
+        failure_fd = os.open(failed, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        start = max(os.fstat(failure_fd).st_size - _WRITE_FAILED_TAIL_BYTES, 0)
+        lines = os.pread(failure_fd, _WRITE_FAILED_TAIL_BYTES, start).split(b"\n")
+    except OSError:
+        return None
+    finally:
+        os.close(failure_fd)
+    if start:
+        lines = lines[1:]  # the read began inside this line
+    times = []
+    for line in lines:
+        try:
+            value = float(line)
+        except ValueError:
+            continue
+        if _is_finite_number(value):
+            times.append(value)
+    return max(times, default=None)
+
+
+def _checklist_failed_message(has_tests: bool, has_lint: bool) -> str | None:
+    """The block text for a commit with no test run or no lint run on record."""
+    missing = []
+    if not has_tests:
+        missing.append("tests (npm test, pytest, cargo test, etc.)")
+    if not has_lint:
+        missing.append("linting/typecheck (npm run lint, tsc --noEmit, mypy, etc.)")
+    if not missing:
+        return None
+    msg = "PRE-COMPLETION CHECKLIST FAILED\n\n"
+    msg += "You are about to commit/push but have NOT run:\n"
+    for m in missing:
+        msg += f"  - {m}\n"
+    msg += "\nYou MUST run verification before committing. "
+    msg += "Golden Principle #8: Verify Before Claiming Done.\n\n"
+    msg += "Known rationalizations: 'I verified by reading the code' -- reading is not running. "
+    msg += "'Changes are too small for tests' -- size does not exempt verification.\n\n"
+    msg += "Run the missing checks first, then retry the commit.\n"
+    msg += "If tests/linting don't apply to this repo, explain why to the user.\n\n"
+    return msg + _RUNS_THAT_COUNT
+
+
+def _verification_block() -> str | None:
+    """Why the recorded runs do not allow a commit or push; None when they do.
+
+    In this order: no test run or no lint run inside the window; the most
+    recent test run or the most recent lint run was not seen to pass; a
+    recording was lost after one of those two runs.
+    """
+    state_file = state.get_state_file(_VERIFICATION_STATE_PREFIX)
+    runs = _runs_in_window(_read_verification_state(), time.time())
+    tests = [run for run in runs if _TEST_KIND in run["kinds"]]
+    lint = [run for run in runs if _LINT_KIND in run["kinds"]]
+    checklist = _checklist_failed_message(bool(tests), bool(lint))
+    if checklist is not None:
+        return checklist
+    latest = [(label, of_kind[-1]) for label, of_kind in (("tests", tests), ("lint", lint)) if of_kind]
+    unconfirmed = [(label, run) for label, run in latest if run["status"] != _STATUS_PASSED]
+    if unconfirmed:
+        named = "".join(f"Most recent {label} run: `{run['command']}`\n" for label, run in unconfirmed)
+        return f"VERIFICATION NOT CONFIRMED PASSING\n\n{named}{_NOT_CONFIRMED_ADVICE}"
+    newest_failure = _newest_write_failure(state_file)
+    if newest_failure is not None and any(newest_failure > run["time"] for _, run in latest):
+        return _STATE_WRITE_FAILED_MESSAGE
+    return None
 
 
 AMBIGUOUS_DIRECTORY_MESSAGE = (
@@ -1392,9 +1724,14 @@ def main():
     if tool_name != "Bash":
         return
 
-    # PostToolUse: capture exit codes from verification commands
-    if "tool_result" in ev:
-        _handle_post_tool_use(ev)
+    # PostToolUse: settle the run the PreToolUse event recorded. Wrapped, and
+    # silent: a recorder that fails leaves the run pending, which the commit
+    # gate reads as "not seen to pass".
+    if event.is_post_tool_use(ev):
+        try:
+            _record_post_tool_use(ev)
+        except Exception:
+            pass  # not recorded; never an answer to a PostToolUse event
         return
 
     command = event.get_command(ev)
@@ -1417,32 +1754,14 @@ def main():
         )
         return
 
-    # --- Track verification commands in PreToolUse too (fallback if PostToolUse misses) ---
-    # Wrapped fail-open: if state.py or /tmp raises any exception (restricted sandbox,
-    # unexpected exception type), swallow it and continue — verification tracking is
-    # best-effort; a crash here must never deny the command being intercepted.
-    if is_verification(command) and not is_commit_or_push(command):
-        try:
-            state_file = state.get_state_file("claude-verification")
-            st = state.load_state(state_file, {"verifications": [], "last_updated": time.time()})
-            if state.is_stale(st):
-                st = {"verifications": [], "last_updated": time.time()}
-            # Only add if not already tracked by PostToolUse (check last entry)
-            recent = st.get("verifications", [])
-            already_tracked = (
-                recent and recent[-1].get("command") == command
-                and time.time() - recent[-1]["time"] < 5
-            )
-            if not already_tracked:
-                st["verifications"].append({
-                    "command": command,
-                    "time": time.time(),
-                    "exit_code": None,  # Unknown until PostToolUse
-                })
-                st["verifications"] = _prune_verifications(st["verifications"])
-                state.save_state(state_file, st)
-        except Exception:
-            pass  # fail-open: treat as no state recorded; never propagate
+    # --- Record a test or lint command as a pending run ---
+    # Its PostToolUse event turns it into a passed one. Wrapped: whatever goes
+    # wrong here must never deny the command being intercepted; a run that was
+    # not recorded is one the commit gate has not seen pass.
+    try:
+        _record_pending_run(ev, command)
+    except Exception:
+        pass  # not recorded; never propagate
 
     # --- 1. Staging checks (git add / git stage, anywhere in the command) ---
     # Order matters: each check trusts less than the one after it. A command
@@ -1579,68 +1898,9 @@ def main():
         if is_docs_only_commit(command, target_root) or is_pointer_only_commit(command, target_root):
             return  # docs- or pointer-only — nothing to test/lint
 
-        state_file = state.get_state_file("claude-verification")
-        st = state.load_state(state_file, {"verifications": [], "last_updated": time.time()})
-        if state.is_stale(st):
-            st = {"verifications": [], "last_updated": time.time()}
-
-        # Recent verifications (within 30 minutes)
-        recent = [v for v in st.get("verifications", [])
-                  if time.time() - v["time"] < RECENCY_WINDOW_SECONDS]
-
-        has_tests = any(
-            re.search(r'test|jest|vitest|pytest|cargo\s+test|go\s+test|bash\s+-n|make\s+(?:check|test)', v["command"])
-            for v in recent
-        )
-        has_lint = any(
-            re.search(r'lint|eslint|tsc|mypy|ruff|clippy|bash\s+-n|shellcheck|make\s+(?:check|lint)', v["command"])
-            for v in recent
-        )
-
-        # Check that the most recent test and lint runs actually passed
-        # Exit code 5 = pytest "no tests collected" — treat as passing
-        failed_tests = [v for v in recent
-                        if re.search(r'test|jest|vitest|pytest|cargo\s+test|go\s+test', v["command"])
-                        and v.get("exit_code") is not None and v["exit_code"] not in (0, 5)]
-        failed_lint = [v for v in recent
-                       if re.search(r'lint|eslint|tsc|mypy|ruff|clippy|shellcheck', v["command"])
-                       and v.get("exit_code") is not None and v["exit_code"] != 0]
-
-        # NOTE: this path is DORMANT in this harness — PostToolUse delivers no exit_code
-        # and does not fire on non-zero exit (see 01-02-PROBE-FINDING.md); exit codes in
-        # state come only from the PreToolUse fallback (which records None). Retained as a
-        # safe failed-state placeholder pending the verification-stamp phase.
-        if failed_tests or failed_lint:
-            msg = "VERIFICATION RAN BUT FAILED (advisory — review before committing)\n\n"
-            msg += "Verification commands were recorded as failed:\n"
-            if failed_tests:
-                msg += f"  - Tests failed (exit code {failed_tests[-1]['exit_code']}): {failed_tests[-1]['command']}\n"
-            if failed_lint:
-                msg += f"  - Lint failed (exit code {failed_lint[-1]['exit_code']}): {failed_lint[-1]['command']}\n"
-            msg += "\nReview the failures and consider whether they affect this commit. "
-            msg += "Known rationalization: 'pre-existing failure, not my regression' — "
-            msg += "a failing test is a failing test regardless of when it was introduced.\n"
-            output.advisory(msg)
-            return
-
-        missing = []
-        if not has_tests:
-            missing.append("tests (npm test, pytest, cargo test, etc.)")
-        if not has_lint:
-            missing.append("linting/typecheck (npm run lint, tsc --noEmit, mypy, etc.)")
-
-        if missing:
-            msg = "PRE-COMPLETION CHECKLIST FAILED\n\n"
-            msg += "You are about to commit/push but have NOT run:\n"
-            for m in missing:
-                msg += f"  - {m}\n"
-            msg += "\nYou MUST run verification before committing. "
-            msg += "Golden Principle #8: Verify Before Claiming Done.\n\n"
-            msg += "Known rationalizations: 'I verified by reading the code' -- reading is not running. "
-            msg += "'Changes are too small for tests' -- size does not exempt verification.\n\n"
-            msg += "Run the missing checks first, then retry the commit.\n"
-            msg += "If tests/linting don't apply to this repo, explain why to the user."
-            output.block(msg)
+        verification_block = _verification_block()
+        if verification_block is not None:
+            output.block(verification_block)
             return
 
         # Commit message format check (only for git commit, not push)

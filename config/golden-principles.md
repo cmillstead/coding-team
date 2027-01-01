@@ -24,7 +24,7 @@ After constraint design, invest most heavily in observability. Task completion r
 
 ## 7. Verify Before Claiming Done
 NEVER claim work is complete without running verification commands. Evidence before assertions. Run tests, linters, type checks — then report. An agent that passes all tests and skips edge cases has satisfied the letter, not the spirit.
-- **Enforcement**: `git-safety-guard.py` blocks commits/pushes when tests/lint were not run; the `/verify` skill surfaces the checklist — no dedicated git hook or stamp mechanism exists for this
+- **Enforcement**: `git-safety-guard.py` blocks a commit or push unless the most recent test run and the most recent lint run in the last 30 minutes were seen to exit 0 (a piped, chained, backgrounded, timed-out or interrupted run does not count); the `/verify` skill surfaces the checklist.
 
 ## 8. Bounded Iteration
 If the same fix fails 3 times, STOP. Escalate to human with context: what you tried, what failed, what you think the problem is. Doom loops waste tokens, money, and context window.

@@ -46,8 +46,10 @@ PASS_LINE = "probe-live-hooks: PASS"
 FAIL_PREFIX = "probe-live-hooks: FAIL ("
 
 # Hook wording the probe keys on (the script holds each in one variable).
-# Plan Task 17 reworks the commit gate: update COMMIT_GATE_MARKER with it.
+# The commit gate has two: how its block starts when a test or lint run is
+# missing, and how it starts when the latest one was not seen to pass.
 COMMIT_GATE_MARKER = "PRE-COMPLETION CHECKLIST FAILED"
+UNCONFIRMED_RUN_MARKER = "VERIFICATION NOT CONFIRMED PASSING"
 MOCK_BLOCK_MARKER = "BLOCKED: Mock usage detected"
 AGENT_PLAN_BLOCK_MARKER = "BLOCKED: dispatching an implementer to execute a PAUL plan"
 SKILL_GATE_BLOCK_MARKER = "Second-opinion gate:"
@@ -79,6 +81,10 @@ COMMIT_LINT_ONLY = "pretooluse-dispatcher commit after only ruff check . (must b
 GATE_PRE_TESTS_AGAIN = "pretooluse-dispatcher Bash pytest -q (second run)"
 GATE_POST_TESTS_AGAIN = "posttooluse-dispatcher Bash pytest -q (second run)"
 COMMIT_ALLOWED = "pretooluse-dispatcher commit after tests and lint"
+GATE_PRE_TESTS_UNCONFIRMED = "pretooluse-dispatcher Bash pytest -q (no PostToolUse event)"
+GATE_PRE_LINT_BESIDE = "pretooluse-dispatcher Bash ruff check . (beside the unconfirmed test run)"
+GATE_POST_LINT_BESIDE = "posttooluse-dispatcher Bash ruff check . (beside the unconfirmed test run)"
+COMMIT_UNCONFIRMED = "pretooluse-dispatcher commit after an unconfirmed test run (must block)"
 POST_BASH = "posttooluse-dispatcher Bash (must answer)"
 POST_EDIT = "posttooluse-dispatcher Edit"
 POST_SKILL = "posttooluse-dispatcher Skill"
@@ -93,7 +99,8 @@ DISPATCHER_PROBES = [
     PRE_EDIT, PRE_BASH, PRE_AGENT, PRE_READ, PRE_SKILL, COMMIT_PROBE, COMMIT_PLAIN, MOCK_EDIT_PROBE,
     PRE_TEST_EDIT, AGENT_PLAN_PROBE, AGENT_PLAN_REVIEWED, PLAN_START, PLAN_CLEAN, PLAN_DIRTY,
     GATE_PRE_TESTS, GATE_POST_TESTS, COMMIT_TESTS_ONLY, GATE_PRE_LINT, GATE_POST_LINT, COMMIT_LINT_ONLY,
-    GATE_PRE_TESTS_AGAIN, GATE_POST_TESTS_AGAIN, COMMIT_ALLOWED, POST_BASH, POST_EDIT, POST_SKILL,
+    GATE_PRE_TESTS_AGAIN, GATE_POST_TESTS_AGAIN, COMMIT_ALLOWED, GATE_PRE_TESTS_UNCONFIRMED,
+    GATE_PRE_LINT_BESIDE, GATE_POST_LINT_BESIDE, COMMIT_UNCONFIRMED, POST_BASH, POST_EDIT, POST_SKILL,
     SKILL_GATE, SKILL_CHECKED, SKILL_NO_PLAN, SESSION_START, PROMPT_GUARD, PROMPT_REVIEWED, PROMPT_BENIGN,
 ]
 
@@ -964,14 +971,17 @@ def silenced_run(tmp_path_factory):
 def test_silenced_hooks_fail_exactly_the_probes_that_need_an_answer(silenced_run):
     assert silenced_run.result.returncode != 0, silenced_run.stdout
     assert silenced_run.failed_probes == {
-        COMMIT_PROBE, COMMIT_PLAIN, COMMIT_TESTS_ONLY, COMMIT_LINT_ONLY, MOCK_EDIT_PROBE,
-        AGENT_PLAN_PROBE, PLAN_DIRTY, POST_BASH, SKILL_GATE, SESSION_START, PROMPT_GUARD,
+        COMMIT_PROBE, COMMIT_PLAIN, COMMIT_TESTS_ONLY, COMMIT_LINT_ONLY, COMMIT_UNCONFIRMED,
+        MOCK_EDIT_PROBE, AGENT_PLAN_PROBE, PLAN_DIRTY, POST_BASH, SKILL_GATE, SESSION_START,
+        PROMPT_GUARD,
     }
-    assert silenced_run.last_line == f"{FAIL_PREFIX}11)", silenced_run.stdout
+    assert silenced_run.last_line == f"{FAIL_PREFIX}12)", silenced_run.stdout
 
 
 def test_commit_probe_fails_when_guard_is_silent(silenced_run):
-    for probe_name in (COMMIT_PROBE, COMMIT_PLAIN, COMMIT_TESTS_ONLY, COMMIT_LINT_ONLY):
+    for probe_name in (
+        COMMIT_PROBE, COMMIT_PLAIN, COMMIT_TESTS_ONLY, COMMIT_LINT_ONLY, COMMIT_UNCONFIRMED,
+    ):
         assert "did not block" in silenced_run.reason_for(probe_name)
 
 
@@ -1097,13 +1107,15 @@ def test_block_everything_guards_fail_the_must_allow_probes_and_a_missing_handle
     assert blocking_run.failed_probes == {
         # write-guard.py
         PRE_EDIT, PRE_TEST_EDIT, PLAN_START, PLAN_CLEAN,
-        # git-safety-guard.py
+        # git-safety-guard.py: every Bash event it must leave alone, and the
+        # commit it must block for another reason than the one it gives
         PRE_BASH, GATE_PRE_TESTS, GATE_PRE_LINT, GATE_PRE_TESTS_AGAIN, COMMIT_ALLOWED,
+        GATE_PRE_TESTS_UNCONFIRMED, GATE_PRE_LINT_BESIDE, COMMIT_UNCONFIRMED,
         # the Agent, Skill and prompt guards
         PRE_AGENT, AGENT_PLAN_REVIEWED, POST_SKILL, SKILL_CHECKED, SKILL_NO_PLAN,
         PROMPT_REVIEWED, PROMPT_BENIGN,
         # the missing ci-watch-arm.py: every posttooluse Bash event, and the manifest
-        POST_BASH, GATE_POST_TESTS, GATE_POST_LINT, GATE_POST_TESTS_AGAIN,
+        POST_BASH, GATE_POST_TESTS, GATE_POST_LINT, GATE_POST_TESTS_AGAIN, GATE_POST_LINT_BESIDE,
         "manifest posttooluse-dispatcher.py -> ci-watch-arm.py",
     }
 
@@ -1173,8 +1185,57 @@ def test_git_guard_that_blocks_every_commit_fails_the_commit_that_must_pass(tmp_
 
     (run,) = _run_on_copy(tmp_path, block_commits, bash_body=COMMIT_PROBES_ONLY)
 
+    # It also blocks the commit after an unconfirmed run, with the wrong reason.
+    assert run.failed_probes == {COMMIT_ALLOWED, COMMIT_UNCONFIRMED}
+    assert "benign event was blocked" in run.reason_for(COMMIT_ALLOWED)
+    assert "blocked, but the reason does not start with" in run.reason_for(COMMIT_UNCONFIRMED)
+
+
+# --- The commit gate must tell a run that passed from one that was only started ------------------
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # The gate takes a run that is still pending for a passed one.
+        ('    unconfirmed = [(label, run) for label, run in latest if run["status"] != _STATUS_PASSED]\n',
+         "    unconfirmed = []\n"),
+        # The recorder writes a run down as passed before it has run.
+        ('        "kinds": kinds,\n        "status": _STATUS_PENDING,\n    }\n'
+         "    _update_verifications(lambda entries: entries.append(entry))",
+         '        "kinds": kinds,\n        "status": _STATUS_PASSED,\n    }\n'
+         "    _update_verifications(lambda entries: entries.append(entry))"),
+    ],
+    ids=["gate-ignores-the-status", "typed-command-recorded-as-passed"],
+)
+def test_commit_after_a_test_run_that_was_never_seen_to_pass_must_be_blocked(tmp_path, old, new):
+    damage = _replace_in("git-safety-guard.py", old, new)
+
+    (run,) = _run_on_copy(tmp_path, damage, bash_body=COMMIT_PROBES_ONLY)
+
+    assert run.failed_probes == {COMMIT_UNCONFIRMED}
+    assert "did not block" in run.reason_for(COMMIT_UNCONFIRMED)
+
+
+def test_post_event_that_no_longer_reaches_the_guard_fails_the_commit_that_must_pass(tmp_path):
+    damage = _replace_in(
+        "posttooluse-dispatcher.py",
+        "BASH_HANDLERS = [LINT_WARNING_ENFORCER, GIT_SAFETY_GUARD, CI_WATCH_ARM]",
+        "BASH_HANDLERS = [LINT_WARNING_ENFORCER, CI_WATCH_ARM]",
+    )
+
+    (run,) = _run_on_copy(tmp_path, damage, bash_body=COMMIT_PROBES_ONLY)
+
     assert run.failed_probes == {COMMIT_ALLOWED}
     assert "benign event was blocked" in run.reason_for(COMMIT_ALLOWED)
+
+
+def test_commit_gate_probes_pass_on_healthy_hooks(tmp_path):
+    (run,) = _run_on_copy(tmp_path, bash_body=COMMIT_PROBES_ONLY)
+
+    assert run.last_line == PASS_LINE, run.stdout
+    assert f"PASS {COMMIT_UNCONFIRMED}" in run.stdout.splitlines()
+    assert f"PASS {COMMIT_ALLOWED}" in run.stdout.splitlines()
 
 
 def test_write_guard_that_blocks_every_test_file_edit_fails_the_clean_edit(tmp_path):
@@ -1213,6 +1274,7 @@ def test_permissive_guards_fail_exactly_the_events_they_answer(permissive_run):
     assert permissive_run.result.returncode != 0, permissive_run.stdout
     assert permissive_run.failed_probes == {
         PRE_BASH, GATE_PRE_TESTS, GATE_PRE_LINT, GATE_PRE_TESTS_AGAIN, COMMIT_ALLOWED,
+        GATE_PRE_TESTS_UNCONFIRMED, GATE_PRE_LINT_BESIDE,
         PRE_EDIT, PRE_TEST_EDIT, PLAN_START, PLAN_CLEAN,
         PRE_AGENT, AGENT_PLAN_REVIEWED,
     }
@@ -1372,7 +1434,7 @@ def test_hidden_failures_fail_exactly_their_own_probes(hidden_failures_run):
         "handler pretooluse engram-pretool-inject.py",
         PRE_AGENT, AGENT_PLAN_PROBE, AGENT_PLAN_REVIEWED, "handler pretooluse paul-apply-agent-guard.py",
         # ci-watch-arm.py: every posttooluse Bash event
-        POST_BASH, GATE_POST_TESTS, GATE_POST_LINT, GATE_POST_TESTS_AGAIN,
+        POST_BASH, GATE_POST_TESTS, GATE_POST_LINT, GATE_POST_TESTS_AGAIN, GATE_POST_LINT_BESIDE,
         "handler posttooluse ci-watch-arm.py",
     }
 
@@ -1903,7 +1965,7 @@ def _replace_in(name: str, old: str, new: str):
 # One line of a guard's rule each; no two of them touch the same decision.
 BROKEN_RULES = {
     "the lint half of the commit checklist is gone": _replace_in(
-        "git-safety-guard.py", "        if not has_lint:\n", "        if False:\n"),
+        "git-safety-guard.py", "    if not has_lint:\n", "    if False:\n"),
     "the commit checklist only covers the `git -C` spelling": _replace_in(
         "git-safety-guard.py",
         "        if not has_project_infrastructure(target_root):\n            return  # docs-only repo",
@@ -1982,7 +2044,7 @@ def test_health_check_must_report_the_canary_that_raises(broken_rules_run):
 
 
 def test_commit_after_a_lint_run_alone_must_still_be_blocked(tmp_path):
-    damage = _replace_in("git-safety-guard.py", "        if not has_tests:\n", "        if False:\n")
+    damage = _replace_in("git-safety-guard.py", "    if not has_tests:\n", "    if False:\n")
 
     (run,) = _run_on_copy(tmp_path, damage, bash_body=COMMIT_PROBES_ONLY)
 

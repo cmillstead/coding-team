@@ -115,6 +115,39 @@ def _record_write_failure(path: Path) -> None:
         pass  # nowhere left to record it; update_state still returns False
 
 
+WRITE_FAILED_MAX_BYTES = 64 * 1024
+# More than the longest line `_record_write_failure` writes (a float and a newline).
+_WRITE_FAILED_TAIL_BYTES = 256
+
+
+def _trim_write_failures(path: Path) -> None:
+    """Cut `<path>.write-failed` down to its last line once it is over 64 kB; best effort.
+
+    Called with the state lock held, after a write that succeeded. Only the
+    newest failure time is ever read, so the older lines are dead weight. The
+    file is never opened through a symlink. A writer that could not take the
+    lock appends without it: a line it adds between the read and the cut here
+    is lost, which takes more than 64 kB of earlier failures to happen at all.
+    """
+    try:
+        failure_fd = os.open(_sibling(path, ".write-failed"), os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        return  # no failure file (the usual case), or not one to touch
+    try:
+        size = os.fstat(failure_fd).st_size
+        if size <= WRITE_FAILED_MAX_BYTES:
+            return
+        tail = os.pread(failure_fd, _WRITE_FAILED_TAIL_BYTES, size - _WRITE_FAILED_TAIL_BYTES)
+        lines = tail.splitlines()
+        os.ftruncate(failure_fd, 0)
+        if lines:
+            os.pwrite(failure_fd, lines[-1] + b"\n", 0)
+    except OSError:
+        pass  # the state itself was written; the failure file only stays large
+    finally:
+        os.close(failure_fd)
+
+
 def _update_under_lock(path: Path, default: dict, mutate: Callable[[dict], None],
                        lock_timeout: float) -> bool:
     # O_NOFOLLOW: a symlink planted at the lock's name raises OSError here, which
@@ -128,6 +161,7 @@ def _update_under_lock(path: Path, default: dict, mutate: Callable[[dict], None]
         state = _load_for_update(path, default)
         mutate(state)
         _replace_atomically(path, state)
+        _trim_write_failures(path)
         return True
     finally:
         os.close(lock_fd)  # closing the descriptor releases the flock

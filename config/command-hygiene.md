@@ -9,7 +9,7 @@ Issue shell commands so they run clean and never trip a permission prompt.
   `git add`/`commit`/`push`/`merge` inside a compound still go through the usual
   secret/branch/format checks in the hook. Split compounds into separate Bash calls when you
   want each command reviewed and approved on its own. The Bash tool already returns exit code and
-  full output — you never need `set +e`, `$?`, `${PIPESTATUS}`, or `| tail` to capture them.
+  full output — you never need `set +e`, `$?`, `${PIPESTATUS}`, or `| tail` to capture them. A test or lint run that is piped, `;`-chained, backgrounded or timed out does not count toward the pre-commit check.
 - **No capture redirects.** Don't redirect to `/tmp/x.log` just to re-read it; the output is already
   in the result. (A command that legitimately must write a file is fine — just not as a capture hack.)
 - **Need pipe status?** Use `set -o pipefail` and read the call's own exit code — not `${PIPESTATUS}`,

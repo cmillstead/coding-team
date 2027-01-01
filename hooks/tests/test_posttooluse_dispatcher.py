@@ -2,8 +2,9 @@
 
 Acceptance tests that verify the consolidation invariants:
   1. codesight query logging: mcp__codesight__query → TSV line appended to usage.log.
-  2. Bash route: a Bash PostToolUse starts lint-warning-enforcer.py and
-     ci-watch-arm.py and no other hook file.
+  2. Bash route: a Bash PostToolUse starts lint-warning-enforcer.py,
+     git-safety-guard.py and ci-watch-arm.py and no other hook file; the guard
+     settles the verification entry its PreToolUse run recorded.
   3. lint-warning-enforcer: Bash with lint warnings → additionalContext emitted.
   4. coding-team-lifecycle: non-coding-team Skill passes through silently.
   5. Write route: Write or Edit PostToolUse no crash; only codesight-hooks.py runs.
@@ -25,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from .conftest import CODESIGHT_TEST_REPO
+from .conftest import CODESIGHT_TEST_REPO, SESSION_STATE_DIR, session_state_key
 from .test_coding_team_lifecycle import _active_plan, _init_repo, _write_plan
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
@@ -616,10 +617,11 @@ def _run_with_recording_handlers(
 class TestBashRoute:
     """A Bash PostToolUse starts exactly the registered Bash handlers."""
 
-    def test_bash_route_runs_only_the_lint_and_ci_watch_handlers(
+    def test_bash_route_runs_only_the_lint_guard_and_ci_watch_handlers(
         self, fake_hooks_home, tmp_path
     ):
-        """A Bash event starts the lint and CI-watch handlers and no other hook file."""
+        """A Bash event starts the lint handler, the git safety guard and the
+        CI-watch handler, and no other hook file."""
         event = {
             "tool_name": "Bash",
             "tool_input": {"command": "npm test"},
@@ -630,7 +632,60 @@ class TestBashRoute:
 
         assert rc == 0
         assert out == ""
-        assert ran == ["ci-watch-arm.py", "lint-warning-enforcer.py"]
+        assert ran == ["ci-watch-arm.py", "git-safety-guard.py", "lint-warning-enforcer.py"]
+
+    def test_bash_handlers_run_in_the_registered_order(self):
+        assert [Path(handler).name for handler in _pod.BASH_HANDLERS] == [
+            "lint-warning-enforcer.py", "git-safety-guard.py", "ci-watch-arm.py",
+        ]
+
+
+class TestGitSafetyGuardRecordsThroughTheDispatcher:
+    """The PostToolUse event of a test or lint run reaches git-safety-guard.py,
+    which settles the entry its PreToolUse run recorded (plan Task 17, case 11)."""
+
+    @staticmethod
+    def _entries(session_id: str) -> list[dict]:
+        state_file = SESSION_STATE_DIR / f"claude-verification-{session_state_key(session_id)}.json"
+        return json.loads(state_file.read_text())["verifications"]
+
+    @staticmethod
+    def _event(hook_event_name: str, **extra) -> dict:
+        return {
+            "hook_event_name": hook_event_name,
+            "tool_name": "Bash",
+            "tool_input": {"command": "pytest -q"},
+            "tool_use_id": "toolu_wired",
+            **extra,
+        }
+
+    def test_bash_post_event_marks_the_recorded_run_passed(self, hermetic_home, tmp_state_dir):
+        # Arrange: the PreToolUse run of the guard records the command as pending
+        out, rc = _run_script(HOOKS_DIR / "git-safety-guard.py", self._event("PreToolUse"))
+        assert (out, rc) == ("", 0)
+        assert [entry["status"] for entry in self._entries(tmp_state_dir)] == ["pending"]
+        post = self._event(
+            "PostToolUse", tool_response={"stdout": "3 passed", "stderr": "", "interrupted": False},
+        )
+        # Act
+        out, rc = _run_script(POSTTOOLUSE_DISPATCHER, post, env={"HOME": str(hermetic_home)})
+        # Assert
+        assert (out, rc) == ("", 0)
+        assert [(entry["tool_use_id"], entry["status"]) for entry in self._entries(tmp_state_dir)] == [
+            ("toolu_wired", "passed"),
+        ]
+
+    def test_bash_post_event_of_an_interrupted_run_leaves_it_pending(self, hermetic_home, tmp_state_dir):
+        # Arrange
+        _run_script(HOOKS_DIR / "git-safety-guard.py", self._event("PreToolUse"))
+        post = self._event(
+            "PostToolUse", tool_response={"stdout": "", "stderr": "", "interrupted": True},
+        )
+        # Act
+        out, rc = _run_script(POSTTOOLUSE_DISPATCHER, post, env={"HOME": str(hermetic_home)})
+        # Assert
+        assert (out, rc) == ("", 0)
+        assert [entry["status"] for entry in self._entries(tmp_state_dir)] == ["pending"]
 
 
 def _run_bash_event_with_planted_handlers(

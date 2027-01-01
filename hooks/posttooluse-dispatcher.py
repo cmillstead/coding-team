@@ -5,7 +5,9 @@ Consolidates the per-tool PostToolUse entries from settings.json into a single
 matcher="" entry that routes internally by tool_name.
 
 Current PostToolUse topology (before consolidation):
-  - Bash                   → lint-warning-enforcer.py, ci-watch-arm.py
+  - Bash                   → lint-warning-enforcer.py, git-safety-guard.py
+                             (marks a test or lint run as passed; prints
+                             nothing), ci-watch-arm.py
   - Skill                  → coding-team-lifecycle.py
   - Write|Edit             → codesight-hooks.py (reindex)
   - mcp__codesight__query  → codesight-hooks.py (usage logging)
@@ -20,7 +22,7 @@ Why subprocess (not runpy):
 
 Output merging contract (multiple-handler case):
   When multiple handlers match one tool_name (currently Bash:
-  lint-warning-enforcer + ci-watch-arm):
+  lint-warning-enforcer + git-safety-guard + ci-watch-arm):
     1. Run handlers in registration order.
     2. Exit-code 2 block (mechanism b): if a handler exits 2, write its stderr to
        real stderr and sys.exit(2) immediately — first such handler wins and no
@@ -58,11 +60,14 @@ LINT_WARNING_ENFORCER = str(HOOKS / "lint-warning-enforcer.py")
 CODING_TEAM_LIFECYCLE = str(HOOKS / "coding-team-lifecycle.py")
 CODESIGHT_HOOKS = str(HOOKS / "codesight-hooks.py")
 CI_WATCH_ARM = str(HOOKS / "ci-watch-arm.py")
+GIT_SAFETY_GUARD = str(HOOKS / "git-safety-guard.py")
 
-# Bash PostToolUse handler chain (registration order). ci-watch-arm.py is
-# side-effect-only (arms the detached CI watcher; emits no decision), so it runs
-# last, after the lint handler that may emit an advisory.
-BASH_HANDLERS = [LINT_WARNING_ENFORCER, CI_WATCH_ARM]
+# Bash PostToolUse handler chain (registration order). git-safety-guard.py and
+# ci-watch-arm.py are side-effect-only and print nothing: the guard marks the
+# test or lint run its PreToolUse run recorded as passed (the commit gate reads
+# that), ci-watch-arm.py arms the detached CI watcher. They run after the lint
+# handler, which may give context.
+BASH_HANDLERS = [LINT_WARNING_ENFORCER, GIT_SAFETY_GUARD, CI_WATCH_ARM]
 
 
 def _skip_names() -> set[str]:
