@@ -6,8 +6,9 @@ removed without editing this test. The structure it reads:
 - A phase's entry file is the one whose title is `# Phase N: ...`. Every other
   phase file is a helper that some phase reads.
 - A file hands over to the phase file named in its LAST read instruction
-  ("Read `phases/x.md` ..."). Following hand-overs from the entry of phase N
-  leads, possibly through helpers, to the entry of phase N + 1.
+  ("Read `phases/x.md` ..."), not counting the `>` note under its title.
+  Following hand-overs from the entry of phase N leads, possibly through
+  helpers, to the entry of phase N + 1.
 - From the last phase, no hand-over leads back into a phase.
 
 Each check is shown red on a small pipeline built in tmp_path.
@@ -25,6 +26,7 @@ TITLE_RE = re.compile(r"\A# Phase (\d+):")
 ROUTER_SECTION_RE = re.compile(r"^#{2,4} Phase (\d+):", re.MULTILINE)
 HEADING_RE = re.compile(r"^#{1,4} ", re.MULTILINE)
 READ_RE = re.compile(r"\bread `phases/([\w.-]+\.md)`", re.IGNORECASE)
+HEADER_NOTE_RE = re.compile(r"\A# .*\n\s*(?:>.*\n?)+")  # the title and the `>` lines under it
 
 
 def _load_index_checker():
@@ -74,7 +76,7 @@ def _follow_hand_overs(texts: dict[str, str], start: str, entry_names: set[str])
     """Where the hand-overs from `start` end: an entry file, or a reason they stop."""
     current, seen = start, {start}
     while True:
-        reads = READ_RE.findall(texts[current])
+        reads = READ_RE.findall(HEADER_NOTE_RE.sub("", texts[current]))
         if not reads:
             return f"nowhere ({current} reads no phase file)"
         current = reads[-1]
@@ -195,6 +197,18 @@ class TestChecksCanFail:
         errors = order_errors(root)
         assert len(errors) == 1, errors
         assert leads_to in errors[0]
+
+    def test_header_note_is_not_a_hand_over(self, pipeline):
+        """The note says where the file fits in; only the body is a step to follow."""
+        root = pipeline({"phases/build-end.md": (
+            "# Closing the build\n\n"
+            "> Loaded after the last task.\n"
+            "> Then go on to Phase 3 (read `phases/ship.md`).\n\n"
+            "Wait for the user.\n"
+        )})
+        errors = order_errors(root)
+        assert len(errors) == 1, errors
+        assert "leads to nowhere" in errors[0]
 
     @pytest.mark.parametrize("old, new", [
         ("Read `phases/build.md`", "Read `phases/ship.md`"),

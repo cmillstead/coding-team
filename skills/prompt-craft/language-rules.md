@@ -80,4 +80,4 @@ Put the rules that apply every time at the top. Move what is needed only in rare
 
 ## 9. Reuse a block that exists
 
-For a problem that several agents share, such as a failed MCP tool or a list that has to be finished, use the block in `skills/prompt-craft/patterns-catalog.md`. Agents that share a problem then follow the same rule.
+For a problem that several agents share, such as a failed MCP tool or a list that has to be finished, use the block in `~/.claude/skills/coding-team/skills/prompt-craft/patterns-catalog.md`. Agents that share a problem then follow the same rule.

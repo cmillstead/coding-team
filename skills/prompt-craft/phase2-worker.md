@@ -1,6 +1,6 @@
 ## As a Phase 2 Design Worker
 
-> Loaded from `skills/prompt-craft/SKILL.md` when /coding-team Phase 2 invokes it. The writing rules to judge by are in `skills/prompt-craft/language-rules.md`.
+> Loaded from `skills/prompt-craft/SKILL.md` when /coding-team Phase 2 invokes it. The writing rules to judge by are in `~/.claude/skills/coding-team/skills/prompt-craft/language-rules.md`.
 
 When the Team Leader spawns you as a specialist worker, your lens is:
 

@@ -10,7 +10,7 @@ When invoked standalone:
 - Fix a behavioral issue ("CC keeps doing X"): start at **Diagnose**
 - Improve an existing skill or prompt: start at **Audit**
 
-When invoked from /coding-team Phase 2: the Team Leader provides scope. Read `skills/prompt-craft/phase2-worker.md` for the Phase 2 lens.
+When invoked from /coding-team Phase 2: the Team Leader provides scope. Read `~/.claude/skills/coding-team/skills/prompt-craft/phase2-worker.md` for the Phase 2 lens.
 
 ---
 
@@ -42,7 +42,7 @@ Structure: **Role** (one line) → **Standalone preamble** (how to start when in
 
 ### 4. Language rules
 
-Read `skills/prompt-craft/language-rules.md` and apply it. It is the only home of the writing rules.
+Read `~/.claude/skills/coding-team/skills/prompt-craft/language-rules.md` and apply it. It is the only home of the writing rules.
 
 ### 5. Test the skill
 
@@ -54,7 +54,7 @@ Evaluate with the audit checklist (see Audit section below).
 
 List the agent's tools by name. A `ct-*` agent leaves out the Agent and Skill tools, so it cannot start the pipeline again from inside. An agent file without a `tools:` list inherits every tool.
 
-`skills/prompt-craft/patterns-catalog.md` has the blocks for steps 2, 6 and 10.
+`~/.claude/skills/coding-team/skills/prompt-craft/patterns-catalog.md` has the blocks for steps 2, 6 and 10.
 
 ---
 
@@ -67,7 +67,7 @@ Find the exact line that should produce behavior Y. If it doesn't exist, the fix
 
 ### Step 2: Check the wording
 
-Read `skills/prompt-craft/language-rules.md`, then look up the symptom:
+Read `~/.claude/skills/coding-team/skills/prompt-craft/language-rules.md`, then look up the symptom:
 
 | Symptom | Fix |
 |---|---|
@@ -106,7 +106,7 @@ In the next session: did the agent follow the instruction? If it held, note that
 
 ## Audit — Evaluate an Existing Skill or Prompt
 
-Read the file completely and read `skills/prompt-craft/language-rules.md`, then evaluate. For the standard blocks, see `skills/prompt-craft/patterns-catalog.md`.
+Read the file completely and read `~/.claude/skills/coding-team/skills/prompt-craft/language-rules.md`, then evaluate. For the standard blocks, see `~/.claude/skills/coding-team/skills/prompt-craft/patterns-catalog.md`.
 
 ### Behavioral alignment
 - [ ] Frontmatter `description` accurately describes triggers? No false positives/negatives?
@@ -128,7 +128,7 @@ Read the file completely and read `skills/prompt-craft/language-rules.md`, then 
 - [ ] Agents that work through a list: count asked for and compared?
 - [ ] Agents that review: finding integrity, and what to do when the review cannot be completed?
 - [ ] Escalation paths explicit (BLOCKED, NEEDS_CONTEXT)?
-- [ ] Within the line limits in `skills/prompt-craft/patterns-catalog.md` section 7?
+- [ ] Within the line limits in `~/.claude/skills/coding-team/skills/prompt-craft/patterns-catalog.md` section 7?
 
 ### Prompt template quality (agent/prompt template files)
 - [ ] Full context provided? Output format specified? Failure handling?

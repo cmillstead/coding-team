@@ -2,7 +2,7 @@
 
 > Loaded from `skills/prompt-craft/SKILL.md` (Create step 6 and Audit) and from `skills/prompt-craft/language-rules.md` rule 9.
 
-Blocks and checks for problems that several agents share. Use them when writing or auditing agent definitions (`agents/*.md`), phase files (`phases/*.md`) and skills (`skills/*/SKILL.md`). How to word anything else is in `skills/prompt-craft/language-rules.md`.
+Blocks and checks for problems that several agents share. Use them when writing or auditing agent definitions (`agents/*.md`), phase files (`phases/*.md`) and skills (`skills/*/SKILL.md`). How to word anything else is in `~/.claude/skills/coding-team/skills/prompt-craft/language-rules.md`.
 
 ---
 
