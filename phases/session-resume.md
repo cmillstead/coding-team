@@ -65,9 +65,16 @@ A commit shows that something was built. It does not show that it was reviewed. 
 | Review of the plan, and Codex on the plan | The plan is `in-progress`. It is set to that only after both |
 | Review of a task, with its fix and fix look | The **next** task has commits, because a task starts only when the one before it is closed. So the last task with commits has no proof of its own |
 | Full suite and linter on the finished branch | None. Run them |
-| QA review, and Codex on the finished diff | `- [x] Second-opinion review` in the plan, without a `skip:`. Codex runs after QA, so the tick proves both. If code was committed after the plan file last changed, the tick does not cover it, and both run again |
+| QA review, and Codex on the finished diff | `- [x] Second-opinion review` in the plan, without a `skip:`. Codex runs after QA, so the tick proves both. If code was committed after the plan file last changed, the tick does not cover it, and both run again. "Is the tick newer than the code" below says how to compare |
 
 A skip on that line, whoever set it, says nothing about QA.
+
+**Is the tick newer than the code?** Compare two times, in seconds:
+
+- **The plan.** If git tracks it and it is unmodified, the time of its last commit: `git -C <checkout with the plan> log -1 --format=%ct -- <plan>`. The file time is no use then, because switching branches renews it. Otherwise the file time: `python3 -c "import os,sys; print(int(os.path.getmtime(sys.argv[1])))" <plan>`.
+- **The code.** The last commit on the feature branch that changed something other than the plan and the completion records: `git -C <worktree> log -1 --format=%ct <branch> -- . ':!<plan, from the repo root>' ':!docs/retros' ':!memory/decisions' ':!docs/team-memory*.md'`.
+
+The tick covers the code only if the plan's time is the later one. If the two are equal, or you are in doubt, run both checks.
 
 A handoff counts as proof only if it names the check and the commits it covered, and git shows those commits with nothing added to the task since. "Reviewed" on its own is not enough.
 

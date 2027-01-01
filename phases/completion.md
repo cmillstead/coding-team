@@ -15,7 +15,7 @@ Read `~/.claude/reference/user-facing-translation.md` before you write to the us
 - `skip: Trivial tier`, and the final tier is Trivial
 - `skip: Codex not installed`, and it is not installed now
 
-Otherwise go back to `phases/post-execution-review.md` and do that step first. Check this yourself: the lifecycle hook accepts any `skip:`, also one that no longer holds.
+Otherwise go back to `phases/post-execution-review.md` and do that step first. That is also the way if Codex is installed but cannot run (not logged in, usage limit, crash): the user decides there, and only their own skip settles the gate. Check this yourself: the lifecycle hook accepts any `skip:`, also one that no longer holds.
 
 **The rest:**
 
@@ -78,27 +78,37 @@ Which option?
 
 The base branch is the one this branch came from. If that is main or master, add "(not possible on <base-branch>, choose 2)" to option 1: local merges there are blocked. For option 2 you can mention `/release`, which does it with more checks.
 
-Wait for the answer. Nothing is merged, pushed or deleted before it.
+At Small, Medium and Large, add this question to the same message, below the options:
+
+> Were any architectural or design decisions made during this feature? (e.g., "chose X over Y because Z", "this API uses polling not webhooks because...", "we keep the old table for backward compat until...")
+>
+> If yes, I'll write a decision record to `memory/decisions/`.
+
+Wait for the choice. Nothing is merged, pushed or deleted before it. If the user chooses and says nothing about decisions, none are recorded. Do not ask again: the user may have left, and the choice would then wait for an answer.
 
 ## 4. Save what was learned
 
 Do this before you carry out the choice. The files in the repo then travel with the branch, and the worktree is clean at the end.
 
+Save them in the worktree that has the feature branch checked out, also when your session sits in the main checkout. On main they cannot be committed, and they would then block the last edit of the plan in step 7. Only a file that git ignores (`git check-ignore <path>`) goes into the main checkout, because it would be deleted together with the worktree.
+
 | Record | When | How |
 |---|---|---|
-| Completion summary | Small, Medium, Large | Save it to `docs/retros/YYYY-MM-DD-<feature-slug>-completion.md` in the repo. Later planning and `/retrospective` use it |
+| Completion summary | Small, Medium, Large | Save it to `docs/retros/YYYY-MM-DD-<feature-slug>-completion.md`. Later planning and `/retrospective` use it |
 | Decision log and memory | Small, Medium, Large | Read `phases/completion-reference.md` and follow it |
 | Wiki article | Medium, Large. At Small only if the summary has a recurring pattern. Never from an empty summary. The user can ask for one at any tier ("write wiki article") | Read `phases/wiki-generation.md` and follow it |
 
-Then commit the new files in this repo: `docs: completion records for <feature>`.
+Then commit the new and changed files in that worktree: `docs: completion records for <feature>`. Stage and commit in two separate calls, so that the guard can see that only documentation is staged.
 
-**If the user chose "Discard",** the branch goes and its files with it. Write nothing into the repo and no wiki article. Write only the episode, step 3 in `phases/memory-nudge.md`, and put the summary and the decisions worth keeping in it. At Trivial, skip that too.
+**The plan goes into this commit too, at every tier, if git does not ignore it** (`git check-ignore -q <plan>` exits 1). It was armed and ticked since its last commit, and a changed plan stops the checkout in step 5. It is still `in-progress` here; step 7 closes it. If the plan is in another checkout, copy it to the same path in this worktree and commit the copy. Leave the original for now, because the hooks read that one.
+
+**If the user chose "Discard",** the branch goes and its files with it. Write no records into the repo and no wiki article. Commit only the plan, and only if it is in the same checkout as the branch. Write the episode, step 3 in `phases/memory-nudge.md`, and put the summary and the decisions worth keeping in it. At Trivial, skip the episode too.
 
 ## 5. Carry out the choice
 
 **Merge locally,** only if the base branch is not main or master:
 
-1. Check out the base branch and run `git pull --ff-only`. A plain pull can create a merge nobody asked for.
+1. If you copied the plan in step 4, put the original back first: `git checkout -- <plan>`, or delete it if git does not track it there. Git refuses the merge otherwise, and the merge brings the plan back. Then check out the base branch and run `git pull --ff-only`. A plain pull can create a merge nobody asked for.
 2. Merge, and run the tests on the result. If they fail, stop and tell the user. The feature branch is still there.
 3. Remove the worktree if there is one (`skills/worktree/SKILL.md`), then delete the feature branch.
 
@@ -107,7 +117,8 @@ Then commit the new files in this repo: `docs: completion records for <feature>`
 1. At Small, Medium and Large, first run the full tests, the linter, and type checking if the project has it. If one fails, an implementer fixes it before the push: CI will not see it differently. At Trivial the earlier run is enough.
 2. Push, and create the pull request with a summary and a test plan.
 3. Follow "CI Fix Protocol" below.
-4. Merge only when the user says so, also when CI is green.
+4. When CI is green, there is no CI, or the user has decided what happens to a red pull request, go on with step 6. Do not wait for the merge: it may come days later, and until then the metrics would be missing and the plan would stay open.
+5. Merge only when the user says so, also when CI is green. If they say so before step 7 is done, finish steps 6 and 7 first, so that the merge includes the closed plan.
 
 **Keep as-is:** tell the user the name of the branch and the path of the worktree.
 
@@ -115,7 +126,7 @@ Then commit the new files in this repo: `docs: completion records for <feature>`
 
 ### CI Fix Protocol
 
-After a push, read `phases/ci-fix-protocol.md` and follow it. It covers watching CI, sorting out a failure, the limit of 3 fix attempts, and what happens to a red pull request when the user does not answer.
+After a push, read `phases/ci-fix-protocol.md` and follow it. It covers watching CI, sorting out a failure, the limit of 3 fix attempts, and what happens to a red pull request when the session ends.
 
 ## 6. Harness Metrics Capture
 
@@ -190,7 +201,17 @@ You do this yourself, after everything above. With the Edit tool, change `status
 
 `hooks/clean-tree-gate.py` refuses the edit while a worktree has uncommitted work that is new since the plan was armed. "Check the report" in `phases/execution.md` says what counts as new. Commit that work, or discard it if it is garbage, and try again.
 
-If the plan file itself was removed with a discarded branch, there is nothing to mark.
+If git does not ignore the plan (`git check-ignore -q <plan>` exits 1), commit this edit too, as `docs: close plan <feature>`. Otherwise the history keeps an `in-progress` plan, and the next job finds it.
+
+| Choice | Where the edit is committed |
+|---|---|
+| Merge locally | On the base branch. The merge brought the plan there |
+| Pull request | On the feature branch. Then push, and watch CI once more. The push needs a test and a lint run that passed in the last 30 minutes |
+| Keep as-is | On the feature branch, without a push |
+| Discard, or a red pull request closed with its branch | On the base branch, if the plan is still there. If it went with the branch, there is nothing to mark |
+
+- **You copied the plan into a worktree in step 4, and the choice was "Pull request" or "Keep as-is":** edit the original, because the hooks read that one. Copy it over again and commit it in the worktree. Then put the original back with `git checkout -- <plan>`, or delete it if git does not track it there. Left as it is, it blocks the later pull that brings the merged plan.
+- **The commit would land on main or master,** after "Discard" or because the pull request is already merged: the guard refuses it there. Commit on a new branch, `docs/close-<feature>`, and tell the user that it needs a pull request.
 
 ### Tell the user
 

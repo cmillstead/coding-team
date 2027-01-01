@@ -12,7 +12,7 @@ Write without asking first. These files are easy to change, and step 4 shows the
 
 Look for what the session found out about the codebase: schema shapes, auth patterns, API contracts, module boundaries, configuration quirks, performance.
 
-Read `docs/team-memory.md` in the project repo and add what is not there yet. If the file does not exist, create it with the Write tool:
+Read `docs/team-memory.md` in the worktree that has the feature branch checked out, and add what is not there yet. If the file does not exist, create it with the Write tool:
 
 ````markdown
 # Team Memory

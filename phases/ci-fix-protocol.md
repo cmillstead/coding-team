@@ -78,6 +78,6 @@ After 3 fix attempts that did not turn CI green, ask the user:
 > 2. Keep the pull request open (you take it from here)
 > 3. Let me try a different approach
 
-## If the user does not answer
+## If the session ends while CI is red
 
-A pull request with failing CI stays open only if the user chose that. If the session ends and a question above has no answer, close the pull request and delete its branch: `gh pr close "$PR_NUM" --delete-branch`. A forgotten one keeps sending failure mails for as long as it is open. The commits stay with the closed pull request on GitHub, which can restore the branch. Tell the user what you closed.
+A pull request with failing CI stays open only if the user chose that. If the session ends, CI is red and the user has not chosen to leave it open, close the pull request and delete its branch: `gh pr close "$PR_NUM" --delete-branch`. This holds whatever the cause, and also when no question was asked yet, such as after a configuration failure or during fix attempt 1 or 2. A forgotten one keeps sending failure mails for as long as it is open. The commits stay with the closed pull request on GitHub, which can restore the branch. Tell the user what you closed.

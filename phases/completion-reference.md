@@ -4,15 +4,11 @@
 
 ## Decision log
 
-Records live in one place: `memory/decisions/` in the project repo. Resumed sessions look for them there.
+Records live in one place: `memory/decisions/`, in the worktree that has the feature branch checked out. They reach the base branch with the merge, and resumed sessions look for them there.
 
-Ask the user:
+The user was asked about decisions together with the four options, in step 3 of `phases/completion.md`. Do not ask again. If the answer names none, go on with "Memory" below.
 
-> Were any architectural or design decisions made during this feature? (e.g., "chose X over Y because Z", "this API uses polling not webhooks because...", "we keep the old table for backward compat until...")
->
-> If yes, I'll write a decision record to `memory/decisions/`.
-
-Write each decision the user gives you to `memory/decisions/YYYY-MM-DD-<slug>.md` with the Write tool:
+Write each decision the user gave you to `memory/decisions/YYYY-MM-DD-<slug>.md` with the Write tool:
 
 ```markdown
 ---
@@ -37,7 +33,7 @@ type: project
 [What would break if reversed without understanding why]
 ```
 
-Record only what the user names. The log holds what people know about their reasons, and a decision you inferred would look just as certain. If there is none, go on.
+Record only what the user names. The log holds what people know about their reasons, and a decision you inferred would look just as certain.
 
 ## Memory
 

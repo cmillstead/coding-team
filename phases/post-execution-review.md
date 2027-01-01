@@ -17,6 +17,8 @@ Use the final tier from "Final tier" in `phases/execution.md`. If it was not wor
 | Codex is not installed | Skip it and tell the user now that this gate did not run. Write `- [ ] Second-opinion review (skip: Codex not installed)` on the line, and name it under "Gates not run" in Phase 6. This skip holds only as long as it is true |
 | Small, Medium or Large | Run `/second-opinion review` on the whole diff. It is required, so do not ask |
 
+**Codex is installed but cannot run,** because it is not logged in, a usage limit is reached or it crashes: tell the user what happened, with the exact error, and wait for their choice: 1. they solve it and you run the review, or 2. they skip it and say why. That skip is the user's override, below. Do not skip it on your own: the review is required, and "Codex not installed" would be untrue.
+
 **The challenge.** Also run `/second-opinion challenge` if one of these is true:
 
 - the tier matrix in `phases/task-weight.md` calls for it: Medium or Large, and the diff touches a trust boundary
@@ -45,7 +47,9 @@ These signals show the user why the review matters here. They do not decide whet
 1. **First round.** Run the review, and then the challenge if it is called for, both on the same diff.
 2. **Triage** all findings together with the table in `phases/audit-loop.md`. That table decides, not the severity Codex gave. A hardening item or an older problem goes to the tracker as the table says. Every finding gets an outcome; that it was there before is not a reason to leave it out.
 3. **Fix once.** Send one implementer the real defects, check its report as in step 4 of `phases/execution.md`, and run the full suite. Putting off a real defect needs the user's approval. If nothing was accepted, there is no second round: go to "Check the checklist line" below.
-4. **Second round.** Run the review again on the whole diff, so that Codex sees the fixes, and triage what it raises. If the user skipped the review and only the challenge ran, check its fixes yourself instead and name them in the completion summary.
+
+   If round 1 leads to fixes, the checklist line says `- [ ] Second-opinion review` from now until round 2 has been triaged. `/second-opinion` ticks it after any round, so set it back if it did. A resumed session takes the tick as proof that Codex is finished, and would leave out round 2. A skip by the user stays as it is.
+4. **Second round.** Run the review again on the whole diff, so that Codex sees the fixes, and triage what it raises. Only then is the line ticked. If the user skipped the review and only the challenge ran, check its fixes yourself instead and name them in the completion summary.
 
 Two rounds is the limit (`skills/second-opinion/SKILL.md`, Mode 1), because later rounds mostly find flaws in the fixes of the round before. Real defects that are open after the second round go to the user, each with your recommendation: fix it or accept it. Read `~/.claude/reference/user-facing-translation.md` before you write that. Nobody reviews a fix made after this point, so check it yourself, run the full suite, and name it in the completion summary.
 
