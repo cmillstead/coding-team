@@ -18,7 +18,7 @@ A build that arrives with a plan skips Phase 4, so nobody re-derives what the pl
 - (d) a construction-over-policing consideration for any enforcement design
 - (e) a stop-line, set in advance, for the review loop it will enter
 
-If one that applies is missing, return to planning and add it. Exempt: a trivial single-file change of ≤20 lines (see `reference/process-rules-enforcement-design.md`).
+If one that applies is missing, return to planning and add it. Only a Trivial change is exempt: one file, 20 lines or fewer, and no risk signal (`phases/task-weight.md`). The reason is in `reference/process-rules-enforcement-design.md`.
 
 ### Codex has reviewed the plan
 

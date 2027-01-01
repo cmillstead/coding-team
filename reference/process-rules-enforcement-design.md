@@ -72,10 +72,10 @@ The advisor reads the primary artifact, never a summary of it.
 
 ## Proportionality exemption (a ruled decision, not a gap)
 
-The skip-path pre-flight (in `phases/execution.md`) and the planning gates do NOT apply to the
-trivial path: a single-file change of ≤20 lines routed directly to Phase 5. The overhead of
-inventory, falsifier spikes, and stop-lines isn't justified at that size. This exemption is a
-deliberate decision, recorded here so it reads as ruled rather than forgotten.
+The skip-path pre-flight (in `phases/execution.md`) and the planning gates apply to every change
+except a Trivial one: one file, 20 lines or fewer, and no risk signal (`phases/task-weight.md`).
+The overhead of inventory, falsifier spikes, and stop-lines isn't justified at that size and risk.
+This exemption is a deliberate decision, recorded here so it reads as ruled rather than forgotten.
 
 ## Related
 
