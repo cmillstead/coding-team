@@ -292,6 +292,253 @@ class TestIsBroadAdd:
         )
         assert result.stdout.strip() == "False"
 
+    @pytest.mark.parametrize("cmd,expected", [
+        ("git status && git add -A", True),
+        ("git add -u", True),
+        ("git add --update", True),
+        ("git add -Av", True),
+        ("git add -nu", True),
+        ("git stage -A", True),
+        ("git add ./", True),
+        ("git add '*'", True),
+        ("git add :/", True),
+        ("git add -- -A", True),
+        ("git status\ngit add .", True),
+        ("(git add -A)", True),
+        ("git add src/a.py tests/test_a.py", False),
+        ("git add -p src/a.py", False),
+        ("git add -- src/a.py", False),
+        ("git add 'a b.py' c.py", False),
+        ("git commit -m 'git add -A'", False),
+        ("echo git add -A", False),
+    ])
+    def test_broad_add_truth_table(self, cmd, expected):
+        assert _git_lib(f"git.is_broad_add({cmd!r})") is expected
+
+
+def _git_lib(expression: str):
+    """Evaluate *expression* against the real `_lib.git` in a child; return its JSON value."""
+    result = run_python(
+        "import json\n"
+        "from _lib import git\n"
+        f"print(json.dumps({expression}))\n"
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+class TestTokenizeChecked:
+    def test_balanced_command_tokenises_and_reports_ok(self):
+        assert _git_lib("git.tokenize_checked('git add \"a b.py\" c.py')") == [
+            ["git", "add", "a b.py", "c.py"], True,
+        ]
+
+    def test_unbalanced_quote_gives_whitespace_tokens_and_reports_failure(self):
+        assert _git_lib("git.tokenize_checked('git add \".env')") == [
+            ["git", "add", '".env'], False,
+        ]
+
+    def test_non_string_gives_no_tokens_and_reports_failure(self):
+        assert _git_lib("git.tokenize_checked(None)") == [[], False]
+
+    def test_private_tokenizer_returns_the_same_tokens(self):
+        command = "git add f&&git commit -m 'a;b'"
+        assert _git_lib(f"git._tokenize({command!r})") == _git_lib(
+            f"git.tokenize_checked({command!r})[0]"
+        )
+
+    @pytest.mark.parametrize("command,expected", [
+        ('git add ".env', True),
+        ("git add 'secrets.pem", True),
+        ('echo "unbalanced', True),
+        ("git add .env", False),
+        ("", False),
+    ])
+    def test_git_parse_failed(self, command, expected):
+        assert _git_lib(f"git.git_parse_failed({command!r})") is expected
+
+    @pytest.mark.parametrize("command,expected", [
+        ('git add ".env', True),
+        ('git status && git add ".', True),
+        ('git stage "x', True),
+        ('x=$(git add ".env)', True),
+        ('echo "unbalanced', False),
+        # A separator between `git` and `add` means they are different commands.
+        ('git status; echo "add', False),
+        ('git status\necho "add', False),
+        ('echo "gitadd', False),
+    ])
+    def test_mentions_git_staging(self, command, expected):
+        assert _git_lib(f"git.mentions_git_staging({command!r})") is expected
+
+
+class TestMultiLineAndGroupedInvocations:
+    def test_second_line_is_its_own_invocation(self):
+        """The first invocation's args stop at the newline."""
+        assert _git_lib("git.git_invocations('git status --short\\ngit add -A')") == [
+            ["status", ["--short"]], ["add", ["-A"]],
+        ]
+
+    def test_newline_inside_quotes_does_not_split(self):
+        command = 'git commit -m "fix: x\ngit add -A"'
+        assert _git_lib(f"git.git_invocations({command!r})") == [
+            ["commit", ["-m", "fix: x\ngit add -A"]],
+        ]
+
+    def test_backslash_newline_joins_the_lines(self):
+        command = "git add src/a.py \\\ntests/test_a.py"
+        assert _git_lib(f"git.git_invocations({command!r})") == [
+            ["add", ["src/a.py", "tests/test_a.py"]],
+        ]
+
+    def test_crlf_line_ending_still_splits(self):
+        subcommands = _git_lib("sorted(git.git_subcommands('git status\\r\\ngit add -A'))")
+        assert subcommands == ["add", "status"]
+
+    @pytest.mark.parametrize("command", [
+        "(git add .env)",
+        "( git add .env)",
+        "((git add .env))",
+        "{ git add .env; }",
+        "`git add .env`",
+        "$(git add .env)",
+        "<(git add .env)",
+        "echo $(git add .env)",
+        "git add .env; echo x",
+        "git add .env;echo x",
+        "if true; then git add .env; fi",
+        "(/usr/bin/git add .env)",
+    ])
+    def test_grouped_add_yields_the_bare_path(self, command):
+        assert _git_lib(f"git.extract_file_paths({command!r})") == [".env"]
+
+    def test_backtick_wrapped_subcommand_loses_its_closing_backtick(self):
+        assert _git_lib("git.git_invocations('`git status`')") == [["status", []]]
+
+    def test_substitution_inside_an_add_is_seen_as_both_commands(self):
+        command = "git add $(git ls-files -m)"
+        assert _git_lib(f"sorted(git.git_subcommands({command!r}))") == ["add", "ls-files"]
+
+    @pytest.mark.parametrize("command", [
+        'echo "(git add .env)"',
+        "echo '$(git add .env)'",
+        "echo git add .env",
+    ])
+    def test_quoted_or_argument_mention_is_not_an_invocation(self, command):
+        assert _git_lib(f"git.git_invocations({command!r})") == []
+
+    def test_substitution_as_global_option_value_is_unchanged(self):
+        """`-C $(pwd)`: the opener is NOT padded, so this parses as it always did."""
+        assert _git_lib("git.git_invocations('git -C $(pwd) add src/a.py')") == [
+            [")", ["add", "src/a.py"]],
+        ]
+        assert _git_lib("git.git_invocations('git -C \"$(pwd)\" status')") == [["status", []]]
+
+    @pytest.mark.parametrize("command,expected", [
+        ("git add src/a.py tests/test_a.py", ["src/a.py", "tests/test_a.py"]),
+        ("git status && git add .env", [".env"]),
+        ("git add src/a.py && git stage secrets.pem", ["src/a.py", "secrets.pem"]),
+        ("git add -p src/a.py", ["src/a.py"]),
+        ("git add -- -dash.pem", ["-dash.pem"]),
+        ("git -C /abs/repo add a.py", ["a.py"]),
+        ("git commit -m x a.py", []),
+        ("git status", []),
+    ])
+    def test_extract_file_paths_reads_every_add_in_the_chain(self, command, expected):
+        assert _git_lib(f"git.extract_file_paths({command!r})") == expected
+
+
+class TestAddPathsUnreadable:
+    @pytest.mark.parametrize("command,expected", [
+        ("git add --pathspec-from-file=list.txt", True),
+        ("git add --pathspec-from-file list.txt", True),
+        ("git add --pathspec-file-nul --pathspec-from-file=-", True),
+        ('git add "$FILE"', True),
+        ("git add $(git ls-files -m)", True),
+        ("git add `cat list.txt`", True),
+        ("git add ':(glob)**/*.py'", True),
+        ("git add -- '$x'", True),
+        ("git stage $FILES", True),
+        ("git status && git add $FILES", True),
+        ("git add src/a.py", False),
+        ("git add -- src/a.py", False),
+        ("git add -p src/a.py", False),
+        ("(git add src/a.py)", False),
+        ("git commit -m '$x'", False),
+        # Unbalanced quote: whitespace tokens, nothing unreadable among them.
+        ('git add ".env', False),
+        ('git add "$FILE', True),
+    ])
+    def test_truth_table(self, command, expected):
+        assert _git_lib(f"git.add_paths_unreadable({command!r})") is expected
+
+
+class TestCommitStagesBroadly:
+    @pytest.mark.parametrize("command,expected", [
+        ('git commit -a -m "fix: x"', True),
+        ('git commit -am "fix: x"', True),
+        ('git commit -qam "fix: x"', True),
+        ('git commit --all -m "fix: x"', True),
+        ('git commit -m "fix: x" .', True),
+        ('git commit -m "fix: x" -- .', True),
+        ('git commit -m "fix: x" ./', True),
+        ("git commit -m x '*'", True),
+        ("git commit -m x :/", True),
+        ("git commit -m x ':(glob)**'", True),
+        ('git commit --pathspec-from-file=list.txt -m "fix: x"', True),
+        ("git commit --pathspec-from-file list.txt -m x", True),
+        ("git add f.py && git -C /abs/repo commit -a -m x", True),
+        ("git status\ngit commit -a -m x", True),
+        ("(git commit -a -m x)", True),
+        ('git commit -m "fix: handle -a flag"', False),
+        ("git commit -m a", False),
+        ("git commit -ma", False),
+        ("git commit -m -a", False),
+        ("git commit --message -a", False),
+        ("git commit --message=-a", False),
+        ("git commit -F .", False),
+        ("git commit --author . -m x", False),
+        ('git commit -m "fix: dot . in message"', False),
+        ('git commit -m "fix: x" src/a.py', False),
+        ('git commit -m "fix: x" -- src/a.py', False),
+        ("git commit -F msg.txt", False),
+        ("git commit --amend --no-edit", False),
+        ("(git commit -m x)", False),
+        ("git add -A", False),
+        ("echo git commit -a", False),
+        # Unbalanced quote: whitespace tokens still show the -a.
+        ('git commit -a -m "fix: x', True),
+        ('git commit -m "fix: x', False),
+    ])
+    def test_truth_table(self, command, expected):
+        assert _git_lib(f"git.commit_stages_broadly({command!r})") is expected
+
+
+class TestStagingHelpersNeverRaise:
+    HELPERS = (
+        "tokenize_checked", "git_parse_failed", "mentions_git_staging",
+        "git_invocations", "is_broad_add", "extract_file_paths",
+        "add_paths_unreadable", "commit_stages_broadly",
+    )
+
+    def test_none_empty_and_100kb_inputs_return_without_raising(self):
+        # Arrange: each awkward input, including a 100 kB one with an unbalanced quote.
+        code = (
+            "from _lib import git\n"
+            "big = 'git add a.py && git commit -m x; ' * 3200\n"
+            "assert len(big) > 100_000\n"
+            "inputs = [None, '', big, big + '\"', 'git ' * 26000 + '\"']\n"
+            f"for name in {self.HELPERS!r}:\n"
+            "    for value in inputs:\n"
+            "        getattr(git, name)(value)\n"
+            "print('ok')\n"
+        )
+        # Act
+        result = run_python(code)
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "ok"
+
 
 # ---------------------------------------------------------------------------
 # block / allow / allow_with_reason
@@ -1558,13 +1805,22 @@ class TestHeadAnchoredGitDetection:
         "grep git commit file",
         "ls # git commit here",
         "printf git push",
-        "for s in $(git ls-remote --heads o); do echo $s; done",
         'track add "note: git commit -m foo"',
         "python3 -c \"re.search('git commit', x)\"",
     ])
     def test_git_in_argument_position_is_not_an_invocation(self, command):
         """echo/grep/comment/quoted mentions of a git command must parse to []."""
         assert self._invocations(command) == []
+
+    def test_git_inside_a_command_substitution_is_an_invocation(self):
+        """`$(git ls-remote ...)` RUNS git, so it is reported like any other call.
+
+        This command used to parse to [] (the `$(git` token was not recognised),
+        which is also what let `$(git add .env)` past every gate. A read-only
+        subcommand such as ls-remote is reported but trips no gate.
+        """
+        command = "for s in $(git ls-remote --heads o); do echo $s; done"
+        assert [inv[0] for inv in self._invocations(command)] == ["ls-remote"]
 
     def test_real_leading_commit_still_parsed(self):
         assert self._invocations("git commit -m x") == [["commit", ["-m", "x"]]]

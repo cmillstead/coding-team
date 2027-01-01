@@ -5,7 +5,8 @@ Combines secret-guard, branch-guard, and pre-completion-checklist into a single
 hook with deterministic execution order:
 
 PreToolUse on Bash:
-  1. Secret check — block git add of secret files or broad adds
+  1. Staging checks — block a git add/stage, anywhere in the command, that is
+     broad, names a secret file, or cannot be read; block git commit -a
   2. Branch check — block commit/push/merge on main/master
   3. Verification checklist — require test+lint PASSED before commit/push
   Track verification commands for checklist state.
@@ -1101,8 +1102,6 @@ def main():
         )
         return
 
-    git_subcmd = git.extract_git_command(command)
-
     # --- Track verification commands in PreToolUse too (fallback if PostToolUse misses) ---
     # Wrapped fail-open: if state.py or /tmp raises any exception (restricted sandbox,
     # unexpected exception type), swallow it and continue — verification tracking is
@@ -1130,8 +1129,35 @@ def main():
         except Exception:
             pass  # fail-open: treat as no state recorded; never propagate
 
-    # --- 1. Secret check (git add) ---
-    if git_subcmd == "add":
+    # --- 1. Staging checks (git add / git stage, anywhere in the command) ---
+    # Order matters: each check trusts less than the one after it. A command
+    # that cannot be tokenized is refused before anything reads its tokens, and
+    # a file list the guard cannot see is refused before the checks that need
+    # to see it.
+    if git.git_parse_failed(command) and git.mentions_git_staging(command):
+        # Decided on the raw text, not on has_git_subcommand: with an unbalanced
+        # quote the tokens are a whitespace split and cannot be relied on to
+        # show the add at all.
+        output.block(
+            "BLOCKED: Cannot parse this `git add` (unbalanced quote). "
+            "Re-run it with balanced quotes.\n\n"
+            "With a quote left open the guard cannot tell which files the command "
+            "stages, so it cannot check them for secrets or for a broad add."
+        )
+        return
+
+    if git.has_git_subcommand(command, "add", "stage"):
+        if git.add_paths_unreadable(command):
+            output.block(
+                "BLOCKED: Cannot inspect what this `git add` stages. "
+                "Name the files literally.\n\n"
+                "The file list comes from a variable, a command substitution, "
+                "pathspec magic (`:(...)`) or --pathspec-from-file, so the guard "
+                "cannot check it for secret files.\n"
+                "Use explicit file listing instead: git add file1.py file2.py"
+            )
+            return
+
         # Broad add check
         if git.is_broad_add(command):
             output.block(
@@ -1165,6 +1191,17 @@ def main():
             )
             output.block(msg)
             return
+
+    # --- 1b. Commit that stages for itself (git commit -a / broad pathspec) ---
+    # `git commit -a` is `git add -u` plus a commit: it stages every tracked
+    # change without any `git add` for the checks above to read.
+    if git.commit_stages_broadly(command):
+        output.block(
+            "BLOCKED: this `git commit` stages every tracked change (`-a` or a broad "
+            "pathspec), including edits you did not make. Stage files by name with "
+            "`git add <files>`, then commit."
+        )
+        return
 
     # --- 2. Branch check (commit/push/merge) ---
     # ORDERING DEPENDENCY (do not reorder): this gate returns early on BOTH an

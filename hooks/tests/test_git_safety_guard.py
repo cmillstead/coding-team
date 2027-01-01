@@ -56,6 +56,51 @@ def _init_feature_repo(path: Path) -> None:
     (path / "Makefile").touch()
 
 
+# One distinctive phrase per staging rule, so a test can say WHICH rule blocked.
+_BROAD_ADD_RULE = "adds ALL files"
+_SECRET_FILE_RULE = "targets secret/credential file(s)"
+_UNPARSEABLE_ADD_RULE = "Cannot parse this `git add` (unbalanced quote)"
+_UNREADABLE_ADD_RULE = "Cannot inspect what this `git add` stages"
+_BROAD_COMMIT_RULE = "this `git commit` stages every tracked change"
+_STAGING_RULES = (
+    _BROAD_ADD_RULE, _SECRET_FILE_RULE, _UNPARSEABLE_ADD_RULE,
+    _UNREADABLE_ADD_RULE, _BROAD_COMMIT_RULE,
+)
+
+
+def _staging_rules_in(reason: str) -> list[str]:
+    """The staging rules whose message appears in *reason*."""
+    return [rule for rule in _STAGING_RULES if rule in reason]
+
+
+@pytest.fixture
+def staging_repo(tmp_path):
+    """A real git repo on a feature branch with no build markers.
+
+    With no markers the verification checklist does not apply, so any block the
+    guard prints for a command run here comes from a staging or branch rule.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _make_repo_on_branch(repo, branch="feat/staging")
+    return repo
+
+
+def _guard_reason(command: str, repo: Path, make_event) -> str:
+    """Run the real guard on *command* from *repo*; return its block reason, or ''.
+
+    The command is only handed to the hook as event JSON; it is never executed.
+    """
+    result = _run_guard_in_bare_env(make_event("Bash", command=command), repo)
+    assert result.returncode == 0, f"hook crashed on {command!r}: {result.stderr!r}"
+    assert "HOOK CRASH" not in result.stdout, result.stdout
+    if result.stdout.strip() == "":
+        return ""
+    parsed = json.loads(result.stdout)
+    assert parsed["decision"] == "block", f"unexpected hook output: {result.stdout!r}"
+    return parsed["reason"]
+
+
 class TestSecretGuard:
     def test_blocks_git_add_env(self, run_hook, make_event):
         event = make_event("Bash", command="git add .env")
@@ -79,6 +124,233 @@ class TestBroadAddGuard:
         assert result.parsed is not None
         assert result.parsed["decision"] == "block"
         assert "broad" in result.parsed["reason"].lower() or "git add" in result.parsed["reason"].lower()
+
+    @pytest.mark.parametrize("command", [
+        "git status && git add -A",
+        "git add -u",
+        "git add --update",
+        "git add -Av",
+        "git stage -A",
+        "git add ./",
+    ])
+    def test_broad_add_anywhere_in_the_chain_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, f"{command!r} was not blocked as a broad add: {reason!r}"
+
+    @pytest.mark.parametrize("command", ["git add -A", "git add .", "git add -- -A"])
+    def test_broad_add_that_was_already_blocked_stays_blocked(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, f"{command!r} lost its broad-add block: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git add src/a.py tests/test_a.py",
+        "git add -p src/a.py",
+        'git add "my file.py"',
+        "git add 'a b.py' c.py",
+        "git add -- src/a.py",
+    ])
+    def test_add_of_named_files_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"an explicit add must not be blocked: {command!r} -> {reason!r}"
+
+
+class TestSecretInChain:
+    """A secret file staged by ANY add in the chain is blocked, not only by the first."""
+
+    @pytest.mark.parametrize("command", [
+        "git status && git add .env",
+        "git add src/a.py && git add secrets.pem",
+    ])
+    def test_secret_add_later_in_the_chain_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _SECRET_FILE_RULE in reason, f"{command!r} was not blocked as a secret add: {reason!r}"
+
+    def test_chain_of_safe_adds_is_silent(self, make_event, staging_repo):
+        # Act
+        reason = _guard_reason("git add src/a.py && git add tests/test_a.py", staging_repo, make_event)
+        # Assert
+        assert reason == ""
+
+
+class TestStagingParseFailure:
+    """An add whose quotes do not balance cannot be read, so it is refused."""
+
+    @pytest.mark.parametrize("command", [
+        'git add ".env',
+        "git add 'secrets.pem",
+        'git add "-A',
+        'git status && git add ".',
+    ])
+    def test_add_with_unbalanced_quote_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _UNPARSEABLE_ADD_RULE in reason, f"{command!r} was not refused as unparseable: {reason!r}"
+
+    def test_unbalanced_quote_without_an_add_is_silent(self, make_event, staging_repo):
+        # Act
+        reason = _guard_reason('echo "unbalanced', staging_repo, make_event)
+        # Assert
+        assert reason == ""
+
+
+class TestUnreadableAddPaths:
+    """An add whose file list the guard cannot read literally is refused."""
+
+    @pytest.mark.parametrize("command", [
+        "git add --pathspec-from-file=list.txt",
+        "git add --pathspec-from-file list.txt",
+        "git add --pathspec-file-nul --pathspec-from-file=-",
+        'git add "$FILE"',
+        "git add $(git ls-files -m)",
+        "git add `cat list.txt`",
+        "git add ':(glob)**/*.py'",
+    ])
+    def test_add_with_uninspectable_paths_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _UNREADABLE_ADD_RULE in reason, f"{command!r} was not refused as unreadable: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git add src/a.py",
+        "git add -- src/a.py",
+        "git add -p src/a.py",
+    ])
+    def test_add_with_literal_paths_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == ""
+
+
+class TestMultiLineStaging:
+    """A command on a second line is gated exactly like one after `;`."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("git status\ngit add -A", _BROAD_ADD_RULE),
+        ("git status\ngit add .env", _SECRET_FILE_RULE),
+        ('git status\ngit commit -a -m "fix: x"', _BROAD_COMMIT_RULE),
+    ])
+    def test_staging_on_a_second_line_is_blocked(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"second line of {command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git status\ngit add src/a.py",
+        # A newline inside quotes is message text: one commit, nothing staged broadly.
+        'git commit -m "fix: x\nsecond line of the message"',
+        # Backslash-newline continues the line: one add naming two files.
+        "git add src/a.py \\\ntests/test_a.py",
+    ])
+    def test_harmless_multi_line_command_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestGroupedStaging:
+    """Staging inside `( )`, `{ }`, backticks or `$( )` is gated like a bare command."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("(git add .env)", _SECRET_FILE_RULE),
+        ("{ git add .env; }", _SECRET_FILE_RULE),
+        ("( git add .env)", _SECRET_FILE_RULE),
+        ("git add .env; echo x", _SECRET_FILE_RULE),
+        ('git add .;git commit -m "fix: x"', _BROAD_ADD_RULE),
+        ("if true; then git add .env; fi", _SECRET_FILE_RULE),
+        ("(git add -A)", _BROAD_ADD_RULE),
+        ("`git add .env`", _SECRET_FILE_RULE),
+        ("$(git add .env)", _SECRET_FILE_RULE),
+    ])
+    def test_grouped_or_glued_staging_is_blocked(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_grouped_add_of_a_named_file_is_silent(self, make_event, staging_repo):
+        # Act
+        reason = _guard_reason("(git add src/a.py)", staging_repo, make_event)
+        # Assert
+        assert reason == ""
+
+    @pytest.mark.parametrize("command", [
+        # Unquoted: `$(pwd` is taken as the -C value and `)` as the subcommand,
+        # so the guard sees no add here. It said nothing before the glued-opener
+        # change and must say nothing after it.
+        "git -C $(pwd) add src/a.py",
+        'git -C "$(pwd)" status',
+    ])
+    def test_substitution_as_a_global_option_value_is_silent(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} changed behaviour: {reason!r}"
+
+
+class TestCommitStagesBroadly:
+    """`git commit -a` and a broad commit pathspec stage files nobody named."""
+
+    @pytest.mark.parametrize("command", [
+        'git commit -a -m "fix: x"',
+        'git commit -am "fix: x"',
+        'git commit --all -m "fix: x"',
+        'git commit -m "fix: x" .',
+        'git commit -m "fix: x" -- .',
+        'git commit -m "fix: x" ./',
+        'git commit --pathspec-from-file=list.txt -m "fix: x"',
+    ])
+    def test_commit_that_stages_broadly_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_COMMIT_RULE in reason, f"{command!r} was not blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        'git commit -m "fix: handle -a flag"',
+        "git commit -m a",
+        'git commit -m "fix: dot . in message"',
+        'git commit -m "fix: x" src/a.py',
+        "git commit -F msg.txt",
+    ])
+    def test_commit_of_staged_or_named_files_passes_the_staging_rule(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert not _staging_rules_in(reason), f"{command!r} hit a staging rule: {reason!r}"
+
+
+class TestStagingRulesLeaveOtherGitAlone:
+    @pytest.mark.parametrize("command", [
+        "git status",
+        "git log --oneline -5",
+        "git stash",
+        "git diff --stat",
+        "git add README.md",
+    ])
+    def test_everyday_git_command_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
 
 
 class TestAllowedCommands:

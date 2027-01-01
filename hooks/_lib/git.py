@@ -138,8 +138,41 @@ def _segment_heads(tokens: list[str]) -> list[str | None]:
     return heads
 
 
+# Grouping / substitution openers that shlex leaves glued to the command word
+# that follows them: `(git`, `$(git`, `` `git ``, `<(git`, `>(git`, and repeats
+# such as `((git`. The tokenizer does not pad them (padding would turn the value
+# of `-C $(pwd)` into two tokens), so the parser recognises them here instead.
+_GLUED_OPENER_RE = re.compile(r"^(?:\$\(|<\(|>\(|\(|`)+")
+
+
+def _glued_opener(token: str) -> str:
+    """Return the run of grouping/substitution openers glued to the front of *token*.
+
+    `$(git` gives `$(`, `((git` gives `((`, and a token with none gives "".
+    """
+    match = _GLUED_OPENER_RE.match(token)
+    return match.group(0) if match else ""
+
+
+def _is_bare_git_token(token: str) -> bool:
+    """True iff *token*, with no opener in front of it, invokes git itself."""
+    if token.startswith("-"):
+        return False
+    return token == "git" or token.endswith("/git")
+
+
+def _is_glued_opener_git_token(token: str) -> bool:
+    """True iff *token* is git with a grouping/substitution opener glued on.
+
+    Such a token is ALWAYS in command-head position, whatever precedes it: the
+    opener itself starts a new command (`echo $(git add .env)` runs the add).
+    """
+    opener = _glued_opener(token)
+    return bool(opener) and _is_bare_git_token(token[len(opener):])
+
+
 def _is_git_token(token: str) -> bool:
-    """True iff *token* invokes git itself (`git`, `/usr/bin/git`).
+    """True iff *token* invokes git itself (`git`, `/usr/bin/git`, `(git`, `$(git`).
 
     Deliberately exact: `gitk`, `legit` and `git-foo` are other programs.
 
@@ -148,10 +181,12 @@ def _is_git_token(token: str) -> bool:
     (`--git-dir=/abs/repo/git`). Without it that option reads as a second git
     invocation, the option is dropped, and git_global_target_dir answers None —
     sending the safety guard to inspect the wrong repository.
+
+    A grouping/substitution opener glued to the front (`(git`, `$(git`,
+    `` `git ``, `<(git`) does not hide git: shlex keeps the opener attached, and
+    without this a staging command inside `( ... )` or `$( ... )` reaches no gate.
     """
-    if token.startswith("-"):
-        return False
-    return token == "git" or token.endswith("/git")
+    return _is_bare_git_token(token) or _is_glued_opener_git_token(token)
 
 
 # Shell separator characters that combine into `;`, `|`, `&`, `&&`, `||`. A run
@@ -162,9 +197,10 @@ _GLUED_SEP_CHARS = frozenset(";|&")
 # Closing grouping tokens. shlex glues a trailing `)`/`}` onto the preceding word
 # (`git commit)` -> subcommand 'commit)'), which HIDES the subcommand from the
 # gates. Splitting the CLOSING grouper surfaces the subcommand so it is detected;
-# the OPENING `(`/`{`/`$(` is deliberately NOT split, so a `$(git ...)` command
-# substitution stays glued as `$(git` and is not mistaken for a real invocation
-# (the TRK-048 head-anchoring contract).
+# the OPENING `(`/`$(` is deliberately NOT split, because padding it would break
+# `git -C $(pwd) ...` into an option with the value `$(`. A git token that keeps
+# its opener (`$(git`, `(git`) is recognised by _is_git_token instead, and it IS
+# a real invocation: the command inside a substitution or subshell runs.
 _CLOSING_GROUP_CHARS = frozenset(")}")
 
 
@@ -215,6 +251,18 @@ def _split_glued_separators(command: str) -> str:
                 index += 1
                 continue
             # Unquoted (normal) state.
+            if char == "\\" and index + 1 < length and command[index + 1] == "\n":
+                # Backslash-newline is a line continuation: the shell drops both
+                # characters and reads the next line as part of this command.
+                index += 2
+                continue
+            if char == "\n":
+                # An unquoted newline ends the command exactly as `;` does. shlex
+                # would swallow it as plain whitespace and hide the next line's
+                # command from every gate, so it is emitted as a `;` token.
+                out.append(" ; ")
+                index += 1
+                continue
             if char == "\\" and index + 1 < length:
                 # Escaped char — emit both verbatim so an escaped `;`/`&` is not
                 # treated as a separator and a shlex escape (`c\d`) is preserved.
@@ -268,14 +316,65 @@ def _tokenize(command: str) -> list[str]:
 
     The isinstance check is not decoration: `shlex.split(None)` does not raise,
     it READS STDIN, which would hang the PreToolUse hook and freeze the session.
+    That check, and the split itself, live in tokenize_checked; a caller that
+    must know whether shlex succeeded calls it directly.
+    """
+    return tokenize_checked(command)[0]
+
+
+def tokenize_checked(command: str) -> tuple[list[str], bool]:
+    """Tokenize *command* and say whether the tokens can be trusted.
+
+    Returns ``(tokens, ok)``. ``ok`` is False when shlex could not parse the
+    command (an unbalanced quote) and the tokens are only a whitespace split:
+    a quote character is then still stuck to a word (`".env`), so a check that
+    compares tokens to file names or flags can miss what the shell will run.
+    A non-string command gives ``([], False)``.
+
+    Never raises.
     """
     if not isinstance(command, str):
-        return []
+        return [], False
     normalized = _split_glued_separators(command)
     try:
-        return shlex.split(normalized)
+        return shlex.split(normalized), True
     except ValueError:
-        return normalized.split()
+        return normalized.split(), False
+
+
+def git_parse_failed(command: str) -> bool:
+    """True iff *command* is text that shlex could not tokenize (unbalanced quote).
+
+    Never raises — a non-string command is not a parse failure, it is no command.
+    """
+    return isinstance(command, str) and not tokenize_checked(command)[1]
+
+
+# Characters that end one shell command; `git` and `add` on opposite sides of
+# one belong to different commands.
+_COMMAND_BREAK_RE = re.compile(r"[|;&\n]")
+_GIT_WORD_RE = re.compile(r"\bgit\b")
+_STAGING_WORD_RE = re.compile(r"\b(?:add|stage)\b")
+
+
+def mentions_git_staging(command: str) -> bool:
+    """True iff the raw text has `git` followed by `add`/`stage` in one command.
+
+    For commands that could NOT be tokenized: with no reliable tokens, the only
+    safe question left is whether the text looks like a staging command at all.
+    Same language as the regex ``\\bgit\\b[^|;&\\n]*\\b(add|stage)\\b``, but
+    checked one separator-delimited piece at a time so the cost stays linear
+    (the single regex re-scans the rest of the line from every `git`).
+
+    Never raises — returns False on a non-string command.
+    """
+    if not isinstance(command, str):
+        return False
+    for piece in _COMMAND_BREAK_RE.split(command):
+        git_word = _GIT_WORD_RE.search(piece)
+        if git_word and _STAGING_WORD_RE.search(piece, git_word.end()):
+            return True
+    return False
 
 
 def _parse_invocations(tokens: list[str]) -> list[dict]:
@@ -307,23 +406,38 @@ def _parse_invocations(tokens: list[str]) -> list[dict]:
             index += 1
             continue
         prev = tokens[index - 1] if index > 0 else None
-        if not _git_token_is_head(prev, heads[index]):
+        opener = _glued_opener(tokens[index])
+        if not opener and not _git_token_is_head(prev, heads[index]):
             # A git token in argument position (`echo git commit`, `grep git
             # commit f`, `grep -e git commit f`, `ls # git commit`) is NOT an
             # invocation — skip it so the gates never fire on a mere textual
             # mention (TRK-048 / TRK-139). The segment head (`grep`/`echo`) is
             # not an exec-wrapper, so the dash-option predecessor `-e` does not
-            # promote git to head.
+            # promote git to head. A git token with a glued opener (`$(git`) is
+            # never skipped: the opener starts a command wherever it appears.
             index += 1
             continue
         head_index = index  # token position of this invocation's `git` (TRK-139 Fix C)
         index += 1
+        # A backtick-opened invocation ends at the token carrying the closing
+        # backtick, which shlex leaves glued on (`` `git add .env` `` ends in
+        # the token `` .env` ``). The backtick is stripped so the argument is
+        # read as the path it is, and the scan stops there.
+        closes_on_backtick = "`" in opener
+        closed = False
 
         globals_seen: list[tuple[str, str | None]] = []
         subcommand = None
         while index < total:
             token = tokens[index]
             if token in _SHELL_SEPARATORS or _is_git_token(token):
+                break
+            if closes_on_backtick and token.endswith("`"):
+                last_word = token.rstrip("`")
+                if last_word and not last_word.startswith("-"):
+                    subcommand = last_word
+                closed = True
+                index += 1
                 break
             if token in GIT_GLOBAL_OPTS_WITH_VALUE:
                 # Separate-value form: `-C /abs`, `--work-tree /abs`.
@@ -352,9 +466,23 @@ def _parse_invocations(tokens: list[str]) -> list[dict]:
             break
 
         args = []
-        while index < total:
+        while index < total and not closed:
             token = tokens[index]
-            if token in _SHELL_SEPARATORS or _is_git_token(token):
+            if token in _SHELL_SEPARATORS:
+                break
+            if _is_git_token(token):
+                if _is_glued_opener_git_token(token):
+                    # `git add $(git ls-files -m)`: the substitution starts its
+                    # own invocation (the next record), but the outer command
+                    # must still show that one of its arguments is a
+                    # substitution, so the opener token stays in its args.
+                    args.append(token)
+                break
+            if closes_on_backtick and token.endswith("`"):
+                last_word = token.rstrip("`")
+                if last_word:
+                    args.append(last_word)
+                index += 1
                 break
             args.append(token)
             index += 1
@@ -757,49 +885,181 @@ def is_protected_branch(branch: str | None = None, cwd: str | None = None) -> bo
 
 
 def extract_file_paths(command: str) -> list[str]:
-    """Extract file path arguments from a git add command.
+    """Return the file paths named by every `git add`/`git stage` in *command*.
 
-    Filters out flags (arguments starting with -).
+    Flags are left out; after a `--` every token is a path. Only the args of a
+    staging invocation are read, so the args of a later command in the chain
+    (`git add f && git commit -m x`) are not mistaken for staged paths.
+
+    Never raises — returns [] when there is no readable staging command.
     """
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = command.split()
-
-    # Find 'add' after 'git', then collect non-flag args
-    found_git = False
-    found_add = False
-    paths = []
-    for token in tokens:
-        if not found_git and (token == "git" or token.endswith("/git")):
-            found_git = True
-            continue
-        if found_git and not found_add:
-            if token == "add":
-                found_add = True
-            continue
-        if found_add and not token.startswith("-"):
-            paths.append(token)
+    paths: list[str] = []
+    for args in _invocation_args(command, _STAGING_SUBCOMMANDS):
+        paths.extend(_split_flags_and_paths(args)[1])
     return paths
 
 
 def is_broad_add(command: str) -> bool:
-    """Detect broad git add commands: git add -A, git add --all, git add ."""
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = command.split()
+    """True iff some `git add`/`git stage` in *command* stages files nobody named.
 
-    found_git = False
-    found_add = False
-    for token in tokens:
-        if not found_git and (token == "git" or token.endswith("/git")):
-            found_git = True
-            continue
-        if found_git and not found_add:
-            if token == "add":
-                found_add = True
-            continue
-        if found_add and token in ("-A", "--all", "."):
+    `-A`/`--all`, `-u`/`--update`, a short-flag cluster containing `A` or `u`
+    (`-Av`), or a whole-tree pathspec (`.`, `./`, `*`, `:/`). EVERY token of the
+    invocation is checked, including those after `--`: a broad-looking token in
+    a path position is rare enough that refusing it costs less than reading it
+    wrong.
+
+    Never raises — returns False when there is no readable staging command.
+    """
+    for args in _invocation_args(command, _STAGING_SUBCOMMANDS):
+        for arg in args:
+            if arg in _BROAD_PATHSPECS or arg in _BROAD_ADD_LONG_FLAGS:
+                return True
+            is_short_cluster = arg.startswith("-") and not arg.startswith("--")
+            if is_short_cluster and ("A" in arg or "u" in arg):
+                return True
+    return False
+
+
+# --- what a staging command stages -----------------------------------------
+#
+# These helpers read EVERY git invocation in the command through
+# git_invocations, so an `add` after `&&`, on a second line, or inside
+# `( ... )` is judged exactly like a leading one.
+
+# `git stage` is a built-in synonym for `git add`.
+_STAGING_SUBCOMMANDS = frozenset({"add", "stage"})
+
+# A closing grouper the tokenizer split off (`(git add f)` -> [..., 'f', ')']).
+# It is shell syntax, not an argument of the git command before it.
+_CLOSING_GROUP_TOKENS = frozenset({")", "}"})
+
+# Pathspecs that name the whole tree (or everything under the current dir).
+_BROAD_PATHSPECS = frozenset({".", "./", "*", ":/"})
+
+_BROAD_ADD_LONG_FLAGS = frozenset({"--all", "--update"})
+
+# Options that hand git a file list the guard never sees.
+_PATHSPEC_FILE_FLAGS = frozenset({"--pathspec-from-file", "--pathspec-file-nul"})
+
+# `git commit` long options whose value is the NEXT token.
+_COMMIT_LONG_OPTS_WITH_VALUE = frozenset({
+    "--message", "--file", "--reuse-message", "--reedit-message", "--template",
+    "--author", "--date", "--fixup", "--squash", "--cleanup", "--trailer",
+})
+
+# `git commit` short options that take a value: attached (`-mfoo`) or, when the
+# letter ends the cluster, the next token (`-m foo`).
+_COMMIT_SHORT_OPTS_WITH_VALUE = frozenset("mFCct")
+
+# `git commit` short options whose value is OPTIONAL and only ever attached
+# (`-S<keyid>`, `-u<mode>`): the rest of the cluster is that value, never more
+# flags, and the next token is never consumed.
+_COMMIT_SHORT_OPTS_WITH_ATTACHED_VALUE = frozenset("Su")
+
+
+def _invocation_args(command: str, subcommands: frozenset[str]) -> list[list[str]]:
+    """Return the args of every invocation of one of *subcommands* in *command*.
+
+    Standalone closing groupers are dropped. Never raises (git_invocations
+    returns [] for anything it cannot read).
+    """
+    return [
+        [arg for arg in args if arg not in _CLOSING_GROUP_TOKENS]
+        for subcommand, args in git_invocations(command)
+        if subcommand in subcommands
+    ]
+
+
+def _split_flags_and_paths(args: list[str]) -> tuple[list[str], list[str]]:
+    """Split a staging command's args into (flags, paths).
+
+    Before a `--` a dash-led token is a flag and anything else is a path;
+    after it every token is a path, dash-led or not.
+    """
+    flags: list[str] = []
+    paths: list[str] = []
+    after_double_dash = False
+    for arg in args:
+        if after_double_dash:
+            paths.append(arg)
+        elif arg == "--":
+            after_double_dash = True
+        elif arg.startswith("-"):
+            flags.append(arg)
+        else:
+            paths.append(arg)
+    return flags, paths
+
+
+def add_paths_unreadable(command: str) -> bool:
+    """True iff some `git add`/`git stage` in *command* stages files the guard cannot read.
+
+    That is: the file list comes from elsewhere (`--pathspec-from-file`,
+    `--pathspec-file-nul`), a path is produced by the shell at run time (it
+    contains `$` or a backtick), or a path is pathspec magic (`:(glob)...`).
+
+    Never raises — returns False when there is no readable staging command.
+    """
+    for args in _invocation_args(command, _STAGING_SUBCOMMANDS):
+        flags, paths = _split_flags_and_paths(args)
+        if any(flag.partition("=")[0] in _PATHSPEC_FILE_FLAGS for flag in flags):
+            return True
+        if any("$" in path or "`" in path or path.startswith(":(") for path in paths):
             return True
     return False
+
+
+def _commit_args_stage_broadly(args: list[str]) -> bool:
+    """True iff one `git commit` invocation's *args* stage more than named files."""
+    index = 0
+    total = len(args)
+    while index < total:
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            # Everything after `--` is a pathspec.
+            return any(_is_broad_pathspec(pathspec) for pathspec in args[index:])
+        if arg.startswith("--"):
+            name, has_value, _value = arg.partition("=")
+            if name in ("--all", "--pathspec-from-file"):
+                return True
+            if not has_value and name in _COMMIT_LONG_OPTS_WITH_VALUE:
+                index += 1  # the next token is this option's value
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            for position, letter in enumerate(arg[1:], start=1):
+                if letter == "a":
+                    return True
+                if letter in _COMMIT_SHORT_OPTS_WITH_VALUE:
+                    if position == len(arg) - 1:
+                        index += 1  # value is the next token
+                    break
+                if letter in _COMMIT_SHORT_OPTS_WITH_ATTACHED_VALUE:
+                    break
+            continue
+        if _is_broad_pathspec(arg):
+            return True
+    return False
+
+
+def _is_broad_pathspec(pathspec: str) -> bool:
+    """True iff *pathspec* names the whole tree or is pathspec magic (`:(...)`)."""
+    return pathspec in _BROAD_PATHSPECS or pathspec.startswith(":(")
+
+
+def commit_stages_broadly(command: str) -> bool:
+    """True iff some `git commit` in *command* stages files nobody named.
+
+    `-a` / `--all` (also inside a short cluster such as `-am`), a broad
+    pathspec (`.`, `./`, `*`, `:/`, `:(...)`), or `--pathspec-from-file`.
+    A commit of what is already staged, or of explicitly named files
+    (`git commit -m x path/to/file.py`), is not broad. Option VALUES are
+    skipped, so `-m "fix: handle -a"` and `-m .` are not mistaken for flags
+    or pathspecs.
+
+    Never raises — returns False when there is no readable commit.
+    """
+    return any(
+        _commit_args_stage_broadly(args)
+        for args in _invocation_args(command, frozenset({"commit"}))
+    )
