@@ -397,15 +397,17 @@ class TestHeredocBodies:
     """A heredoc body is data for the command reading it, unless that command is a shell."""
 
     @pytest.mark.parametrize("command", [
-        "cat <<EOF > notes.md\nRun `git add -A` never\nEOF",
+        # Backticks in a body are literal only under a QUOTED delimiter; under an
+        # unquoted one the shell runs them (TestLiveSubstitutionInHeredocBody).
         "cat <<'EOF' > notes.md\nRun `git add -A` never\nEOF",
-        "cat <<EOF > notes.md\nUse `git push` to publish\nEOF",
-        "cat <<EOF > notes.md\nUse `git merge` with care\nEOF",
+        "cat <<'EOF' > notes.md\nUse `git push` to publish\nEOF",
+        "cat <<'EOF' > notes.md\nUse `git merge` with care\nEOF",
+        "cat <<EOF > notes.md\nRun git add -A never, and git push neither\nEOF",
         "cat <<'EOF' > notes.md\ndon't run git add here\nEOF",
         "python3 - <<'PY'\nimport subprocess\n# don't stage everything\n"
         'subprocess.run(["git", "add", "a.py"])\nPY',
         'cat <<"EOF" > notes.md\ngit add -A\nEOF',
-        "cat <<-EOF > notes.md\n\tRun `git add -A` never\n\tEOF",
+        "cat <<-'EOF' > notes.md\n\tRun `git add -A` never\n\tEOF",
         # Two heredocs on one line: both bodies are data.
         "cat <<A > a.txt; cat <<B > b.txt\ngit add -A\nA\ngit add .env\nB",
         # No terminator: everything after the operator line is body.
@@ -581,6 +583,165 @@ class TestSubstitutionAsGlobalOptionValue:
     def test_harmless_subcommand_after_a_substituted_value_is_silent(
         self, command, make_event, staging_repo
     ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+_BRANCH_RULES = ("Ambiguous working directory", "Create a feature branch first")
+
+
+def _branch_rules_in(reason: str) -> list[str]:
+    """The branch-gate messages that appear in *reason*."""
+    return [rule for rule in _BRANCH_RULES if rule in reason]
+
+
+class TestCommentsAreNotScanned:
+    """A `#` at the start of a word begins a comment; nothing in it is shell syntax."""
+
+    @pytest.mark.parametrize("command", [
+        "# a << b\ngit add -A",
+        "git add app.py # see a << b\ngit add -A",
+        'echo "# not a comment" ; git add -A',
+        "git add -A # trailing comment",
+    ])
+    def test_command_next_to_a_comment_is_still_gated(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        '# a << b\ngit commit -m "fix: x"',
+        "# a << b\ngit push",
+    ])
+    def test_commit_or_push_after_a_comment_on_main_is_blocked(self, command, make_event, main_repo):
+        # Act
+        reason = _guard_reason(command, main_repo, make_event)
+        # Assert
+        assert "Create a feature branch first" in reason, f"{command!r} -> {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "# Don't stage everything\ngit add app.py",
+        "git add app.py # don't forget",
+        "git add 'a#b.py'",
+        "git add a#b.py",
+        # The comment is not a command.
+        "git add app.py # git add -A",
+        "git add app.py # .env",
+    ])
+    def test_comment_text_is_not_gated(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestArithmeticIsNotAHeredoc:
+    """A `<<` inside `(( ))`, `$(( ))` or `$[ ]` is a shift: the next line still runs."""
+
+    @pytest.mark.parametrize("command", [
+        "(( x << 2 ))\ngit add -A",
+        "(( x <<= 2 ))\ngit add -A",
+        "echo $(( (1+(2)) << 3 ))\ngit add -A",
+        "echo $[1<<2]\ngit add -A",
+    ])
+    def test_command_after_an_arithmetic_shift_is_gated(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_push_after_an_arithmetic_shift_on_main_is_blocked(self, make_event, main_repo):
+        # Act
+        reason = _guard_reason("(( x << 2 ))\ngit push", main_repo, make_event)
+        # Assert
+        assert _branch_rules_in(reason), reason
+
+    @pytest.mark.parametrize("command", [
+        "echo $((1 << 2))",
+        "(( i++ )); git add src/a.py",
+    ])
+    def test_arithmetic_with_a_harmless_command_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestProcessSubstitutionAsRedirectTarget:
+    """`< <(cmd)` runs cmd: the target of that redirect is a command, not a file name."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("while read l; do echo $l; done < <(git add .env)", _SECRET_FILE_RULE),
+        ("cat < <(git add -A)", _BROAD_ADD_RULE),
+        ("echo x > >(git add -A)", _BROAD_ADD_RULE),
+    ])
+    def test_staging_inside_a_redirected_process_substitution_is_gated(
+        self, command, rule, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_push_inside_a_redirected_process_substitution_on_main_is_blocked(
+        self, make_event, main_repo
+    ):
+        # Act
+        reason = _guard_reason("cat < <(git push)", main_repo, make_event)
+        # Assert
+        assert _branch_rules_in(reason), reason
+
+    @pytest.mark.parametrize("command", [
+        "diff <(sort a) <(sort b)",
+        "while read l; do echo $l; done < <(git ls-files)",
+    ])
+    def test_harmless_process_substitution_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestLiveSubstitutionInHeredocBody:
+    """With an unquoted delimiter the shell expands `$( )` and backticks in the body."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("cat <<EOF\n$(git add .env)\nEOF", _SECRET_FILE_RULE),
+        ("cat <<EOF\n`git add -A`\nEOF", _BROAD_ADD_RULE),
+        ("cat <<EOF > notes.md\nDon't run `git add -A`\nEOF", _BROAD_ADD_RULE),
+        ("cat <<-EOF\n\tstaged: $(git add -A)\n\tEOF", _BROAD_ADD_RULE),
+    ])
+    def test_substitution_in_an_unquoted_heredoc_body_is_gated(
+        self, command, rule, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_push_substitution_in_an_unquoted_heredoc_body_on_main_is_blocked(
+        self, make_event, main_repo
+    ):
+        # Act
+        reason = _guard_reason("cat <<EOF\n$(git push)\nEOF", main_repo, make_event)
+        # Assert
+        assert _branch_rules_in(reason), reason
+
+    @pytest.mark.parametrize("command", [
+        # A quoted or escaped delimiter switches expansion off: the body is literal.
+        "cat <<'EOF' > notes.md\nDon't run `git add -A`\nEOF",
+        'cat <<"EOF"\n$(git add -A)\nEOF',
+        "cat <<\\EOF\n$(git add -A)\nEOF",
+        # Unquoted delimiter: plain text and a harmless substitution are fine.
+        "cat <<EOF\nIt's $(date) today\nEOF",
+        # A backslash makes the `$(` literal even with an unquoted delimiter.
+        "cat <<EOF\n\\$(git add -A)\nEOF",
+        'cat <<EOF\nHe said "don\'t" and left an open ( paren\nEOF',
+    ])
+    def test_literal_heredoc_body_is_silent(self, command, make_event, staging_repo):
         # Act
         reason = _guard_reason(command, staging_repo, make_event)
         # Assert

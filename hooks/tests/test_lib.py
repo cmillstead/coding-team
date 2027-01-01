@@ -398,7 +398,9 @@ class TestMultiLineAndGroupedInvocations:
     @pytest.mark.parametrize("command", [
         "(git add .env)",
         "( git add .env)",
-        "((git add .env))",
+        # Two nested subshells. (`((git add .env))` with no space is arithmetic
+        # to the shell: nothing in it runs, and it is stepped over.)
+        "((git add .env) )",
         "{ git add .env; }",
         "`git add .env`",
         "$(git add .env)",
@@ -534,6 +536,51 @@ class TestTokenCache:
         result = run_python(code)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "ok"
+
+
+class TestScanOfCommentsArithmeticAndHeredocBodies:
+    @pytest.mark.parametrize("command,expected", [
+        ("# a << b\ngit add -A", [["add", ["-A"]]]),
+        ("git add app.py # see a << b\ngit add -A", [["add", ["app.py"]], ["add", ["-A"]]]),
+        ("git add app.py # git add -A", [["add", ["app.py"]]]),
+        ("git add app.py # .env", [["add", ["app.py"]]]),
+        ("git add a#b.py", [["add", ["a#b.py"]]]),
+        ("git add 'a#b.py' '# c'", [["add", ["a#b.py", "# c"]]]),
+        ("echo $# ; git add a.py", [["add", ["a.py"]]]),
+        ("echo ${#x} ; git add a.py", [["add", ["a.py"]]]),
+        ("x=$(echo hi # note\n)\ngit add a.py", [["add", ["a.py"]]]),
+        ("(( x << 2 ))\ngit add -A", [["add", ["-A"]]]),
+        ("(( x <<= 2 ))\ngit add -A", [["add", ["-A"]]]),
+        ("echo $(( (1+(2)) << 3 ))\ngit add -A", [["add", ["-A"]]]),
+        ("echo $[1<<2]\ngit add -A", [["add", ["-A"]]]),
+        # `$((` that does not close with `))` is a command substitution of a subshell.
+        ("echo $((git add -A) )", [["add", ["-A", ")"]]]),
+        # The closing `)` of a process substitution stays as a standalone token.
+        ("cat < <(git add -A)", [["add", ["-A", ")"]]]),
+        ("echo x > >(git add -A)", [["add", ["-A", ")"]]]),
+        ("cat <<EOF\n$(git add .env)\nEOF", [["add", [".env"]]]),
+        ("cat <<EOF\n`git add -A`\nEOF", [["add", ["-A"]]]),
+        ("cat <<EOF\n$(git add -A)\nEOF\ngit status", [["status", []], ["add", ["-A"]]]),
+        ("cat <<'EOF'\n$(git add -A)\nEOF", []),
+        ("cat <<\\EOF\n`git add -A`\nEOF", []),
+        ("cat <<EOF\n\\$(git add -A) and \\`git add -A\\`\nEOF", []),
+        ("cat <<EOF\ncosts $((2 << 3)) and git add -A\nEOF", []),
+    ])
+    def test_invocations(self, command, expected):
+        assert _git_lib(f"git.git_invocations({command!r})") == expected
+
+    @pytest.mark.parametrize("command", [
+        "# Don't stage everything\ngit add app.py",
+        "git add app.py # don't forget",
+        "cat <<EOF\nIt's $(date) today\nEOF\ngit add app.py",
+        # An unterminated substitution in a data body is the body's problem, not the command's.
+        "cat <<EOF\nopen $( paren and git add here\nEOF",
+    ])
+    def test_apostrophe_in_a_comment_or_data_body_is_not_a_parse_failure(self, command):
+        assert _git_lib(f"git.git_parse_failed({command!r})") is False
+
+    def test_comment_is_not_an_unreadable_path(self):
+        assert _git_lib("git.add_paths_unreadable('git add a.py # $FILE')") is False
 
     @pytest.mark.parametrize("command,expected", [
         ("git add src/a.py tests/test_a.py", ["src/a.py", "tests/test_a.py"]),

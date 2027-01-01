@@ -230,6 +230,9 @@ _HEREDOC_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 # A run of characters with no meaning to the scan, copied in one piece.
 _PLAIN_RUN_RE = re.compile(r"[^\s\\'\"$`&;|<>(){}]+")
 _DOUBLE_QUOTED_RUN_RE = re.compile(r"[^\\\"$`]+")
+# In a heredoc body the shell expands: an escaped character, or the opener of a
+# command substitution. Nothing else in the body is syntax.
+_HEREDOC_LIVE_RE = re.compile(r"\\.|\$\(|`", re.DOTALL)
 
 # What the scan does with the word it is reading: keep it, or drop it because
 # it is the target of a redirection (`> out.txt`, `2>&1`).
@@ -262,7 +265,8 @@ class _ShellScan:
         self.lifted: list[str] = []
         self.dropped: list[tuple[int, int]] = []  # heredoc bodies, as text spans
         self.unbalanced = False  # a quote or substitution was still open at the end
-        self._pending_heredocs: list[tuple[str, bool, int]] = []
+        # (delimiter, strip leading tabs, pipeline of the operator, body is expanded)
+        self._pending_heredocs: list[tuple[str, bool, int, bool]] = []
         self._shell_pipelines: set[int] = set()
         self._pipelines = 0
         self._substitution_depth = 0
@@ -337,15 +341,23 @@ class _ShellScan:
             and lifted; in place it leaves its whole text as part of the current
             word, so `-C $(pwd)` is one value and `x=$(cmd)` one word.
             """
-            if text[at] == "$" and not text.startswith("(", at + 1, end):
+            # Arithmetic (`$(( ... ))`, `$[ ... ]`) is not a command: nothing in
+            # it runs, and its `<<` is a shift, not a heredoc. `$((` counts as
+            # arithmetic only when its parentheses close with `))`; otherwise
+            # it is a substitution whose body starts with a subshell.
+            arithmetic_end = -1
+            if text.startswith("$[", at, end):
+                arithmetic_end = self._matching_close(at + 2, end, "[]", 1)
+            elif text.startswith("$((", at, end):
+                candidate = self._matching_close(at + 3, end, "()", 2)
+                if candidate != -1 and text.startswith("))", candidate - 2):
+                    arithmetic_end = candidate
+            if arithmetic_end != -1:
+                stop = arithmetic_end
+                live = _LIVE_DOLLAR + text[at + 1:stop]
+            elif text[at] == "$" and not text.startswith("(", at + 1, end):
                 take(_LIVE_DOLLAR)
                 return at + 1
-            if text.startswith("$((", at, end):
-                # Arithmetic, not a command: nothing in it runs, and its `<<`
-                # is a shift, not a heredoc.
-                close = text.find("))", at + 3, end)
-                stop = end if close == -1 else close + 2
-                live = _LIVE_DOLLAR + text[at + 1:stop]
             elif text[at] == "$":
                 self._substitution_depth += 1
                 body, stop = self._scan(at + 2, end, ")")
@@ -384,9 +396,14 @@ class _ShellScan:
                     # stepped over when the scan reaches the end of this line.
                     cursor += 1
                     strip_tabs = text.startswith("-", cursor, end)
-                    delimiter, cursor = self._heredoc_delimiter(cursor + strip_tabs, end)
+                    delimiter_start = cursor + strip_tabs
+                    delimiter, cursor = self._heredoc_delimiter(delimiter_start, end)
+                    # Any quoting of the delimiter (`'EOF'`, `"EOF"`, `\EOF`)
+                    # switches expansion off for the whole body.
+                    written = text[delimiter_start:cursor]
+                    expands = not any(quoting in written for quoting in "'\"\\")
                     if delimiter:
-                        self._pending_heredocs.append((delimiter, strip_tabs, pipeline))
+                        self._pending_heredocs.append((delimiter, strip_tabs, pipeline, expands))
                     emit(" ")
                     return cursor
             elif cursor < end and text[cursor] in (">&|" if operator == ">" else "&>"):
@@ -465,7 +482,11 @@ class _ShellScan:
             if char in "<>" or (char == "&" and text.startswith(">", index + 1, end)):
                 if char != "&" and text.startswith("(", index + 1, end):
                     # Process substitution `<(cmd)`: the opener stays glued to the
-                    # command word, where _is_git_token recognises it.
+                    # command word, where _is_git_token recognises it. As the
+                    # target of a redirection (`done < <(cmd)`) it is still a
+                    # command that runs, so it is kept, not dropped as a file name.
+                    if drop == _DROP_NEXT_WORD:
+                        drop = _KEEP
                     take(char)
                     index += 1
                     continue
@@ -488,6 +509,16 @@ class _ShellScan:
                 index = run_end
                 continue
             if char == "(":
+                if not word_started and text.startswith("(", index + 1, end):
+                    # `(( ... ))` as a command is arithmetic: nothing in it runs
+                    # and its `<<` is a shift, so it is stepped over whole. When
+                    # the parentheses do not close with `))` it is two nested
+                    # subshells instead, and is scanned as commands.
+                    arithmetic_end = self._matching_close(index + 2, end, "()", 2)
+                    if arithmetic_end != -1 and text.startswith("))", arithmetic_end - 2):
+                        emit(" ")
+                        index = arithmetic_end
+                        continue
                 if closer == ")":
                     paren_depth += 1
                 take(char)
@@ -502,6 +533,19 @@ class _ShellScan:
                 end_word(True)
                 emit(" " + char + " ")
                 index += 1
+                continue
+            if char == "#" and not word_started:
+                # A `#` that starts a word begins a comment: the shell ignores
+                # the rest of the line, so its quotes, `<<`, `>` and `$(` are
+                # not syntax. A `#` inside a word (`a#b`, `$#`) is not one.
+                newline = text.find("\n", index, end)
+                comment_end = end if newline == -1 else newline
+                if closer == "`":
+                    # Inside backticks the closing backtick ends the comment too.
+                    backtick = text.find("`", index, comment_end)
+                    if backtick != -1:
+                        comment_end = backtick
+                index = comment_end
                 continue
             run = _PLAIN_RUN_RE.match(text, index, end)
             if run:
@@ -518,6 +562,62 @@ class _ShellScan:
         if in_single or in_double or closer is not None:
             self.unbalanced = True
         return "".join(out), end
+
+    def _matching_close(self, index: int, end: int, brackets: str, depth: int) -> int:
+        """Return the index just after the bracket that closes *depth* open ones.
+
+        *brackets* is the pair to count, `()` or `[]`; the scan starts at
+        *index* with *depth* of them already open. Returns -1 when the text
+        runs out first. Used only for arithmetic, where nothing is quoted.
+        """
+        text = self.text
+        opener, closer = brackets
+        while index < end:
+            char = text[index]
+            if char == opener:
+                depth += 1
+            elif char == closer:
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        return -1
+
+    def _lift_substitutions_in_body(self, start: int, end: int) -> None:
+        """Scan the `$( ... )` and backtick bodies inside an expanding heredoc body.
+
+        With an UNQUOTED delimiter (`<<EOF`) the body text[start:end] is data,
+        but the shell still runs the command substitutions in it. Quotes mean
+        nothing in a heredoc body, so its apostrophes are plain text and only a
+        backslash makes a `$(` or a backtick literal. Arithmetic runs nothing.
+
+        A substitution left open by the body's own prose is not the command's
+        parse failure, so the unbalanced flag is put back afterwards.
+        """
+        text = self.text
+        unbalanced_before = self.unbalanced
+        index = start
+        while index < end:
+            found = _HEREDOC_LIVE_RE.search(text, index, end)
+            if found is None:
+                break
+            opener = found.group()
+            if opener.startswith("\\"):
+                index = found.end()  # an escaped character, whatever it is
+                continue
+            if opener == "`":
+                body, index = self._scan(found.end(), end, "`")
+            else:
+                if text.startswith("$((", found.start(), end):
+                    arithmetic_end = self._matching_close(found.start() + 3, end, "()", 2)
+                    if arithmetic_end != -1 and text.startswith("))", arithmetic_end - 2):
+                        index = arithmetic_end
+                        continue
+                self._substitution_depth += 1
+                body, index = self._scan(found.end(), end, ")")
+                self._substitution_depth -= 1
+            self.lifted.append(body)
+        self.unbalanced = unbalanced_before
 
     def _heredoc_delimiter(self, index: int, end: int) -> tuple[str, int]:
         """Read the delimiter word after `<<` / `<<-`; return (its text, index after it).
@@ -558,7 +658,7 @@ class _ShellScan:
         """
         text = self.text
         pending, self._pending_heredocs = self._pending_heredocs, []
-        for delimiter, strip_tabs, pipeline in pending:
+        for delimiter, strip_tabs, pipeline, expands in pending:
             body_start = index
             body_end = resume = end
             line_start = index
@@ -580,6 +680,8 @@ class _ShellScan:
                 self.lifted.append(self._scan(body_start, body_end, None)[0])
             else:
                 self.dropped.append((body_start, resume))
+                if expands:
+                    self._lift_substitutions_in_body(body_start, body_end)
             index = resume
         return index
 
