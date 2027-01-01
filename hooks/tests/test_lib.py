@@ -320,6 +320,50 @@ class TestIsBroadAdd:
     def test_broad_add_truth_table(self, cmd, expected):
         assert _git_lib(f"git.is_broad_add({cmd!r})") is expected
 
+    @pytest.mark.parametrize("cmd,expected", [
+        # git takes any unambiguous prefix of a long option.
+        ("git add --al", True),
+        ("git add --upd", True),
+        ("git add --updat src/", True),
+        # `--no-ignore-removal` is another name for `--all`.
+        ("git add --no-ignore-removal", True),
+        ("git add --no-ignore-r", True),
+        ("git stage --al", True),
+        ("git status && git add --upd", True),
+        # Prefixes git itself refuses as ambiguous: refused here too.
+        ("git add --a", True),
+        ("git add --u", True),
+        ("git add --no-i", True),
+        # Other long options, and the two that turn `--all` off.
+        ("git add --verbose file.py", False),
+        ("git add --patch", False),
+        ("git add --dry-run src/a.py", False),
+        ("git add --force src/a.py", False),
+        ("git add --intent-to-add src/a.py", False),
+        ("git add --ignore-errors src/a.py", False),
+        ("git add --no-ignore-errors src/a.py", False),
+        ("git add --no-all src/a.py", False),
+        ("git add --ignore-removal src/a.py", False),
+        ("git add --renormalize src/a.py", False),
+        ("git add --chmod=+x src/a.py", False),
+    ])
+    def test_abbreviated_long_options_are_read_as_git_reads_them(self, cmd, expected):
+        assert _git_lib(f"git.is_broad_add({cmd!r})") is expected
+
+    @pytest.mark.parametrize("cmd,expected", [
+        ("git add ./.", True),
+        ("git add ././", True),
+        ("git add ..", True),
+        ("git add ../", True),
+        ("git add -- ./.", True),
+        ("git add ./src/a.py", False),
+        ("git add ../sibling/a.py", False),
+        ("git add .gitignore", False),
+        ("git add .github/workflows/ci.yml", False),
+    ])
+    def test_a_path_made_only_of_dots_and_slashes_is_the_whole_tree(self, cmd, expected):
+        assert _git_lib(f"git.is_broad_add({cmd!r})") is expected
+
 
 def _git_lib(expression: str):
     """Evaluate *expression* against the real `_lib.git` in a child; return its JSON value."""
@@ -636,6 +680,53 @@ class TestAddPathsUnreadable:
     def test_truth_table(self, command, expected):
         assert _git_lib(f"git.add_paths_unreadable({command!r})") is expected
 
+    @pytest.mark.parametrize("command,expected", [
+        # git takes any unambiguous prefix of a long option.
+        ("git add --pathspec-from=list.txt", True),
+        ("git add --pathspec-from list.txt", True),
+        ("git add --pathspec-fr=list.txt", True),
+        ("git add --pathspec-file --pathspec-from=-", True),
+        ("git stage --pathspec-from=list.txt", True),
+        # Prefixes git itself refuses as ambiguous: refused here too.
+        ("git add --pathspec-f=list.txt", True),
+        ("git add --path=list.txt", True),
+        ("git add --pat src/a.py", True),
+        ("git add --patch src/a.py", False),
+        ("git add --verbose src/a.py", False),
+        ("git add --dry-run src/a.py", False),
+    ])
+    def test_abbreviated_file_list_options_are_unreadable(self, command, expected):
+        assert _git_lib(f"git.add_paths_unreadable({command!r})") is expected
+
+    @pytest.mark.parametrize("command,expected", [
+        # The shell expands these before git sees them.
+        ("git add {.env,README.md}", True),
+        ("git add src/{a,b}.py", True),
+        ("git add .env*", True),
+        ("git add ./*", True),
+        ("git add src/*.py", True),
+        ("git add a?.py", True),
+        # Quoted, git expands them itself: a pathspec is a glob.
+        ("git add '*.py'", True),
+        ("git add 'src/**'", True),
+        ("git add -- 'a?.py'", True),
+        # Short pathspec magic: everything except x, or relative to the top.
+        ("git add ':!x'", True),
+        ("git add ':^x'", True),
+        ("git add ':/src/a.py'", True),
+        ("git status && git add ':!x'", True),
+        # A bracket is an ordinary character in a route file's name.
+        ("git add 'app/[id]/page.tsx'", False),
+        ("git add app/[id]/page.tsx", False),
+        ("git add 'a:b.py'", False),
+        ("{ git add src/a.py; }", False),
+        # The whole-tree pathspecs belong to is_broad_add, which names them.
+        ("git add '*'", False),
+        ("git add :/", False),
+    ])
+    def test_glob_brace_and_magic_paths_are_unreadable(self, command, expected):
+        assert _git_lib(f"git.add_paths_unreadable({command!r})") is expected
+
 
 class TestCommitStagesBroadly:
     @pytest.mark.parametrize("command,expected", [
@@ -677,12 +768,110 @@ class TestCommitStagesBroadly:
     def test_truth_table(self, command, expected):
         assert _git_lib(f"git.commit_stages_broadly({command!r})") is expected
 
+    @pytest.mark.parametrize("command,expected", [
+        # git takes any unambiguous prefix of a long option.
+        ("git commit --pathspec-from=list.txt -m x", True),
+        ("git commit --pathspec-from list.txt -m x", True),
+        ("git commit --pathspec-fr=list.txt -m x", True),
+        ("git commit --pathspec-file-nul --pathspec-from=- -m x", True),
+        # `--al` fits `--all` and `--allow-empty`; git refuses it, so does the guard.
+        ("git commit --al -m x", True),
+        ("git commit -m x ./.", True),
+        ("git commit -m x -- ../", True),
+        ("git commit --allow-empty -m x", False),
+        ("git commit --allow-empty-message -m x", False),
+        ("git commit --amend -m x", False),
+        ("git commit --author=a -m x", False),
+        ("git commit --porcelain", False),
+        ("git commit --patch -m x", False),
+        ("git commit -m x ./src/a.py", False),
+    ])
+    def test_abbreviated_long_options_and_dot_paths(self, command, expected):
+        assert _git_lib(f"git.commit_stages_broadly({command!r})") is expected
+
+
+class TestCommitTakesOnlyTheIndex:
+    """Whether the index, read before the command runs, is all the commit records."""
+
+    @pytest.mark.parametrize("command", [
+        'git commit -m "docs: x"',
+        'git -C /abs/repo commit -m "docs: x"',
+        'cd /abs/repo && git commit -m "docs: x"',
+        'git commit -m "docs: x" && git push -u origin HEAD',
+        'git commit -qm "docs: x"',
+        'git commit --quiet --message "docs: x"',
+        'git commit --message="docs: x" --no-verify',
+        "git commit --amend --no-edit",
+        "git commit -F msg.txt",
+        "git commit -S -m x",
+        "git commit -uno -m x",
+        # An option's value is not a flag and not a pathspec.
+        "git commit -m -a",
+        "git commit --message -a",
+        "git commit -m a.py",
+        "git commit --author a.py -m x",
+        'git commit -m "docs: say git add f.py"',
+        "(git commit -m x)",
+        "echo git add f.py && git commit -m x",
+    ])
+    def test_commit_of_the_index_alone(self, command):
+        assert _git_lib(f"git.commit_takes_only_the_index({command!r})") is True
+
+    @pytest.mark.parametrize("command", [
+        # Another git command in the same call may change the index first.
+        "git add f.py && git commit -m x",
+        "git stage f.py && git commit -m x",
+        "git add f.py; git commit -m x",
+        "git add f.py\ngit commit -m x",
+        "git rm --cached NOTES.md && git commit -m x",
+        "git reset -q && git commit -m x",
+        "git status && git commit -m x",
+        "git commit -m x && git add f.py",
+        "git -c alias.x=add x f.py && git commit -m x",
+        "git $SUB f.py && git commit -m x",
+        "$(git add f.py) git commit -m x",
+        # Two commits: the second one records an index the guard never read.
+        "git commit -m a && git commit -m b",
+        # A pathspec commits the file from the working tree.
+        "git commit -m x f.py",
+        "git commit f.py -m x",
+        "git commit -m x -- f.py",
+        'git commit -m x "$FILES"',
+        "git commit $OPTS -m x",
+        # So do these options, in every spelling git takes.
+        "git commit -a -m x",
+        "git commit -am x",
+        "git commit --all -m x",
+        "git commit -i -m x f.py",
+        "git commit -o -m x f.py",
+        "git commit -qo -m x f.py",
+        "git commit --include -m x f.py",
+        "git commit --only -m x f.py",
+        "git commit --inc -m x f.py",
+        "git commit --on -m x f.py",
+        "git commit --o -m x f.py",
+        "git commit -p -m x",
+        "git commit --patch -m x",
+        "git commit --interactive",
+        "git commit --pathspec-from-file=list.txt -m x",
+        "git commit --pathspec-from=list.txt -m x",
+        # An abbreviated value option: its value reads as a pathspec.
+        "git commit --mess x",
+        # No commit, or a command that cannot be read.
+        "git push -u origin HEAD",
+        "git status",
+        "",
+        'git commit -m "docs: x',
+    ])
+    def test_commit_that_may_record_more_than_the_index_held(self, command):
+        assert _git_lib(f"git.commit_takes_only_the_index({command!r})") is False
+
 
 class TestStagingHelpersNeverRaise:
     HELPERS = (
         "tokenize_checked", "git_parse_failed", "mentions_git_staging",
         "git_invocations", "is_broad_add", "extract_file_paths",
-        "add_paths_unreadable", "commit_stages_broadly",
+        "add_paths_unreadable", "commit_stages_broadly", "commit_takes_only_the_index",
     )
 
     def test_none_empty_and_100kb_inputs_return_without_raising(self):
@@ -924,6 +1113,35 @@ class TestHermeticRun:
         assert state_file.exists(), f"hook did not key its state on the pinned id: {state_file}"
         recorded = json.loads(state_file.read_text())["verifications"]
         assert recorded[-1]["command"] == "pytest -q"
+
+    def test_run_has_an_empty_global_git_config(self):
+        """The run's global git config is an empty file in its own TMPDIR, and the
+        system config is switched off, so no test reads the developer's settings."""
+        global_config = Path(os.environ.get("GIT_CONFIG_GLOBAL", "/nonexistent"))
+        assert global_config.parent == Path(os.environ["TMPDIR"])
+        assert global_config.read_text() == ""
+        assert os.environ.get("GIT_CONFIG_NOSYSTEM") == "1"
+
+    def test_git_started_by_a_test_reads_only_the_repository_config(self, tmp_path):
+        """A real git, run the way the suite's helpers run it, sees no global or system setting."""
+        # Arrange
+        repo = tmp_path / "repo"
+        subprocess.run(
+            ["git", "init", "-q", "-b", "feature", str(repo)], check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "user.name", "Local Name"],
+            check=True, capture_output=True,
+        )
+        # Act
+        listed = subprocess.run(
+            ["git", "-C", str(repo), "config", "--list", "--show-scope"],
+            check=True, capture_output=True, text=True, env={**os.environ},
+        ).stdout.splitlines()
+        # Assert
+        scopes = {line.split("\t", 1)[0] for line in listed}
+        assert scopes == {"local"}, listed
+        assert "local\tuser.name=Local Name" in listed
 
     def test_run_has_a_private_tmpdir(self):
         """TMPDIR is this run's own dir, for in-process code and for hook subprocesses."""
@@ -1620,6 +1838,9 @@ GLOBAL_OPTION_FORMS = [
     "git --git-dir=/abs/repo/.git {sub} target.txt",
     "git --work-tree /abs/repo {sub} target.txt",
     "git -C /abs/repo -c user.name=agent --no-pager {sub} target.txt",
+    # `--attr-source <tree-ish>` takes its value as the next token.
+    "git --attr-source HEAD {sub} target.txt",
+    "git --attr-source=HEAD {sub} target.txt",
 ]
 
 
@@ -2340,6 +2561,17 @@ class TestClassifyPush:
         ("git push origin feature && git push origin HEAD:main", ["block_protected", "HEAD:main"]),
         # A second line is a separate command, never a refspec.
         ("git push origin feature\nmain", ["allow", ""]),
+        # A brace list or a glob is expanded by the shell: `:main :master`.
+        ("git push origin :ma{in,ster}", ["block_unreadable", ":ma{in,ster"]),
+        ("git push origin --delete ma{in,ster}", ["block_unreadable", "ma{in,ster"]),
+        ("git push origin -d ma{in,ster}", ["block_unreadable", "ma{in,ster"]),
+        ("git push origin {main,feature}", ["block_unreadable", "{main,feature"]),
+        ("git push origin HEAD:ma?n", ["block_unreadable", "HEAD:ma?n"]),
+        ("git push origin 'ma[i]n'", ["block_unreadable", "ma[i]n"]),
+        ("git push origin :ma[i]n", ["block_unreadable", ":ma[i]n"]),
+        ("git push {origin,upstream} feature", ["block_unreadable", "{origin,upstream"]),
+        ("{ git push origin feature; }", ["allow", ""]),
+        ("{ git push origin :old-feature; }", ["allow", ""]),
     ])
     def test_explicit_refspec_verdict_does_not_depend_on_cwd(self, command, expected, tmp_path):
         # Act

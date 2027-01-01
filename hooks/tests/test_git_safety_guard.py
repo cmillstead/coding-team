@@ -151,6 +151,14 @@ class TestBroadAddGuard:
         "git add -Av",
         "git stage -A",
         "git add ./",
+        # Abbreviated long options, read the way git reads them.
+        "git add --al",
+        "git add --a",
+        "git add --upd",
+        "git add --u",
+        "git add --no-ignore-removal",
+        "git add --no-ignore-r",
+        "git add ./.",
     ])
     def test_broad_add_anywhere_in_the_chain_is_blocked(self, command, make_event, staging_repo):
         # Act
@@ -173,6 +181,11 @@ class TestBroadAddGuard:
         'git add "my file.py"',
         "git add 'a b.py' c.py",
         "git add -- src/a.py",
+        "git add --verbose file.py",
+        "git add --patch",
+        "git add --no-all src/a.py",
+        "git add 'app/[id]/page.tsx'",
+        "git add app/[id]/page.tsx",
     ])
     def test_add_of_named_files_is_silent(self, command, make_event, staging_repo):
         # Act
@@ -234,6 +247,16 @@ class TestUnreadableAddPaths:
         "git add $(git ls-files -m)",
         "git add `cat list.txt`",
         "git add ':(glob)**/*.py'",
+        # An abbreviated `--pathspec-from-file`.
+        "git add --pathspec-from=list.txt",
+        "git add --pathspec-from list.txt",
+        # A brace list or a glob: the shell, or git itself, picks the files.
+        "git add {.env,README.md}",
+        "git add .env*",
+        "git add ./*",
+        "git add '*.py'",
+        "git add ':!x'",
+        "git add ':^x'",
     ])
     def test_add_with_uninspectable_paths_is_blocked(self, command, make_event, staging_repo):
         # Act
@@ -334,6 +357,9 @@ class TestCommitStagesBroadly:
         'git commit -m "fix: x" -- .',
         'git commit -m "fix: x" ./',
         'git commit --pathspec-from-file=list.txt -m "fix: x"',
+        'git commit --pathspec-from=list.txt -m "fix: x"',
+        'git commit --pathspec-from list.txt -m "fix: x"',
+        'git commit -m "fix: x" ./.',
     ])
     def test_commit_that_stages_broadly_is_blocked(self, command, make_event, staging_repo):
         # Act
@@ -3186,7 +3212,12 @@ class TestCodexDigestSyncGate:
 # The only variables the hook subprocess gets in these tests. Everything else in
 # the ambient env is left out, so no operator flag of any name can change the
 # answer: what is asserted is what the hook does with nothing switched on.
-_BARE_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")
+# The two GIT_CONFIG names are conftest.py's `isolated_git_config`: without
+# them the hook's own git calls would read the developer's global config.
+_BARE_ENV_KEYS = (
+    "PATH", "HOME", "TMPDIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+)
 
 
 def _run_guard_in_bare_env(event: dict, cwd: Path) -> subprocess.CompletedProcess:
@@ -3201,6 +3232,36 @@ def _run_guard_in_bare_env(event: dict, cwd: Path) -> subprocess.CompletedProces
         cwd=str(cwd),
         env=env,
     )
+
+
+class TestBareEnvKeepsTheGlobalGitConfigOfTheRun:
+    """The guard asks git for `push.default` and `remote.*.push`. In these
+    tests that question must be answered from the run's own global config file,
+    never from the developer's `~/.gitconfig`."""
+
+    def test_guard_reads_the_global_config_the_test_points_it_at(
+        self, make_event, clone_on_feature, tmp_path
+    ):
+        # Arrange: a global config of this test's own that makes a bare push unreadable.
+        global_config = tmp_path / "gitconfig"
+        global_config.write_text("[push]\n\tdefault = matching\n")
+        # Act
+        with _env_override("GIT_CONFIG_GLOBAL", str(global_config)):
+            reason = _guard_reason("git push", clone_on_feature, make_event)
+        # Assert
+        assert reason == f"{_PUSH_UNREADABLE_RULE}\nUnreadable: push.default=matching"
+
+    def test_guard_allows_the_same_push_under_the_empty_global_config_of_the_run(
+        self, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason("git push", clone_on_feature, make_event)
+        # Assert
+        assert reason == ""
+
+    def test_bare_env_carries_both_git_config_variables(self):
+        assert "GIT_CONFIG_GLOBAL" in _BARE_ENV_KEYS
+        assert "GIT_CONFIG_NOSYSTEM" in _BARE_ENV_KEYS
 
 
 class TestCompoundWithoutDenyPath:
@@ -3518,6 +3579,33 @@ class TestGitGlobalOptionsReachGates:
         self._assert_branch_block(
             run_hook, make_event, repo, f'git -C {repo} push origin main'
         )
+
+    # --- `--attr-source <tree-ish>`: the value is not the subcommand ---
+
+    @pytest.mark.parametrize("command,rule", [
+        ('git --attr-source HEAD commit -m "fix: x"', "Create a feature branch first"),
+        ("git --attr-source HEAD push origin main", "Create a feature branch first"),
+        ("git --attr-source HEAD add -A", "adds ALL files"),
+        ('git --attr-source=HEAD commit -m "fix: x"', "Create a feature branch first"),
+    ])
+    def test_attr_source_value_does_not_hide_the_subcommand(
+        self, command, rule, make_event, clone_on_main
+    ):
+        # Act
+        with_option = _guard_reason(command, clone_on_main, make_event)
+        without_option = _guard_reason(
+            command.replace(" --attr-source HEAD", "").replace(" --attr-source=HEAD", ""),
+            clone_on_main, make_event,
+        )
+        # Assert
+        assert rule in with_option, f"{command!r} reached no gate: {with_option!r}"
+        assert with_option == without_option
+
+    def test_attr_source_in_front_of_a_read_only_command_is_silent(self, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason("git --attr-source HEAD log -1", clone_on_main, make_event)
+        # Assert
+        assert reason == ""
 
     # --- Over-blocking guard: read-only -C commands stay allowed (TRK-048) ---
 
@@ -4162,6 +4250,39 @@ class TestPushTheGuardCannotRead:
         reason = _guard_reason(command, clone_on_feature, make_event)
         # Assert
         assert reason.startswith(_PUSH_UNREADABLE_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command,unreadable", [
+        # The shell expands the braces to `:main :master` / `main master`.
+        ("git push origin :ma{in,ster}", ":ma{in,ster"),
+        ("git push origin --delete ma{in,ster}", "ma{in,ster"),
+        ("git push origin -d ma{in,ster}", "ma{in,ster"),
+        ("git push origin :ma[i]n", ":ma[i]n"),
+        ("git push origin --delete 'ma?n'", "ma?n"),
+    ])
+    @pytest.mark.parametrize("branch_fixture", ["clone_on_main", "clone_on_feature"])
+    def test_delete_of_a_brace_or_glob_name_is_blocked_everywhere(
+        self, command, unreadable, branch_fixture, make_event, request
+    ):
+        # Arrange: a delete-only push is not a gated operation, so only the
+        # push classifier stands between this command and the remote's main.
+        repo = request.getfixturevalue(branch_fixture)
+        # Act
+        reason = _guard_reason(command, repo, make_event)
+        # Assert
+        assert reason == f"{_PUSH_UNREADABLE_RULE}\nUnreadable: {unreadable}", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command,unreadable", [
+        ("git push origin ma{in,ster}", "ma{in,ster"),
+        ("git push origin HEAD:ma?n", "HEAD:ma?n"),
+        ("git push origin {main,feature}", "{main,feature"),
+    ])
+    def test_push_of_a_brace_or_glob_name_is_blocked(
+        self, command, unreadable, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == f"{_PUSH_UNREADABLE_RULE}\nUnreadable: {unreadable}", f"{command!r}: {reason!r}"
 
     @pytest.mark.parametrize("command", [
         # A literal dollar in single quotes is a name, not an expansion.
@@ -5549,6 +5670,163 @@ class TestCommitGateNeedsPassingRuns:
         reason = gate.commit()
         # Assert
         _assert_checklist_missing(reason, tests=True, lint=False)
+
+
+# ---------------------------------------------------------------------------
+# The docs-only and pointer-only exemptions read the index BEFORE the command
+# runs, so they may only excuse a commit that records that index and nothing
+# else.
+# ---------------------------------------------------------------------------
+
+_MESSAGE_FORMAT_RULE = "COMMIT MESSAGE FORMAT ERROR"
+_MESSAGE_UNPARSEABLE_RULE = "COMMIT MESSAGE UNPARSEABLE"
+
+# Each of these puts `mod.py` into the commit although the index the guard
+# reads beforehand holds only a docs file (or only a submodule pointer).
+_COMMITS_OF_MORE_THAN_THE_INDEX = [
+    'git add mod.py && git commit -m "fix: y"',
+    'git stage mod.py && git commit -m "fix: y"',
+    'git add mod.py; git commit -m "fix: y"',
+    'git add mod.py\ngit commit -m "fix: y"',
+    'git commit -m "fix: y" mod.py',
+    'git commit -m "fix: y" -- mod.py',
+    'git commit -o -m "fix: y" mod.py',
+    'git commit -i -m "fix: y" mod.py',
+    'git commit --only -m "fix: y" mod.py',
+    'git commit --include -m "fix: y" mod.py',
+    'git commit --inc -m "fix: y" mod.py',
+    'git commit -m "docs: a" && git add mod.py && git commit -m "fix: b"',
+]
+
+_COMMITS_OF_THE_INDEX_ALONE = [
+    'git commit -m "{prefix} x"',
+    'git -C {repo} commit -m "{prefix} x"',
+    'cd {repo} && git commit -m "{prefix} x"',
+    # (`-qm` and `--message` are left out: the message check, which an exempt
+    # commit now meets like any other, reads only `-m "..."` and `-F`.)
+    'git commit -q -m "{prefix} x"',
+    'git commit -m "{prefix} x" --no-verify',
+    'git commit -m "{prefix} x" && git push -u origin HEAD',
+]
+
+
+def _new_project_repo(repo: Path) -> None:
+    """A repo the checklist applies to, with `mod.py` committed and then changed
+    in the working tree without being staged."""
+    repo.mkdir()
+    _git(["init", "-b", "feat/exempt", str(repo)], cwd=repo.parent)
+    (repo / "pyproject.toml").write_text('[project]\nname = "exempt"\nversion = "0"\n')
+    (repo / "mod.py").write_text("VALUE = 1\n")
+    _git(["add", "-f", "pyproject.toml", "mod.py"], cwd=repo)
+    _git(["commit", "-m", "chore: initial"], cwd=repo)
+    (repo / "mod.py").write_text("VALUE = 2\n")
+
+
+def _staged_names(repo: Path) -> list[str]:
+    return _git(["diff", "--cached", "--name-only"], cwd=repo).stdout.split()
+
+
+@pytest.fixture
+def docs_staged(tmp_path, tmp_state_dir):
+    """A session in a project repo whose index holds one docs file and nothing else."""
+    repo = tmp_path / "docs-staged"
+    _new_project_repo(repo)
+    (repo / "NOTES.md").write_text("# notes\n")
+    _git(["add", "-f", "NOTES.md"], cwd=repo)
+    assert _staged_names(repo) == ["NOTES.md"]
+    return _GateSession(repo, tmp_state_dir)
+
+
+@pytest.fixture
+def pointer_staged(tmp_path, tmp_state_dir):
+    """A session in a project repo whose index holds one submodule pointer and nothing else."""
+    repo = tmp_path / "pointer-staged"
+    _new_project_repo(repo)
+    inner = repo / "sub"
+    inner.mkdir()
+    _make_repo_with_commit(inner)
+    _stage_gitlink(repo, inner)
+    assert _verify_gitlink_staged(repo, inner)
+    assert _staged_names(repo) == ["sub"]
+    return _GateSession(repo, tmp_state_dir)
+
+
+def _block_reason(session: _GateSession, command: str) -> str:
+    """The guard's block reason for *command* sent from the session's repo, or ''."""
+    result = session.send(session.pre_event(command, "toolu_commit"))
+    if result.stdout.strip() == "":
+        return ""
+    parsed = json.loads(result.stdout)
+    assert parsed["decision"] == "block", result.stdout
+    return parsed["reason"]
+
+
+class TestIndexExemptionsCoverOnlyTheIndex:
+    @pytest.mark.parametrize("command", _COMMITS_OF_MORE_THAN_THE_INDEX)
+    @pytest.mark.parametrize("session_fixture", ["docs_staged", "pointer_staged"])
+    def test_commit_of_more_than_the_index_meets_the_gate(self, command, session_fixture, request):
+        # Arrange: no test run and no lint run on record.
+        session = request.getfixturevalue(session_fixture)
+        # Act
+        reason = _block_reason(session, command)
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=True)
+
+    @pytest.mark.parametrize("command", _COMMITS_OF_MORE_THAN_THE_INDEX)
+    def test_commit_of_more_than_the_index_passes_once_both_runs_passed(self, command, docs_staged):
+        # Arrange
+        docs_staged.ok(_TEST_RUN)
+        docs_staged.ok(_LINT_RUN)
+        # Act
+        reason = _block_reason(docs_staged, command)
+        # Assert
+        assert reason == "", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("template", _COMMITS_OF_THE_INDEX_ALONE)
+    def test_commit_of_staged_docs_alone_is_exempt(self, template, docs_staged):
+        # Arrange: no test run and no lint run on record.
+        command = template.format(repo=docs_staged.repo, prefix="docs:")
+        # Act
+        reason = _block_reason(docs_staged, command)
+        # Assert
+        assert reason == "", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("template", _COMMITS_OF_THE_INDEX_ALONE)
+    def test_commit_of_a_staged_pointer_alone_is_exempt(self, template, pointer_staged):
+        # Arrange: no test run and no lint run on record.
+        command = template.format(repo=pointer_staged.repo, prefix="chore:")
+        # Act
+        reason = _block_reason(pointer_staged, command)
+        # Assert
+        assert reason == "", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("session_fixture", ["docs_staged", "pointer_staged"])
+    def test_exempt_commit_still_needs_a_message_prefix(self, session_fixture, request):
+        # Arrange
+        session = request.getfixturevalue(session_fixture)
+        # Act
+        reason = _block_reason(session, 'git commit -m "update the notes"')
+        # Assert
+        assert reason.startswith(_MESSAGE_FORMAT_RULE), reason
+        assert "Got: 'update'" in reason
+
+    def test_exempt_commit_still_needs_a_readable_message(self, docs_staged):
+        # Act
+        reason = _block_reason(docs_staged, "git commit")
+        # Assert
+        assert reason.startswith(_MESSAGE_UNPARSEABLE_RULE), reason
+
+    def test_exempt_amend_without_a_new_message_is_silent(self, docs_staged):
+        # Act
+        reason = _block_reason(docs_staged, "git commit --amend --no-edit")
+        # Assert
+        assert reason == ""
+
+    def test_commit_of_staged_code_is_not_exempt(self, gate):
+        # Act: the index holds a Python file; same command as the exempt one.
+        reason = _block_reason(gate, 'git commit -m "docs: x"')
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=True)
 
 
 class TestExitStatusMustBeObservable:

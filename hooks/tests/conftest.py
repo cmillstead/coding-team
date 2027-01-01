@@ -361,6 +361,38 @@ def run_tmpdir():
             )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolated_git_config(run_tmpdir):
+    """Keep every git the suite starts away from the developer's git settings.
+
+    The hooks ask git for configuration (`push.default`, `remote.*.push`), and
+    the fixtures build repos with it, so a global `push.default=matching`,
+    `commit.gpgsign` or `core.hooksPath` changed what tests saw. For the whole
+    run `GIT_CONFIG_GLOBAL` names an empty file in the run's own TMPDIR and
+    `GIT_CONFIG_NOSYSTEM=1` switches the system file off; both are restored at
+    teardown. Every subprocess inherits them, and a helper that builds a
+    minimal env must pass them on (`_BARE_ENV_KEYS` in
+    test_git_safety_guard.py).
+
+    A fixture that needs `user.name`, `user.email` or `init.defaultBranch`
+    sets it in its own temp repo (`git -C <repo> config ...`, `git -c ...`,
+    `git init -b <branch>`), never globally. HOME is left as it is.
+    """
+    empty_config = run_tmpdir / "gitconfig"
+    empty_config.touch()
+    wanted = {"GIT_CONFIG_GLOBAL": str(empty_config), "GIT_CONFIG_NOSYSTEM": "1"}
+    saved = {name: os.environ.get(name) for name in wanted}
+    os.environ.update(wanted)
+    try:
+        yield empty_config
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def engram_seam_env() -> dict[str, str]:
     """Env that keeps a PreToolUse dispatch away from the real engram and its real log.
 

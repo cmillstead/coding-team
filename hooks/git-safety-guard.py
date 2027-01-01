@@ -1848,9 +1848,9 @@ def main():
             output.block(
                 "BLOCKED: Cannot inspect what this `git add` stages. "
                 "Name the files literally.\n\n"
-                "The file list comes from a variable, a command substitution, "
-                "pathspec magic (`:(...)`) or --pathspec-from-file, so the guard "
-                "cannot check it for secret files.\n"
+                "The file list comes from a variable, a command substitution, a glob "
+                "or brace list (`*`, `?`, `{a,b}`), pathspec magic (`:(...)`, `:!x`) "
+                "or --pathspec-from-file, so the guard cannot check it for secret files.\n"
                 "Use explicit file listing instead: git add file1.py file2.py"
             )
             return
@@ -1958,15 +1958,24 @@ def main():
         target_root = resolve_commit_target_root(command)
         if not has_project_infrastructure(target_root):
             return  # docs-only repo, no verification needed
-        if is_docs_only_commit(command, target_root) or is_pointer_only_commit(command, target_root):
-            return  # docs- or pointer-only — nothing to test/lint
+        # A docs-only or pointer-only commit has nothing to test or lint. Both
+        # checks read the index as it is NOW, before the command runs, so they
+        # only count when the commit records that index and nothing else: a
+        # `git add` earlier in the same command, a pathspec, or `-i`/`-o` puts
+        # files into the commit that this reading never saw.
+        nothing_to_verify = git.commit_takes_only_the_index(command) and (
+            is_docs_only_commit(command, target_root)
+            or is_pointer_only_commit(command, target_root)
+        )
+        if not nothing_to_verify:
+            verification_block = _verification_block()
+            if verification_block is not None:
+                output.block(verification_block)
+                return
 
-        verification_block = _verification_block()
-        if verification_block is not None:
-            output.block(verification_block)
-            return
-
-        # Commit message format check (only for git commit, not push)
+        # Commit message format check (only for git commit, not push). An
+        # exempt commit is checked as well: the exemption is about test and
+        # lint runs, not about the message.
         if git.has_git_subcommand(command, "commit"):
             # Skip if --amend or --no-edit (no new message expected)
             if re.search(r'--amend|--no-edit', command):

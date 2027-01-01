@@ -21,7 +21,7 @@ from typing import NamedTuple
 # Global options that consume the FOLLOWING token as their value.
 GIT_GLOBAL_OPTS_WITH_VALUE = frozenset({
     "-C", "-c", "--git-dir", "--work-tree", "--namespace",
-    "--exec-path", "--super-prefix", "--config-env",
+    "--exec-path", "--super-prefix", "--config-env", "--attr-source",
 })
 
 # Global options that stand alone and consume nothing.
@@ -1502,20 +1502,24 @@ def extract_file_paths(command: str) -> list[str]:
 def is_broad_add(command: str) -> bool:
     """True iff some `git add`/`git stage` in *command* stages files nobody named.
 
-    `-A`/`--all`, `-u`/`--update`, a short-flag cluster containing `A` or `u`
-    (`-Av`), or a whole-tree pathspec (`.`, `./`, `*`, `:/`). EVERY token of the
-    invocation is checked, including those after `--`: a broad-looking token in
-    a path position is rare enough that refusing it costs less than reading it
-    wrong.
+    `-A`/`--all`, `-u`/`--update`, `--no-ignore-removal`, any abbreviation of
+    those long options (`--al`, `--upd`; see _abbreviates), a short-flag
+    cluster containing `A` or `u` (`-Av`), or a whole-tree pathspec (`.`, `./`,
+    `*`, `:/`, `./.`, `..`). EVERY token of the invocation is checked,
+    including those after `--`: a broad-looking token in a path position is
+    rare enough that refusing it costs less than reading it wrong.
 
     Never raises — returns False when there is no readable staging command.
     """
     for args in _invocation_args(command, _STAGING_SUBCOMMANDS):
         for arg in args:
-            if arg in _BROAD_PATHSPECS or arg in _BROAD_ADD_LONG_FLAGS:
+            if _names_whole_tree(arg):
                 return True
-            is_short_cluster = arg.startswith("-") and not arg.startswith("--")
-            if is_short_cluster and ("A" in arg or "u" in arg):
+            if arg.startswith("--"):
+                name = arg.partition("=")[0]
+                if any(_abbreviates(name, option) for option in _ADD_EVERYTHING_LONG_OPTS):
+                    return True
+            elif arg.startswith("-") and ("A" in arg or "u" in arg):
                 return True
     return False
 
@@ -1536,10 +1540,58 @@ _CLOSING_GROUP_TOKENS = frozenset({")", "}"})
 # Pathspecs that name the whole tree (or everything under the current dir).
 _BROAD_PATHSPECS = frozenset({".", "./", "*", ":/"})
 
-_BROAD_ADD_LONG_FLAGS = frozenset({"--all", "--update"})
+# `git add` long options that stage files nobody named. `--no-ignore-removal`
+# is another name for `--all`.
+_ADD_EVERYTHING_LONG_OPTS = ("--all", "--update", "--no-ignore-removal")
 
 # Options that hand git a file list the guard never sees.
 _PATHSPEC_FILE_FLAGS = frozenset({"--pathspec-from-file", "--pathspec-file-nul"})
+
+# Characters that make a staging path a pattern: the shell expands `*`, `?` and
+# `{a,b}` when they are unquoted, and git expands `*` and `?` itself when they
+# are quoted (a pathspec is a glob). `[` is left out: it is an ordinary
+# character in the names of route files such as `app/[id]/page.tsx`.
+_PATH_PATTERN_CHARS = frozenset("*?{")
+
+
+def _abbreviates(name: str, option: str) -> bool:
+    """True iff the long option *name* (no `=value`) may be git's spelling of *option*.
+
+    git takes any unambiguous prefix of a long option (`--al` for `--all`,
+    `--pathspec-from` for `--pathspec-from-file`). A prefix that fits several
+    options counts as well: git refuses that one, so nothing is lost by
+    refusing it here, and the guard needs no list of each subcommand's options
+    to tell the two cases apart.
+    """
+    return len(name) > 2 and option.startswith(name)
+
+
+def _is_file_list_option(name: str) -> bool:
+    """True iff the long option *name* (no `=value`) hands git a file list."""
+    return any(_abbreviates(name, flag) for flag in _PATHSPEC_FILE_FLAGS)
+
+
+def _names_whole_tree(pathspec: str) -> bool:
+    """True iff *pathspec* names the whole tree, or everything under a directory
+    the guard did not see named: `.`, `./`, `*`, `:/`, and any path made only
+    of dots and slashes (`./.`, `..`, `../`)."""
+    return pathspec in _BROAD_PATHSPECS or (bool(pathspec) and not pathspec.strip("./"))
+
+
+def _add_path_is_unreadable(marked_path: str) -> bool:
+    """True iff one staging path does not name the file it stages: it is
+    produced at run time (a live `$` or backtick), is a glob or a brace list,
+    or is pathspec magic (`:(glob)...`, `:!x`, `:^x`, `:/x`).
+
+    The exact whole-tree pathspecs (`*`, `:/`) are left to is_broad_add, whose
+    message names them.
+    """
+    if _LIVE_DOLLAR in marked_path or _LIVE_BACKTICK in marked_path:
+        return True
+    if marked_path in _BROAD_PATHSPECS:
+        return False
+    return marked_path.startswith(":") or any(char in marked_path for char in _PATH_PATTERN_CHARS)
+
 
 # `git commit` long options whose value is the NEXT token.
 _COMMIT_LONG_OPTS_WITH_VALUE = frozenset({
@@ -1595,24 +1647,30 @@ def add_paths_unreadable(command: str) -> bool:
     """True iff some `git add`/`git stage` in *command* stages files the guard cannot read.
 
     That is: the file list comes from elsewhere (`--pathspec-from-file`,
-    `--pathspec-file-nul`), a path is produced by the shell at run time (it
-    holds a LIVE `$` or backtick), or a path is pathspec magic (`:(glob)...`).
+    `--pathspec-file-nul`, or an abbreviation of either such as
+    `--pathspec-from`; see _abbreviates), a path is produced by the shell at
+    run time (it holds a LIVE `$` or backtick), a path is a glob or a brace
+    list (`*.py`, `a?.py`, `{a,b}.py`), or a path is pathspec magic
+    (`:(glob)...`, `:!x`, `:^x`, `:/x`).
 
     A `$` or backtick is live when the shell will expand it: outside quotes or
     inside double quotes, and not backslash-escaped. Inside single quotes or
     after a backslash it is an ordinary character of the file name
     (`'posts.$id.tsx'`), and the name is as literal as any other.
 
+    A glob is refused quoted or not: unquoted the shell expands it, quoted git
+    does (`git add '*.py'`). A brace is refused quoted or not as well, because
+    the tokens no longer say which it was; a file whose name really holds a
+    `*`, `?` or `{` has to be staged some other way. `[` is not refused
+    (`app/[id]/page.tsx`).
+
     Never raises — returns False when there is no readable staging command.
     """
     for args in _marked_staging_args(command):
         flags, paths = _split_flags_and_paths(args)
-        if any(flag.partition("=")[0] in _PATHSPEC_FILE_FLAGS for flag in flags):
+        if any(_is_file_list_option(flag.partition("=")[0]) for flag in flags):
             return True
-        if any(
-            _LIVE_DOLLAR in path or _LIVE_BACKTICK in path or path.startswith(":(")
-            for path in paths
-        ):
+        if any(_add_path_is_unreadable(path) for path in paths):
             return True
     return False
 
@@ -1632,42 +1690,64 @@ def _marked_staging_args(command: str) -> list[list[str]]:
     ]
 
 
-def _commit_args_stage_broadly(args: list[str]) -> bool:
-    """True iff one `git commit` invocation's *args* stage more than named files."""
+class _CommitArgs(NamedTuple):
+    """One `git commit` invocation's args as the commit grammar reads them."""
+
+    short_flags: frozenset[str]  # every short option letter given, value-takers included
+    long_options: tuple[str, ...]  # every long option's name, without its `=value`
+    pathspecs: tuple[str, ...]  # the positionals, and everything after `--`
+
+
+def _parse_commit_args(args: list[str]) -> _CommitArgs:
+    """Walk the tokens after `commit` once. Every commit rule reads this
+    result, so an option's VALUE is never taken for a flag or a pathspec by one
+    rule and not by another (`-m -a`: the `-a` is the message).
+    """
+    short_flags: set[str] = set()
+    long_options: list[str] = []
+    pathspecs: list[str] = []
     index = 0
-    total = len(args)
-    while index < total:
+    while index < len(args):
         arg = args[index]
         index += 1
         if arg == "--":
-            # Everything after `--` is a pathspec.
-            return any(_is_broad_pathspec(pathspec) for pathspec in args[index:])
+            pathspecs.extend(args[index:])  # everything after `--` is a pathspec
+            break
         if arg.startswith("--"):
             name, has_value, _value = arg.partition("=")
-            if name in ("--all", "--pathspec-from-file"):
-                return True
+            long_options.append(name)
             if not has_value and name in _COMMIT_LONG_OPTS_WITH_VALUE:
                 index += 1  # the next token is this option's value
-            continue
-        if arg.startswith("-") and len(arg) > 1:
+        elif arg.startswith("-") and len(arg) > 1:
             for position, letter in enumerate(arg[1:], start=1):
-                if letter == "a":
-                    return True
+                short_flags.add(letter)
                 if letter in _COMMIT_SHORT_OPTS_WITH_VALUE:
                     if position == len(arg) - 1:
                         index += 1  # value is the next token
                     break
                 if letter in _COMMIT_SHORT_OPTS_WITH_ATTACHED_VALUE:
                     break
-            continue
-        if _is_broad_pathspec(arg):
-            return True
-    return False
+        else:
+            pathspecs.append(arg)
+    return _CommitArgs(frozenset(short_flags), tuple(long_options), tuple(pathspecs))
+
+
+def _commit_args_stage_broadly(args: list[str]) -> bool:
+    """True iff one `git commit` invocation's *args* stage more than named files."""
+    parsed = _parse_commit_args(args)
+    return (
+        "a" in parsed.short_flags
+        or any(
+            _abbreviates(name, "--all") or _is_file_list_option(name)
+            for name in parsed.long_options
+        )
+        or any(_is_broad_pathspec(pathspec) for pathspec in parsed.pathspecs)
+    )
 
 
 def _is_broad_pathspec(pathspec: str) -> bool:
     """True iff *pathspec* names the whole tree or is pathspec magic (`:(...)`)."""
-    return pathspec in _BROAD_PATHSPECS or pathspec.startswith(":(")
+    return _names_whole_tree(pathspec) or pathspec.startswith(":(")
 
 
 def commit_stages_broadly(command: str) -> bool:
@@ -1685,6 +1765,54 @@ def commit_stages_broadly(command: str) -> bool:
     return any(
         _commit_args_stage_broadly(args)
         for args in _invocation_args(command, frozenset({"commit"}))
+    )
+
+
+# `git commit` options that put content into the commit from the working tree:
+# `-a`/`--all`, `-i`/`--include`, `-o`/`--only`, `-p`/`--patch`, `--interactive`.
+_COMMIT_FROM_WORKTREE_SHORT_FLAGS = frozenset("aiop")
+_COMMIT_FROM_WORKTREE_LONG_OPTS = ("--all", "--include", "--only", "--patch", "--interactive")
+
+
+def commit_takes_only_the_index(command: str) -> bool:
+    """True iff *command* commits exactly what the index holds BEFORE it runs.
+
+    A caller that judges a commit by reading the index first (the docs-only and
+    pointer-only exemptions of the commit gate) may only trust that reading
+    when this is True. It is True when:
+      - the command has exactly one `git commit`, and no other git invocation
+        except `push` (an `add`, `rm`, `reset`, `stash` or second commit in the
+        same command changes the index after the guard has read it);
+      - that commit names no pathspec (`git commit -m x file.py` commits the
+        file from the working tree);
+      - and it carries none of `-a`/`--all`, `-i`/`--include`, `-o`/`--only`,
+        `-p`/`--patch`, `--interactive`, `--pathspec-from-file`,
+        `--pathspec-file-nul`, in any abbreviation (see _abbreviates).
+    An option VALUE is not a pathspec (`-m a.py`). A token the guard cannot
+    place (`$OPTS`, the value of an abbreviated `--mess`) reads as a pathspec,
+    and a command that could not be tokenized is never trusted: both fail
+    toward False, which costs the caller an exemption and nothing else.
+
+    Not seen: a non-git command that changes the index (a script, `sh -c`),
+    and `GIT_INDEX_FILE`/`GIT_DIR` assignments.
+
+    Never raises — returns False when there is no readable commit.
+    """
+    records, parsed = _marked_records(command)
+    if not parsed:
+        return False
+    commits = [record for record in records if record["subcommand"] == "commit"]
+    if len(commits) != 1:
+        return False
+    if any(record["subcommand"] not in ("commit", "push") for record in records):
+        return False
+    commit_args = _parse_commit_args(_record_args(commits[0]))
+    if commit_args.pathspecs or commit_args.short_flags & _COMMIT_FROM_WORKTREE_SHORT_FLAGS:
+        return False
+    return not any(
+        _is_file_list_option(name)
+        or any(_abbreviates(name, option) for option in _COMMIT_FROM_WORKTREE_LONG_OPTS)
+        for name in commit_args.long_options
     )
 
 
@@ -1955,9 +2083,20 @@ def _canonical_push_option(name: str) -> str | None:
     return None if candidates else name
 
 
+# Characters the shell may expand in a remote or refspec: globs (`*`, `?`,
+# `[...]`) and brace lists (`:ma{in,ster}` becomes `:main :master`). A `}` is
+# listed because the scan can split the closing brace off the word.
+_REF_PATTERN_CHARS = frozenset("*?[{}")
+
+
 def _word_is_unreadable(marked_word: str) -> bool:
-    """True iff a remote or refspec is empty, a glob, or produced at run time."""
-    return not marked_word or "*" in marked_word or _has_live_expansion(marked_word)
+    """True iff a remote or refspec is empty, a glob, a brace list, or produced
+    at run time. Quoted or not: the tokens no longer say which it was."""
+    return (
+        not marked_word
+        or any(char in marked_word for char in _REF_PATTERN_CHARS)
+        or _has_live_expansion(marked_word)
+    )
 
 
 def _refspec_verdict(marked_refspec: str, delete_mode: bool) -> PushVerdict:
