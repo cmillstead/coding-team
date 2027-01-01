@@ -2553,8 +2553,6 @@ class TestClassifyPush:
         ('git push origin "$BRANCH"', ["block_unreadable", "$BRANCH"]),
         ("git push origin feature:", ["block_unreadable", "feature:"]),
         ("git push origin HEAD:refs/for/main", ["block_unreadable", "HEAD:refs/for/main"]),
-        ("git push --repo=origin feature", ["block_unreadable", "--repo=origin"]),
-        ("git push origin --delete=main", ["block_unreadable", "--delete=main"]),
         ('git push origin "feature', ["block_unreadable", "unbalanced quote"]),
         # Several refspecs, several pushes: the worst verdict wins.
         ('git push origin "$BRANCH" main', ["block_protected", "main"]),
@@ -2580,6 +2578,26 @@ class TestClassifyPush:
         # Assert
         assert without_cwd == expected
         assert with_cwd == expected
+
+    @pytest.mark.parametrize("command,option", [
+        ("git push --repo=origin feature", "--repo=origin"),
+        ("git push origin --delete=main", "--delete=main"),
+    ])
+    def test_unreadable_option_without_a_refspec_also_consults_the_repository(
+        self, command, option, clone_tracking_own, clone_tracking_main
+    ):
+        """Neither command names a refspec (`feature` is read as the remote), so
+        the branch's upstream is looked up too and the worse verdict wins."""
+        # Act
+        on_own = _git_lib(f"git.classify_push({command!r}, {str(clone_tracking_own)!r})")
+        on_main = _git_lib(f"git.classify_push({command!r}, {str(clone_tracking_main)!r})")
+        from_own = _classify_push_from(clone_tracking_own, command)
+        from_main = _classify_push_from(clone_tracking_main, command)
+        # Assert
+        assert on_own == ["block_unreadable", option]
+        assert on_main == ["block_protected", "origin/main"]
+        assert from_own == ["block_unreadable", option]
+        assert from_main == ["block_protected", "origin/main"]
 
     @pytest.mark.parametrize("command", ["git push", "git push origin", "git push -u"])
     def test_no_refspec_on_a_branch_tracking_origin_main_is_protected(
