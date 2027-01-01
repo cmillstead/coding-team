@@ -76,7 +76,8 @@ def _load_for_update(path: Path, default: dict) -> dict:
     """
     try:
         loaded = json.loads(path.read_text())
-    except (FileNotFoundError, ValueError):  # ValueError: bad JSON or bad UTF-8
+    # ValueError: bad JSON or bad UTF-8. RecursionError: JSON nested too deep to parse.
+    except (FileNotFoundError, ValueError, RecursionError):
         return copy.deepcopy(default)
     return loaded if isinstance(loaded, dict) else copy.deepcopy(default)
 

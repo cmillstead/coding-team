@@ -5441,7 +5441,9 @@ class TestCommitGateNeedsPassingRuns:
             "(piped, `;`-chained, backgrounded, timed out or interrupted).\n"
             "Re-run it on its own as a plain command, with a timeout long enough for it to "
             "finish (the Bash result already contains the output and the exit code), and "
-            "commit after it passes."
+            "commit after it passes.\n\n"
+            "A failure that was already there before your change still blocks. Fix it or "
+            'report it to the user; "pre-existing" is not a reason to commit.'
         )
 
     def test_both_runs_seen_passing_allows(self, gate):
@@ -5567,6 +5569,10 @@ class TestExitStatusMustBeObservable:
         "pytest -q `echo -x`",
         "pytest -q & wait",
         "cd sub && ! pytest -q",
+        # a `!` behind a wrapper negates just the same
+        "time ! pytest -q",
+        "true && time ! pytest -q",
+        "time -p ! pytest -q",
     ])
     def test_test_run_whose_status_is_hidden_blocks(self, gate, command):
         # Arrange
@@ -5598,6 +5604,9 @@ class TestExitStatusMustBeObservable:
         ("cd sub && pytest -q", "cd sub && ruff check ."),
         ("pytest -q -k 'a|b; c & d'", 'ruff check "a;b"'),
         ("rtk timeout 600 python3 -m pytest -q", "uv run ruff check ."),
+        ("time pytest -q", "ruff check ."),
+        ("timeout 600 pytest -q", "ruff check ."),
+        ("FOO=1 pytest -q", "ruff check ."),
     ])
     def test_redirections_and_chains_and_quoted_operators_are_observable(self, gate, test_command, lint_command):
         # Arrange (case 16)
@@ -5623,6 +5632,17 @@ class TestExitStatusMustBeObservable:
         # Assert
         _assert_checklist_missing(reason, tests=True, lint=False)
 
+    @pytest.mark.parametrize("command", ["pytest -q\n", "pytest -q\r\n", "  pytest -q  "])
+    def test_whitespace_around_a_passing_run_does_not_relock(self, gate, command):
+        # Arrange
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        # Act
+        test_id = gate.ok(command)
+        # Assert
+        assert gate.status_of(test_id) == "passed"
+        assert gate.commit() == ""
+
     @pytest.mark.parametrize("command", ["ruff check --exit-zero .", "ruff check --show-files"])
     def test_zero_exit_shape_is_not_a_lint_run(self, gate, command):
         # Arrange (case 17)
@@ -5641,6 +5661,12 @@ class TestExitStatusMustBeObservable:
         ("pytest -q 2>&1 >/dev/null <&0", True),
         ("(cd sub && pytest -q)", True),
         ("pytest -q -k 'a|b'", True),
+        ("pytest -q\n", True),
+        ("pytest -q\r\n", True),
+        ("  pytest -q  ", True),
+        ("time pytest -q", True),
+        ("time ! pytest -q", False),
+        ("FOO=1 rtk ! pytest -q", False),
         ("pytest -q | tail", False),
         ("pytest -q || true", False),
         ("pytest -q; true", False),
@@ -5694,6 +5720,18 @@ class TestPostEventMustShowACleanFinish:
         {"returncode": None},
         {"exit_code": True},
         {"exit_code": 0.0},
+        # any spelling of the key, and the wider family (audit round 1)
+        {"IsError": True},
+        {"ISERROR": 1},
+        {"Error": "boom"},
+        {"ExitCode": 1},
+        {"ReturnCode": 1},
+        {"exit_status": 1},
+        {"exitStatus": 2},
+        {"killed": True},
+        {"signal": "SIGKILL"},
+        {"timed_out": True},
+        {"success": False},
     ])
     def test_marker_in_the_tool_response_is_not_a_pass(self, gate, marker):
         self._blocked_after(gate, gate.post_event(_TEST_RUN, "toolu_marked", **marker))
@@ -5705,9 +5743,36 @@ class TestPostEventMustShowACleanFinish:
         {"exit_code": 1},
         {"exitCode": "0"},
         {"returncode": 3},
+        {"IsError": True},
+        {"exit_status": 1},
+        {"exitStatus": 2},
+        {"killed": True},
+        {"signal": 9},
+        {"timed_out": True},
+        {"timedOut": True},
+        {"success": False},
+        {"interrupted": True},
+        {"backgroundTaskId": "b1"},
+        {"ranInBackground": False},
     ])
     def test_failure_marker_at_the_top_level_is_not_a_pass(self, gate, marker):
         self._blocked_after(gate, {**gate.post_event(_TEST_RUN, "toolu_top"), **marker})
+
+    @pytest.mark.parametrize("marker", [
+        {"success": True},
+        {"exitCode": 0},
+        {"signal": None},
+        {"killed": False},
+        {"interrupted": False},
+        {"success": None},
+    ])
+    def test_top_level_marker_that_says_success_is_a_pass(self, gate, marker):
+        # Arrange
+        gate.ok(_LINT_RUN)
+        gate.run_pre(_TEST_RUN, "toolu_fine")
+        gate.send_silently({**gate.post_event(_TEST_RUN, "toolu_fine"), **marker})
+        # Act / Assert
+        assert gate.commit() == ""
 
     @pytest.mark.parametrize("marker", [
         {"exit_code": 0},
@@ -5716,6 +5781,9 @@ class TestPostEventMustShowACleanFinish:
         {"error": ""},
         {"is_error": False},
         {"isError": False},
+        {"success": True},
+        {"signal": None},
+        {"killed": False},
     ])
     def test_marker_that_says_success_is_a_pass(self, gate, marker):
         # Arrange (case 7b counter-tests)
@@ -5961,6 +6029,20 @@ class TestVerificationStateWrites:
         failed_path.write_text(f"{time.time() - 600}\n{time.time() + 1}\n")
         # Act / Assert
         assert gate.commit().startswith(_STATE_WRITE_FAILED_RULE)
+
+    def test_a_deeply_nested_state_file_is_nothing_run_and_is_repaired(self, gate):
+        # Arrange: JSON too deep for the parser
+        gate.state_file.write_text("[" * 100000)
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=True)
+        # Act: the recorders replace the file
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        # Assert
+        assert [entry["status"] for entry in gate.entries()] == ["passed", "passed"]
+        assert gate.commit() == ""
 
     def test_stale_state_is_reset_by_the_recorder(self, gate):
         # Arrange: nothing was written for more than two hours

@@ -1350,9 +1350,18 @@ _WRITE_FAILED_TAIL_BYTES = 4096
 # later key of the same family also fails toward "not passed".
 _UNFINISHED_KEY_PARTS = ("background", "timedout", "timeout")
 # None of these is in today's success payload. They are refused so that a
-# later payload that reports a failure through PostToolUse cannot unlock a commit.
-_ERROR_FLAG_KEYS = ("is_error", "isError")
-_EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode")
+# later payload that reports a failure through PostToolUse cannot unlock a
+# commit. Matched by lower-cased key name, so another spelling of a key
+# (`IsError`, `exitStatus`) is refused too. A truthy value of one of the first
+# set is a failure; a key of the second set must hold the int 0; `success`
+# must not be exactly False.
+_FAILURE_WHEN_TRUTHY_KEYS = frozenset({
+    "is_error", "iserror", "error", "killed", "signal", "timed_out", "timedout",
+})
+_EXIT_STATUS_KEYS = frozenset({
+    "exit_code", "exitcode", "returncode", "exit_status", "exitstatus",
+})
+_SUCCESS_KEY = "success"
 # The characters the shell operators `;`, `|`, `||`, `&`, `|&` are made of.
 _OPERATOR_CHARS = frozenset(";|&")
 
@@ -1370,7 +1379,9 @@ _NOT_CONFIRMED_ADVICE = (
     "(piped, `;`-chained, backgrounded, timed out or interrupted).\n"
     "Re-run it on its own as a plain command, with a timeout long enough for it to "
     "finish (the Bash result already contains the output and the exit code), and "
-    "commit after it passes."
+    "commit after it passes.\n\n"
+    "A failure that was already there before your change still blocks. Fix it or "
+    'report it to the user; "pre-existing" is not a reason to commit.'
 )
 _STATE_WRITE_FAILED_MESSAGE = (
     "VERIFICATION STATE WRITE FAILED\n\n"
@@ -1401,12 +1412,18 @@ def _exit_status_observable(command) -> bool:
     that is nothing but operator characters (`-k '|'`) and a quoted `$(` or
     backtick. Both fail toward "not observable".
     """
+    if isinstance(command, str):
+        # A newline that only ends the command line is not a second command.
+        command = command.strip()
     segments, parsed = git.and_segments(command)
     if not parsed:
         return False
     has_token = False
     for segment in segments:
-        if segment and segment[0] == _NEGATION:
+        # A `!` anywhere in front of the head negates it: `time ! pytest -q`
+        # exits 0 when the tests fail, as `! pytest -q` does.
+        position = _head_position(segment)
+        if position is None or _NEGATION in segment[:position[0]]:
             return False
         for token in segment:
             has_token = True
@@ -1418,15 +1435,21 @@ def _exit_status_observable(command) -> bool:
 
 
 def _has_failure_marker(holder: dict) -> bool:
-    """True when *holder* (the event, or its `tool_response`) reports a failure."""
-    if any(holder.get(key) for key in _ERROR_FLAG_KEYS) or holder.get("error"):
-        return True
-    for key in _EXIT_CODE_KEYS:
-        if key in holder:
-            code = holder[key]
-            # A value that is not an int counts as non-zero.
-            if isinstance(code, bool) or not isinstance(code, int) or code != 0:
-                return True
+    """True when *holder* (the event, or its `tool_response`) reports a failure.
+
+    Keys are compared by their lower-cased name.
+    """
+    for key, value in holder.items():
+        name = str(key).lower()
+        if name in _FAILURE_WHEN_TRUTHY_KEYS and value:
+            return True
+        # A value that is not an int counts as non-zero.
+        if name in _EXIT_STATUS_KEYS and (
+            isinstance(value, bool) or not isinstance(value, int) or value != 0
+        ):
+            return True
+        if name == _SUCCESS_KEY and value is False:
+            return True
     return False
 
 
@@ -1443,6 +1466,12 @@ def _post_event_shows_clean_finish(ev: dict) -> bool:
         lowered = str(key).lower()
         if any(part in lowered for part in _UNFINISHED_KEY_PARTS):
             return False
+    # Today these are only ever inside `tool_response`; at the top level they
+    # are refused as well, in case a later payload moves them.
+    for key, value in ev.items():
+        lowered = str(key).lower()
+        if "background" in lowered or (lowered == "interrupted" and value):
+            return False
     return not (_has_failure_marker(ev) or _has_failure_marker(response))
 
 
@@ -1452,7 +1481,7 @@ def _read_verification_state() -> dict:
     replaces the file by rename, so a reader sees one whole version."""
     try:
         loaded = state.load_state(state.get_state_file(_VERIFICATION_STATE_PREFIX), {})
-    except ValueError:  # bytes that are not UTF-8
+    except (ValueError, RecursionError):  # not UTF-8, or JSON nested too deep to parse
         return {}
     return loaded if isinstance(loaded, dict) else {}
 

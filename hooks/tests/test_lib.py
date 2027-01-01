@@ -3001,7 +3001,10 @@ class TestUpdateStateNeverRaises:
         assert json.loads(result.stdout) is False
         assert not path.parent.exists()
 
-    @pytest.mark.parametrize("corrupt", ["not valid json {{{", "[1, 2]", ""])
+    @pytest.mark.parametrize(
+        "corrupt", ["not valid json {{{", "[1, 2]", "", "[" * 100000],
+        ids=["not-json", "a-list", "empty", "nested-too-deep"],
+    )
     def test_corrupt_file_is_treated_as_the_default(self, tmp_path, corrupt):
         # Arrange
         path = tmp_path / "state.json"
