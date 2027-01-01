@@ -41,7 +41,7 @@ These rationalizations apply when the user has asked you to FIX or REMEDIATE fin
 
 ## Phase 5 completion
 
-**"All tasks passed individually"** — The 4 exit gate checks (full-suite test, QA review, doc-drift scan, second-opinion gate) catch cross-task failures, dark features, doc drift, and cross-model blind spots. Individual task passes don't catch these.
+**"All tasks passed individually"** — The 3 exit gate checks (full-suite test, QA review, second-opinion gate) catch cross-task failures, dark features, outdated documentation, and cross-model blind spots. Individual task passes don't catch these.
 
 ## Plan file manipulation
 

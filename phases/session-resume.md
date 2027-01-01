@@ -1,119 +1,129 @@
-**Step 1: Check if this is a continuation.** If the user mentions a phase number, task number, feature name, "continue", "pick up where I left off", or any reference to prior work — this is a **resumed session**. Go to Step 2 before routing.
+# Resuming a Session
 
-**Step 1.5: Check for orphan PRs.**
+> Loaded from `SKILL.md`, Step 1, when the user refers to earlier work. Step 5 says where to go on, in place of the routing table there. If there is no plan or spec for it, go back to `SKILL.md`, Step 3.
 
-Before plan discovery, check for open PRs with failing CI from this repo.
+You remember nothing of the earlier session. What it did is in the repo, so look there. A summary or a handoff tells you where to look; it is not proof. Do not guess file names.
 
-**Age fast-lane (mirrors the Step 2.5 `HOURS_SINCE > 24` gate — same gold-standard pattern).** Orphan-PR cleanup targets STALE abandoned PRs; a PR from an active, recent session is not orphaned. Compute hours since the last commit on the current branch the same way Step 2.5 does:
+## 1. Pull requests left with failing CI
+
+First see how long the work has been lying still:
 
 ```bash
 HOURS_SINCE=$(( ($(date +%s) - $(git log -1 --format="%ct" HEAD)) / 3600 ))
 ```
 
-If `HOURS_SINCE` is 24 or less, SKIP the orphan-PR scan (the work is active, not abandoned) and note: 'Recent session (<24h) — skipping orphan-PR check.' Proceed to Step 2. Only when `HOURS_SINCE` is greater than 24 do you run the scan below:
+At 24 hours or less the work is recent, so skip this step and say so in one line. Otherwise look for pull requests that were left behind:
 
 ```bash
 gh pr list --state open --author @me --json number,title,statusCheckRollup 2>/dev/null | jq -r '.[] | select(.statusCheckRollup != null) | select([.statusCheckRollup[].conclusion // empty] | any(. == "FAILURE")) | "#\(.number): \(.title)"'
 ```
 
-If any found, print:
+If there are any, ask:
 
-> **Open PRs with failing CI:**
+> **Open pull requests with failing CI:**
 > - [list each]
 >
-> Clean up? **close** (close PR + delete branch) / **fix** (investigate and fix) / **ignore** (proceed, you handle it)
+> 1. Close them and delete their branches
+> 2. Fix them first
+> 3. Leave them as they are
 
-- close: run `gh pr close N --delete-branch` for each
-- fix: route to `/coding-team` to investigate CI failures before resuming the original task
-- ignore: proceed with the user's original request
+- **1:** `gh pr close N --delete-branch` for each
+- **2:** look into the CI failures with `phases/ci-fix-protocol.md` before the original task
+- **3:** go on with what the user asked for
 
-If none found or `gh` is not available, proceed and note: 'No orphan PRs detected.'
+If there are none, or `gh` is not available, say so in one line and go on.
 
-**Step 2: Discover existing plans and detect progress.** You have NO memory of prior conversations. Do NOT guess filenames.
+## 2. Find the plan
 
-Plans live in the **main repo**, not in worktrees. Find the repo root first:
+Plans are in the **main repo**, not in a worktree:
 
 ```bash
-# Get the main repo root (not a worktree)
 MAIN_ROOT=$(git rev-parse --path-format=absolute --git-common-dir | sed 's/\/.git$//')
+grep -m 1 -H '^# ' "$MAIN_ROOT"/docs/plans/*.md
+grep -m 1 -H '^status:' "$MAIN_ROOT"/docs/plans/*.md
 ```
 
-Then search for plans there:
+The first `grep` gives the title of each file, however long the frontmatter above it is. Files that end in `-design.md` are specs, the others are plans. A plan with `status: in-progress` is the likely one. Match by what the plan is about, not by its file name. If more than one fits, show the user a numbered list and ask.
 
-```
-Glob $MAIN_ROOT/docs/plans/*.md
-```
+Then read the whole plan. If it is empty, cut off, or has no `## Tasks` section, tell the user what is wrong with it and ask how to go on.
 
-- **No docs/plans/ directory or no .md files:** Check for a state file at `$MAIN_ROOT/docs/plans/.coding-team-state`. If it exists, read it — the user approved an approach but hasn't reached the spec stage yet. Resume at Phase 2. If no state file either, this is a fresh task. Route using the table below.
-- **Files found:** Read each file's first 10 lines (title/header). If a plan file is empty, truncated, or has no `## Tasks` section: report 'Plan file [name] appears corrupt — [issue]' and ask user how to proceed. Match the user's request to a plan by content, not filename. If ambiguous, show the user the list and ask which one.
+Give implementers the full path of anything in `docs/plans/`: from a worktree they cannot see it.
 
-**If you are in a worktree:** the plan files will NOT be in your current directory. Always resolve back to the main repo root to find them. Pass the full path to plan files when providing context to implementers.
+## 3. Find out what is built
 
-**Progress detection (for continuation sessions):**
+1. Find the branch and the worktree of the feature: `git worktree list --porcelain` and `git branch --all`. The current checkout may be a different one. `gh pr list --state all --head <branch>` shows whether it has a pull request and whether that is merged.
+2. Match commits to tasks, by the name of the task in the message and by the files the task lists. Note the last task that has commits.
+3. Look at `git status` in every worktree. "Check the report" in `phases/execution.md` says which paths were dirty before the work began. Anything else is unfinished work: keep it, and give it to the implementer together with the task it belongs to.
+4. Run the test suite.
 
-After finding a matching plan, determine where the user left off:
+## 4. Find out which checks are done
 
-```
-1. Read the plan file to get the full task list
-2. Check git log for commits matching each task:
-   - Match by task name/description in commit message
-   - Match by files listed in the task appearing in recent commits
-3. Determine: last completed task number, next incomplete task number
-4. Check current test state: run the project's test suite (or check last known result)
-5. Print the recovery block (see format below)
-```
+A commit shows that something was built. It does not show that it was reviewed. This is what proves a check:
 
-**Recovery block format** — print this VERBATIM when resuming (substitute actual values):
+| Check | Proof |
+|---|---|
+| Review of the plan, and Codex on the plan | The plan is `in-progress`. It is set to that only after both |
+| Review of a task, with its fix and fix look | The **next** task has commits, because a task starts only when the one before it is closed. So the last task with commits has no proof of its own |
+| Full suite and linter on the finished branch | None. Run them |
+| QA review, and Codex on the finished diff | `- [x] Second-opinion review` in the plan, without a `skip:`. Codex runs after QA, so the tick proves both. If code was committed after the plan file last changed, the tick does not cover it, and both run again |
 
-> ---
+A skip on that line, whoever set it, says nothing about QA.
+
+A handoff counts as proof only if it names the check and the commits it covered, and git shows those commits with nothing added to the task since. "Reviewed" on its own is not enough.
+
+**A check without proof is run.** Running a review twice costs minutes. Leaving one out loses a gate, and nobody notices.
+
+## 5. Where to go on
+
+Take the first row that fits.
+
+| What is on disk | Go on at |
+|---|---|
+| The plan is `complete` | The feature is done. Tell the user |
+| The branch is merged | Tell the user. If the plan is still `in-progress`, finish steps 6 and 7 in `phases/completion.md` |
+| A pull request is open, and the tick in the plan proves QA and Codex | Tell the user, and go on with "CI Fix Protocol" in `phases/completion.md` and the steps after it |
+| A spec (`*-design.md`) and no plan | Step 2 in `phases/spec-review.md`, the review of the spec |
+| The plan is `planned`, and no task has commits | "Review the plan" in `phases/planning.md`, then on from there |
+| The plan is `in-progress`, and no task has commits | The first step in `phases/execution.md`. The plan is already armed, so do not arm it again |
+| Some tasks have commits | "Review, triage, fix" in `phases/execution.md` for the last of them, then the next task |
+| All tasks have commits, and nothing proves QA and Codex | "Review, triage, fix" in `phases/execution.md` for the last task, then "After the last task" from its first step |
+| All tasks have commits, and the tick proves QA and Codex | The first step in `phases/completion.md` |
+
+- Leave out a check in this table only if step 4 gives proof for it.
+- To review the last task, take its whole range: from the last commit of the task before it, or from where the branch began, to its own last commit. The implementer's report is gone, so say that in the brief.
+- If tasks have commits but the plan is still `planned`, its gates were never on. Arm it first, as `phases/execution.md` describes.
+- The list of items that were corrected after a fix look may be gone too. If no handoff has it, say so in the QA brief.
+
+Before you go on, print this with the real values:
+
 > **Resuming:** <feature name from plan title>
 >
 > **Branch:** `<current branch>`
 > **Plan:** `<path to plan file>`
 > **Phase:** <detected phase> (<phase name>)
 > **Progress:** <Tasks 1-N of M complete (last commit: <short sha> <message>)> OR <No tasks started yet>
-> **Next:** <Task N+1: <task name>> OR <Phase action>
+> **Checks without proof:** <what will be run again, or none>
+> **Next:** <Task N+1: <task name>> OR <the review or phase step>
 > **Tests:** <All passing | N failures | not yet checked>
-> ---
 
-**Recovery heuristics by clear point:**
+## 6. What changed in the meantime
 
-| What's on disk | Recovery action |
-|---|---|
-| `.coding-team-state` only (no spec, no plan) | Resume at Phase 2 (design team) |
-| Design spec (`*-design.md`) but no plan | Resume at Phase 4 (planning) |
-| Plan file, no task commits on feature branch | Resume at Phase 5, Task 1 |
-| Plan file + N task commits | Resume at Phase 5, Task N+1 |
-| Plan file + all tasks committed | Resume at Phase 6 (completion) |
-| Plan file + merged/PR'd branch | Feature looks done — inform user |
+At 24 hours or less since the last commit on the feature branch, skip this step. Otherwise:
 
-**Step 2.5: Context Refresh (continuation sessions only)**
-
-When resuming a session (detected in Step 1), check what changed since the last activity:
-
-1. Compute hours since last commit on the feature branch:
+1. See what landed on the base branch:
    ```bash
-   HOURS_SINCE=$(( ($(date +%s) - $(git log -1 --format="%ct" HEAD)) / 3600 ))
+   git fetch origin main
+   git log --oneline $(git merge-base HEAD origin/main)..origin/main
    ```
+2. See whether decisions were recorded there, and read the new ones:
+   ```bash
+   git log --diff-filter=A --name-only --format="" $(git merge-base HEAD origin/main)..origin/main -- "memory/decisions/"
+   ```
+3. If anything landed, tell the user, and go on without waiting for an answer:
 
-2. If `HOURS_SINCE` is greater than 24:
-   a. Check for commits on the base branch since the branch diverged:
-      ```bash
-      git log --oneline $(git merge-base HEAD main)..origin/main
-      ```
-   b. If commits found, print this context refresh:
-      > **Context refresh:** N commits landed on main since your last session.
-      > [one-line summary of key changes]
-      >
-      > Any of these affect our work? (If unsure, I'll proceed.)
-   c. Proceed to Step 3 on the stated default — the print is context, not a question.
-   d. If no commits found on the base branch, proceed directly to Step 3.
-   e. If the project has a `memory/decisions/` directory, check for new decision entries on main since the branch point:
-      ```bash
-      git log --diff-filter=A --name-only --format="" $(git merge-base HEAD main)..origin/main -- "memory/decisions/"
-      ```
-      If new decisions found, read them and include in the context refresh report.
+> **Since your last session:** N commits landed on main.
+> [one line on the changes that matter here, and any new decisions]
+>
+> If one of them affects this work, tell me. I am going on.
 
-3. If `HOURS_SINCE` is 24 or less, skip this step — proceed directly to Step 3.
-
-After completing these steps, return to SKILL.md and proceed to **Step 3: Route.**
+Now go on at the place step 5 gave you.

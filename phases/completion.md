@@ -1,41 +1,69 @@
 # Phase 6: Completion
 
-## Pre-check: Second-Opinion Gate
+The work is built and reviewed. You confirm that, let the user choose what happens to it, save what was learned, and close the plan. Do the steps in this order.
 
-The lifecycle hook enforces this gate by reading the active plan file's Completion Checklist. Before proceeding with Phase 6, ensure `phases/post-execution-review.md` has been followed and the plan's `- [ ] Second-opinion review` line is now `- [x]` (or contains `skip: <reason>`). If it isn't, the hook will block at pipeline completion regardless — load post-execution-review.md and complete it first.
+Every step uses the final tier from "Final tier" in `phases/execution.md`. If you have none, for example because you came straight here, work it out now as that section says.
 
-Known rationalization: "We already reviewed everything in the audit loop" — audit loop review is internal (same model reviewing its own work). Second-opinion is cross-model validation and serves a fundamentally different purpose. They are not substitutes for each other.
+Read `~/.claude/reference/user-facing-translation.md` before you write to the user.
 
----
+## 1. Check that the work is ready
 
-After all tasks are executed and verified:
+**The Codex gate.** Look at the `Second-opinion review` line in the plan's Completion Checklist. The gate is settled by one of these:
 
-Read ~/.claude/reference/user-facing-translation.md before writing this report to the user.
+- a tick from the review itself, without a `skip:`
+- the user's own skip, with a reason
+- `skip: Trivial tier`, and the final tier is Trivial
+- `skip: Codex not installed`, and it is not installed now
 
-**Effective-tier check:** All Phase-6 gates evaluate the **EFFECTIVE tier** — the single end-of-execution recompute established before the QA reviewer (= max(planned, actual-diff), promote-only, per `phases/task-weight.md`). Phase 6 CONSUMES that tier; it does NOT recompute independently. Exception: if Phase 6 is entered standalone with no effective tier available, compute it the same way — SIZE = diff counts, RISK = re-apply the `phases/task-weight.md` semantic risk-signal checklist to what the diff DOES (NOT a grep).
+Otherwise go back to `phases/post-execution-review.md` and do that step first. Check this yourself: the lifecycle hook accepts any `skip:`, also one that no longer holds.
 
-1. **Run full test suite:**
-   - **Effective Trivial:** 1 run total — if Phase 5 ran the full suite seconds earlier and no commits have landed since, skip the re-run. The matrix specifies "1 run total" for Trivial, not a mandatory re-run at every phase boundary.
-   - **Effective Small/Medium/Large:** Run now — independent verification required because context may have been cleared between phases and additional commits may have landed (fresh output required).
-2. **Run linter** — verify clean output
-3. **Determine base branch:**
-   ```bash
-   git merge-base HEAD main 2>/dev/null || git merge-base HEAD master 2>/dev/null
-   ```
+**The rest:**
 
-4. **Pre-gate deliverable check:** Before presenting completion options, verify these deliverables exist:
+| What | How to check |
+|---|---|
+| Tests pass and the linter is clean | Small, Medium, Large: run both now, because commits may have landed since the last run. Trivial: the run in Phase 5 counts if nothing was committed after it |
+| Every task in the plan is done | Each has a commit, or a skip the user approved |
+| Every finding has an outcome | From the triage table in `phases/audit-loop.md`. One that was there before is tracked, not left out |
+| Nothing is left uncommitted | In every worktree, as "Check the report" in `phases/execution.md` describes |
+| The work is on a feature branch | If it is on main or master, create the branch before you go on |
 
-| Deliverable | Check | If missing |
-|-------------|-------|------------|
-| All tests pass | Fresh test run output in this message | Run tests now |
-| Linter clean | Fresh lint output in this message | Run linter now |
-| Plan tasks complete | All tasks in plan have commits or explicit skip rationale | List gaps |
-| All worktrees clean | For EVERY worktree (`git worktree list --porcelain`, not just the current checkout — a big feature may have built in a linked worktree while the plan lives in the main one), `git -C <worktree> status --porcelain --untracked-files=all` shows nothing new since the plan was armed, by the rules in `phases/execution.md` step 4 "Check the report": paths that were already dirty then do not count, and the active plan file is excluded only in the worktree that physically holds it | Commit or discard the new work in the named worktree before marking the plan complete |
-| Feature branch exists | Not on main/master | Cannot proceed — create branch first |
+Settle what is missing. A failing test is fixed by an implementer or taken to the user, however old it is, and there are no completion options while tests fail. If something else is still missing after 2 attempts, take that to the user too.
 
-Produce any missing deliverables before opening the gate. Max 2 attempts per missing item, then warn the user and proceed anyway.
+## 2. Completion summary
 
-5. **Present options:**
+Write it at Small, Medium and Large. It covers the findings of every review: per task, fix looks, QA and Codex. Leave out a section that has nothing in it.
+
+```
+## Completion Summary
+
+**Tasks reviewed:** N of N
+**Real defects fixed:** N
+
+### Recurring patterns
+- [pattern]: appeared N times across tasks, resolution
+
+### Real defects left open, as the user agreed
+- [finding]: [the user's reason]
+
+### Tracker items opened (hardening, and problems that were there before)
+- [tracker id]: [finding]
+
+### Corrected without a review (checked by the orchestrator only)
+- [finding]: [correction]
+
+### Gates not run
+- [gate]: [reason, and how to run it]
+```
+
+A pattern that appears in several tasks points to a cause that lies deeper than one task, so it is worth naming.
+
+**Gates not run** has every gate that did not run, whatever the reason: the tier, the user's skip, or Codex not being installed. Codex `challenge` is listed when the tier skipped it: `/second-opinion challenge` runs it on this diff. This is information and not a question.
+
+At Trivial there is no summary. Tell the user in one line, with the options below, which gates did not run.
+
+## 3. Let the user choose
+
+Show the summary, then exactly these options:
 
 ```
 Implementation complete. All tests pass. What would you like to do?
@@ -48,68 +76,50 @@ Implementation complete. All tests pass. What would you like to do?
 Which option?
 ```
 
-6. **Execute choice:**
-   - **Merge locally** (only when the base branch is not main/master; on main/master the guard blocks local merges and plain pulls, so use the PR option): checkout base -> `git pull --ff-only` -> merge -> verify tests on merged result -> delete feature branch -> cleanup worktree if applicable
-   - **Push and create PR:** push -> create PR with summary and test plan -> follow the **CI Fix Protocol** below.
-     Do NOT leave a failing-CI PR open without explicit user choice. If the user does not respond (session ending, context above 80%), close the PR and delete the branch: `gh pr close --delete-branch`. An orphan PR with failing CI generates email noise indefinitely.
-   - **Keep as-is:** report branch name and worktree path, done
-   - **Discard:** require user to type "discard" to confirm -> delete branch -> cleanup worktree
+The base branch is the one this branch came from. If that is main or master, add "(not possible on <base-branch>, choose 2)" to option 1: local merges there are blocked. For option 2 you can mention `/release`, which does it with more checks.
 
-**Never** proceed with failing tests, merge without verifying, or delete work without confirmation. A failing test is fixed or taken to the user, however old it is. Every review finding has an outcome from the triage table in `phases/audit-loop.md`; an old one is tracked, not left out.
+Wait for the answer. Nothing is merged, pushed or deleted before it.
 
-7. **Final: mark plan complete.** After the user has selected and executed a completion option (merge/PR/keep/discard), edit the active plan file's frontmatter using the Edit tool: change `status: in-progress` to `status: complete`. This deactivates the write-guard and lifecycle gates for any future Phase 5 work in this repo.
+## 4. Save what was learned
 
-   If the user chose `discard` and the plan file was removed as part of cleanup, this step is moot. If the plan file persists (any of merge/PR/keep, or discard that left the plan file in place), it MUST be marked `status: complete` before the session ends — leaving a plan with `status: in-progress` will block the next pipeline run with an ambiguous-active-plan error.
+Do this before you carry out the choice. The files in the repo then travel with the branch, and the worktree is clean at the end.
 
-   Verify: re-read the plan, confirm `status: complete` is present in the frontmatter block.
+| Record | When | How |
+|---|---|---|
+| Completion summary | Small, Medium, Large | Save it to `docs/retros/YYYY-MM-DD-<feature-slug>-completion.md` in the repo. Later planning and `/retrospective` use it |
+| Decision log and memory | Small, Medium, Large | Read `phases/completion-reference.md` and follow it |
+| Wiki article | Medium, Large. At Small only if the summary has a recurring pattern. Never from an empty summary. The user can ask for one at any tier ("write wiki article") | Read `phases/wiki-generation.md` and follow it |
 
-## Pre-Push Verification
+Then commit the new files in this repo: `docs: completion records for <feature>`.
 
-- **Effective Trivial:** Skip the pre-push re-run — the matrix specifies "1 run total" for Trivial, and the Phase 6 entry run (above) already satisfies it. Proceed directly to `git push`.
-- **Effective Small/Medium/Large:** Before running `git push`, verify locally:
-  1. Run the project's full test command — all tests must pass
-  2. Run the project's lint command — must be clean
-  3. Run type checking if the project uses it — must pass
-  If ANY fail: dispatch an implementer via Agent tool to fix before pushing. Do NOT push hoping CI will be different from local results.
+**If the user chose "Discard",** the branch goes and its files with it. Write nothing into the repo and no wiki article. Write only the episode, step 3 in `phases/memory-nudge.md`, and put the summary and the decisions worth keeping in it. At Trivial, skip that too.
 
-## CI Fix Protocol
+## 5. Carry out the choice
 
-When CI fails, read `phases/ci-fix-protocol.md` and follow its instructions. Key rules: read full logs, classify before acting, NEVER fix infra/billing issues with code changes, paste verbatim errors to implementers. Max 3 code-fix attempts.
+**Merge locally,** only if the base branch is not main or master:
 
-## Learning Loop (Completion Summary)
+1. Check out the base branch and run `git pull --ff-only`. A plain pull can create a merge nobody asked for.
+2. Merge, and run the tests on the result. If they fail, stop and tell the user. The feature branch is still there.
+3. Remove the worktree if there is one (`skills/worktree/SKILL.md`), then delete the feature branch.
 
-- **Effective Trivial:** SKIP the completion summary. The matrix specifies "SKIP at Trivial" — do not produce a summary file.
-- **Effective Small/Medium/Large:** Produce the summary below.
+**Push and create a pull request:**
 
-After all tasks, produce a summary that covers the findings of every review (per task, fix looks, QA):
+1. At Small, Medium and Large, first run the full tests, the linter, and type checking if the project has it. If one fails, an implementer fixes it before the push: CI will not see it differently. At Trivial the earlier run is enough.
+2. Push, and create the pull request with a summary and a test plan.
+3. Follow "CI Fix Protocol" below.
+4. Merge only when the user says so, also when CI is green.
 
-```
-## Completion Summary
+**Keep as-is:** tell the user the name of the branch and the path of the worktree.
 
-**Tasks reviewed:** N of N
-**Real defects fixed:** N
+**Discard:** tell the user which branch and commits will be gone, and ask them to type "discard". Only that word confirms it. Then remove the worktree if there is one, and delete the branch.
 
-### Recurring patterns
-- [pattern]: appeared N times across tasks, resolution
-- [pattern]: ...
+### CI Fix Protocol
 
-### Tracker items opened (hardening, and problems that were there before)
-- [tracker id]: [finding]
+After a push, read `phases/ci-fix-protocol.md` and follow it. It covers watching CI, sorting out a failure, the limit of 3 fix attempts, and what happens to a red pull request when the user does not answer.
 
-### Corrected after the QA fix look (checked by the orchestrator only)
-- [finding]: [correction]
+## 6. Harness Metrics Capture
 
-### Gates not run
-- [At Trivial/Small:] Codex `challenge` skipped per the matrix — `/second-opinion challenge` runs it on this diff. Report only, never ask (`phases/task-weight.md`).
-```
-
-Recurring patterns are the signal — if the same finding type appears across multiple tasks, it indicates a systemic issue worth noting for future work.
-
-**Persistence:** The completion summary is incorporated into the retrospective document when the user runs `/retrospective`. If the user skips the retrospective, save the completion summary as a standalone file: determine `$REPO_ROOT` via `git rev-parse --show-toplevel`, create `$REPO_ROOT/docs/retros/` if needed using Bash tool (`mkdir -p`), and write the summary to `$REPO_ROOT/docs/retros/YYYY-MM-DD-<feature-slug>-completion.md` using the Write tool. Do NOT skip saving — completion summaries contain audit patterns that inform future planning.
-
-## Harness Metrics Capture
-
-After the completion summary, add one record of this run to `~/.claude/harness-metrics.jsonl`. `/harness-pulse` reads that file, so that changes to the pipeline rest on what happened in real runs and not on impressions. `findings_by_source` shows which reviewer earns its time.
+Add one record of this run to `~/.claude/harness-metrics.jsonl`, at every tier. `/harness-pulse` reads that file, so that changes to the pipeline rest on what happened in real runs and not on impressions. `findings_by_source` shows which reviewer earns its time.
 
 1. With the Write tool, save the record as a JSON file outside the repo, where it does not make the worktree dirty:
 
@@ -158,7 +168,7 @@ Every field is needed. Fill them from this session. An unknown value is `null`, 
 | `second_opinion` | `ran`, `skipped` or `unavailable` |
 | `second_opinion_outcome` | After `ran`: `completed-with-changes` (fixes applied), `completed-no-changes` (none needed) or `declined` (the user stopped it). After `skipped` or `unavailable`: `n/a`. It is always present, because a missing value reads as "unknown" later |
 
-`phases_used` as a number, `elapsed_phases` as a string, or a phase name that is not in the table shows up as no phase activity on the harness-map dashboard (TRK-016), so the script refuses all three.
+The harness-map dashboard takes its phase activity from `phases_used` alone (TRK-016). A number there, or a name that is not in the table, would show up as no activity, so the script refuses both. `dialogue` is accepted but the dashboard does not show it. `elapsed_phases` has no effect on the dashboard; the script refuses it as a string or with a name that is not in the table.
 
 A source in `findings_by_source` has one of three forms:
 
@@ -168,35 +178,24 @@ A source in `findings_by_source` has one of three forms:
 
 Leave out `findings_total`, `findings_fixed`, `findings_deferred`, `audit_rounds` and `audit_exit`. The script works them out from `findings_by_source`, so that they always agree with it, and refuses a record that brings its own. `findings_deferred` is `real_defect_open` plus `hardening_or_older`. `audit_exit` is `open` when a real defect was left open, whatever else was fixed; otherwise it is `fixed`, `low-only` or `clean`, or `null` if an unknown count could change it.
 
-## Wiki Article Generation
+## 7. Close the job
 
-**Tier gate (evaluate BEFORE prompting the user):**
-- **Effective Trivial:** SKIP wiki generation entirely. Proceed to Decision Log.
-- **Effective Small:** SKIP wiki generation UNLESS the completion summary contains at least one recurring pattern. If the summary is empty or has no patterns, skip and proceed to Decision Log. The user may still opt in by saying "write wiki article."
-- **Effective Medium/Large:** Offer wiki generation below.
-- **Empty summary:** SKIP wiki generation regardless of tier — the wiki populates from the summary; an empty summary produces a meaningless article. The user may opt in explicitly.
-- **Skip if user chose "Discard this work."**
+### Agent Teardown
 
-If the gate is not skipped, read `phases/wiki-generation.md` and follow its instructions.
+Stop any agent that is still running before the session ends, with `TaskStop({ task_id: "<agent id>" })`; a plain subagent that has finished needs nothing.
 
-## Decision Log
+### Mark the plan complete
 
-Read `phases/completion-reference.md` and follow its Decision Log instructions — the tier gate, the decision-record template, and the memory-nudge hand-off.
+You do this yourself, after everything above. With the Edit tool, change `status: in-progress` to `status: complete` in the plan's frontmatter, and read it back. It is the last change because it switches off the write guard and the review gate. If it is forgotten, the next job in this repo finds two active plans and is blocked.
 
----
+`hooks/clean-tree-gate.py` refuses the edit while a worktree has uncommitted work that is new since the plan was armed. "Check the report" in `phases/execution.md` says what counts as new. Commit that work, or discard it if it is garbage, and try again.
 
-## Session Complete
+If the plan file itself was removed with a discarded branch, there is nothing to mark.
 
-**Before printing the block below, reap any Phase-5 agents still alive** so finished agents don't block session exit (this runs for every tier and every completion option — merge / PR / keep / discard):
-- **Subagent mode (Agent tool):** `TaskStop` each Phase-5 subagent still running or idle — implementers, reviewers, QA reviewer — by the `agentId` returned in each agent's dispatch result.
-- **Agent-team mode:** `TaskStop` each remaining teammate by ID, then lead-only team cleanup, mirroring the shutdown steps in `skills/parallel-fix/SKILL.md` and `skills/debug/SKILL.md`.
+### Tell the user
 
-`TaskStop` on an already-finished agent is a safe no-op.
+Print this, with the real values:
 
-After the user chooses a completion option and it's been executed, print this block VERBATIM (substitute actual branch name and chosen option):
-
-> ---
->
 > **Feature complete.** Branch: `<branch>` | Option: `<chosen option>`
 >
 > **Recommended next steps:**
@@ -205,10 +204,6 @@ After the user chooses a completion option and it's been executed, print this bl
 > 2. `/doc-sync` — update README, ARCHITECTURE, CLAUDE.md to match the shipped code
 > 3. `/prompt-craft audit` — if this feature changed any skills, prompts, or CLAUDE.md, verify they still trigger correctly
 >
-> **If you chose "Push and create PR" and want a more automated release:** Run `/release` — it syncs main, runs tests, audits coverage, pushes, and creates the PR with coverage stats.
->
 > **Starting something new?** `/clear` then `/coding-team` with your next task.
->
-> ---
 
-**Final step — this is the terminal phase.** Phase 6 is the end of the pipeline; there is no next phase to enter. Stopping here, after the user has chosen a completion option, is the one legitimate stop in the whole sequence.
+This is the end of the pipeline. No phase follows.

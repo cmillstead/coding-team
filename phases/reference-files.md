@@ -48,7 +48,6 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | File | Extracted from | Purpose |
 |------|---------------|---------|
 | `phases/audit-loop.md` | execution.md | The review loop: one review per task, triage, one fix, one look at the fix; safeguards for review runs on this repo's hooks |
-| `phases/doc-drift-scan.md` | execution.md | Documentation drift scan |
 | `phases/memory-nudge.md` | completion.md | Session learning extraction |
 | `phases/plan-format.md` | planning.md | Plan template with its Completion Checklist, the status values, and the `instruction_files:` list |
 | `phases/planning-next-steps.md` | planning.md | Codex review of the plan by tier, the user's override, and the hand-over to execution |
@@ -79,7 +78,7 @@ Loaded on demand by the skill router. Not needed during active phase work.
 |------|---------|
 | `agents/ct-implementer.md` | Implementer — writes code, tests, and commits using TDD discipline |
 | `agents/ct-spec-reviewer.md` | The one reviewer of each task, and of the fix diff — spec, tests that can fail, safety (Bash for a scratch copy, no edit tools) |
-| `agents/ct-qa-reviewer.md` | Feature-level QA review after all tasks complete — integration, edge cases, dark features, test coverage gaps (Bash for a scratch copy, no edit tools) |
+| `agents/ct-qa-reviewer.md` | Feature-level QA review after all tasks complete — integration, edge cases, dark features, test coverage gaps, outdated documentation (Bash for a scratch copy, no edit tools) |
 | `agents/ct-harness-engineer.md` | Harness engineer — hooks, rules, settings, constraint promotion, maturity (Bash for audit commands). For harness audits and hook design, not a per-task reviewer |
 | `agents/ct-spec-doc-reviewer.md` | Design doc reviewer — completeness, consistency, readiness for planning (read-only) |
 | `agents/ct-plan-doc-reviewer.md` | Plan doc reviewer — completeness, spec alignment, task decomposition, finding coverage (read-only) |

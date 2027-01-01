@@ -124,9 +124,9 @@ Each phase reads its detail file on entry. Do not read ahead — load only the a
 **Input:** Approved plan from Phase 4.
 **Output:** Implemented, tested, reviewed code on feature branch.
 **Detail:** Read `phases/execution.md`
-**Exit gate (all 4 blocking — do NOT proceed to Phase 6 until complete):**
-1. Full-suite test + lint (fresh output, not per-task). 2. `ct-qa-reviewer` via Agent tool: Trivial (1 file, ≤20 lines, no risk signals per `phases/task-weight.md`): skip. Small/Medium/Large: RUN. 3. Doc-drift scan (`phases/doc-drift-scan.md`). 4. Post-exec Codex `review` (`phases/post-execution-review.md`): Trivial: skip. Small/Medium/Large: RUN (required).
-Known rationalization: "All tasks passed individually" — these 4 steps catch cross-task failures, dark features, doc drift, and cross-model blind spots.
+**Exit gate (all 3 blocking — do NOT proceed to Phase 6 until complete):**
+1. Full-suite test + lint (fresh output, not per-task). 2. `ct-qa-reviewer` via Agent tool, which also checks the documentation: Trivial (1 file, ≤20 lines, no risk signals per `phases/task-weight.md`): skip. Small/Medium/Large: RUN. 3. Post-exec Codex `review` (`phases/post-execution-review.md`): Trivial: skip. Small/Medium/Large: RUN (required).
+Known rationalization: "All tasks passed individually" — these 3 steps catch cross-task failures, dark features, outdated documentation, and cross-model blind spots.
 
 ### Phase 6: Completion
 **Purpose:** Verify, merge/PR/keep/discard, learning loop.

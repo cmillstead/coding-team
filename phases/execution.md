@@ -160,7 +160,7 @@ These steps come before Phase 6, in this order. They catch what a review of one 
 
 ### 2. Final tier
 
-Work out the effective tier once, here, as `phases/task-weight.md` describes: effective tier = max(planned tier, actual-diff tier). Size comes from the diff (`git diff $(git merge-base HEAD main) --name-only | wc -l`, plus the changed lines). Risk comes from applying the semantic risk checklist in that file to what the diff does, not from searching file names. The tier only ever moves up. Every later gate uses this tier: QA, doc-drift scan, Codex review and Phase 6.
+Work out the effective tier once, here, as `phases/task-weight.md` describes: effective tier = max(planned tier, actual-diff tier). Size comes from the diff (`git diff $(git merge-base HEAD main) --name-only | wc -l`, plus the changed lines). Risk comes from applying the semantic risk checklist in that file to what the diff does, not from searching file names. The tier only ever moves up. Every later gate uses this tier: QA, Codex and Phase 6.
 
 A plan written as Trivial carries `(skip: Trivial tier)` on the `Second-opinion review` line of its Completion Checklist. If the effective tier is above Trivial, set that line back to `- [ ] Second-opinion review` now, before the gates below. The lifecycle hook and `/release` take any `skip:` as settled, so a skip left there lets the job end without the Codex review it now needs. A skip with the user's own reason stays.
 
@@ -170,7 +170,7 @@ Run both on the finished branch. All tests pass and the linter is clean before y
 
 ### 4. QA review of the whole diff
 
-Skip this only when the effective tier is Trivial (1 file, ≤20 lines, no risk signals).
+One review, which also checks whether the documentation still matches the code. Skip this only when the effective tier is Trivial (1 file, ≤20 lines, no risk signals).
 
 1. Collect the diff:
    ```bash
@@ -179,12 +179,11 @@ Skip this only when the effective tier is Trivial (1 file, ≤20 lines, no risk 
    git diff --name-only $BASE..HEAD
    ```
 2. Dispatch `Coding Team QA Reviewer`. The brief carries the feature description and plan summary, the tasks that were done, the repo path and commit range, the changed files, the plan's project-specific criteria, a new scratch path outside the repo, and every item that was corrected after a fix look.
-3. Its findings go through the same triage, single fix and single fix look as a task's (`phases/audit-loop.md`, steps 5 to 7). Afterwards run the full suite again. No QA brief follows this one, so name an item corrected after this fix look in the completion summary instead.
+3. Its findings go through the same triage, single fix and single fix look as a task's (`phases/audit-loop.md`, steps 5 to 7).
+4. Run the full suite again. If it is red, follow the rule for a red suite in "Close the task" above; the fix look it mentions is the one of this QA review.
 
-### 5. Documentation drift
+No QA brief follows this one. An item that you corrected or checked yourself, after the fix look or after the red suite, is named in the completion summary instead.
 
-Read `phases/doc-drift-scan.md` and follow its instructions.
-
-### 6. Codex review
+### 5. Codex review
 
 Read `phases/post-execution-review.md` and follow its instructions. It runs the Codex review at Small, Medium and Large, and hands over to Phase 6.

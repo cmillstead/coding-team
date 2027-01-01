@@ -46,16 +46,15 @@ A task has a risk signal if it DOES any of:
 | Phase 2 design team | SKIP | SKIP (inline design note) | RUN | RUN |
 | Phase 3 spec-doc reviewer | SKIP | SKIP | RUN | RUN |
 | Plan Codex `review` gate | SKIP | SKIP | RUN (required) | RUN (required) |
-| QA reviewer (`ct-qa-reviewer`) | SKIP | RUN | RUN | RUN |
+| QA reviewer (`ct-qa-reviewer`), with the documentation check | SKIP | RUN | RUN | RUN |
 | Post-exec Codex `review` | SKIP | RUN (required) | RUN (required) | RUN (required) |
-| Doc-drift scan | SKIP | RUN | RUN | RUN |
 | Full-suite re-runs (Phase 6 entry + pre-push) | 1 run total | standard | standard | standard |
 | Wiki article | SKIP | SKIP unless patterns | RUN | RUN |
 | Decision-log prompt | SKIP | RUN | RUN | RUN |
 | Completion summary file | SKIP | RUN | RUN | RUN |
 | Codex `challenge` | SKIP (name in report) | SKIP (name in report) | RUN if trust-boundary | RUN if trust-boundary |
 
-Reading rule: **Trivial** skips ALL discretionary gates (single task, one test+lint run only). **Small** additionally KEEPS the QA reviewer AND the post-exec Codex `review` — it only sheds the design team, the plan Codex gate, and wiki/decision-log ceremony. The Trivial-vs-Small difference is exactly: QA reviewer + post-exec review + doc-drift + completion summary all RUN at Small and SKIP at Trivial. Every gate task in this plan (Tasks 9, 9a, 11, 12, 13, 14, 17, 18, 19) must encode precisely the column values above — no task invents a different fast lane. The END-OF-EXECUTION gates (QA, doc-drift, post-exec review, Phase-6) all read the EFFECTIVE tier from the single recompute (Task 9a); only the pre-diff gates (dialogue, design team, plan Codex, spec reviewer) read the planned tier.
+Reading rule: **Trivial** skips ALL discretionary gates (single task, one test+lint run only). **Small** additionally KEEPS the QA reviewer AND the post-exec Codex `review` — it only sheds the design team, the plan Codex gate, and wiki/decision-log ceremony. The Trivial-vs-Small difference is exactly: QA reviewer + post-exec review + completion summary all RUN at Small and SKIP at Trivial. Every gate task in this plan (Tasks 9, 9a, 11, 12, 13, 14, 17, 18, 19) must encode precisely the column values above — no task invents a different fast lane. The END-OF-EXECUTION gates (QA, post-exec review, Phase-6) all read the EFFECTIVE tier from the single recompute (Task 9a); only the pre-diff gates (dialogue, design team, plan Codex, spec reviewer) read the planned tier.
 
 ## Gate rule (equal-force framing)
 
@@ -82,11 +81,11 @@ These skips are SCOPED to the quantified tiers + risk signals above. An UNSCOPED
 
 The tier you assign at planning is a FLOOR. A task PLANNED as Trivial/Small can GROW during implementation — more files, more lines, or a risk signal that only emerged in the code. Applying the low planned tier to a grown diff would skip gates the FINAL diff needs.
 
-**Recompute the effective tier exactly ONCE, as the FIRST action of the end-of-execution gate sequence** — after the last implementer task and BEFORE the earliest tier-gated exit gate (the QA reviewer), so EVERY end gate evaluates the same up-to-date tier. (The earliest tier-gated exit gate is the QA reviewer at `phases/execution.md`'s "QA review of the whole diff" section, which runs before doc-drift, post-exec Codex review, and the Phase-6 gates. If the recompute were deferred to post-exec, QA and doc-drift would wrongly use the stale planned tier.) Re-apply THIS file's classifier to the ACTUAL diff: SIZE input = actual file/line counts; RISK input = the SAME SEMANTIC RISK-SIGNAL CHECKLIST above (judge by what the diff DOES). Then:
+**Recompute the effective tier exactly ONCE, as the FIRST action of the end-of-execution gate sequence** — after the last implementer task and BEFORE the earliest tier-gated exit gate (the QA reviewer), so EVERY end gate evaluates the same up-to-date tier. (The earliest tier-gated exit gate is the QA reviewer at `phases/execution.md`'s "QA review of the whole diff" section, which runs before the post-exec Codex review and the Phase-6 gates. If the recompute were deferred to post-exec, QA would wrongly use the stale planned tier.) Re-apply THIS file's classifier to the ACTUAL diff: SIZE input = actual file/line counts; RISK input = the SAME SEMANTIC RISK-SIGNAL CHECKLIST above (judge by what the diff DOES). Then:
 
   **effective tier = max(planned tier, actual-diff tier)**
 
-Tier ratchets UP only — NEVER apply a planned-lower tier to a diff that grew, and NEVER lower a tier (a planned risk stays). **This single recompute is CARRIED into every end-of-execution gate — QA reviewer, doc-drift scan, post-exec Codex review, and the Phase-6 gates. No end gate reads the planned tier directly; they all read this one effective tier.** One recompute, many consumers.
+Tier ratchets UP only — NEVER apply a planned-lower tier to a diff that grew, and NEVER lower a tier (a planned risk stays). **This single recompute is CARRIED into every end-of-execution gate — QA reviewer, post-exec Codex review, and the Phase-6 gates. No end gate reads the planned tier directly; they all read this one effective tier.** One recompute, many consumers.
 
 This is cheap and tier-appropriate, and it uses ONE source of truth: the planning-time classifier and this recompute apply the IDENTICAL semantic checklist, so a change can never be classified one way at planning and another at recompute.
 - **SIZE input:** `git diff $(git merge-base HEAD main) --name-only | wc -l` for the file count, plus the changed-line count.
@@ -94,4 +93,4 @@ This is cheap and tier-appropriate, and it uses ONE source of truth: the plannin
 
 ## Return instruction
 
-After classifying, return to `SKILL.md` Step 3 (Route) with the planned tier (the FLOOR). Carry it through every pre-diff phase. At end-of-execution, recompute the effective tier = max(planned, actual-diff) ONCE — as the FIRST action of the exit-gate sequence, before the earliest tier-gated gate (the QA reviewer) — and have ALL end-of-execution gates (QA, doc-drift, post-exec review, Phase-6) evaluate the matrix against that one EFFECTIVE tier.
+After classifying, return to `SKILL.md` Step 3 (Route) with the planned tier (the FLOOR). Carry it through every pre-diff phase. At end-of-execution, recompute the effective tier = max(planned, actual-diff) ONCE — as the FIRST action of the exit-gate sequence, before the earliest tier-gated gate (the QA reviewer) — and have ALL end-of-execution gates (QA, post-exec review, Phase-6) evaluate the matrix against that one EFFECTIVE tier.

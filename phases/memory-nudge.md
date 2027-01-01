@@ -1,18 +1,18 @@
-## Memory Nudge
+# Memory Nudge
 
-**Tier gate:** If the effective tier is Trivial, SKIP all three analysis passes below. A Trivial task produces no audit rounds, no recurring patterns, and no systemic decisions to capture — running the three passes produces noise. The user may opt in by saying "run memory nudge" or "save session learnings."
+> Loaded from `phases/completion-reference.md`, after the decision log. Go back to the records step in `phases/completion.md` when it is done.
 
-If the effective tier is Small/Medium/Large: run all three passes below.
+Save what this session learned, so that the next one does not have to find it out again. There are three outputs: facts about this project, patterns that hold across projects, and an episode in the vault.
 
-After the decision log (whether the user provided decisions or skipped), extract and persist learnings from this session. Three outputs: project-local facts, cross-project patterns, and a vault episode.
+Run this at final tier Small, Medium and Large. Skip it at Trivial, where there is nothing to learn from, unless the user asks for it ("run memory nudge", "save session learnings").
 
-### Step 1: Extract codebase facts
+Write without asking first. These files are easy to change, and step 4 shows the user what was written.
 
-Review the session for facts discovered about this specific project's codebase — schema shapes, auth patterns, API contracts, module boundaries, configuration quirks, performance characteristics.
+## 1. Facts about this project
 
-Check if `docs/team-memory.md` exists in the project repo using the Read tool:
-- **If it exists:** Read it. Identify new facts not already captured.
-- **If it doesn't exist:** Create it using the Write tool with this template:
+Look for what the session found out about the codebase: schema shapes, auth patterns, API contracts, module boundaries, configuration quirks, performance.
+
+Read `docs/team-memory.md` in the project repo and add what is not there yet. If the file does not exist, create it with the Write tool:
 
 ````markdown
 # Team Memory
@@ -30,20 +30,13 @@ Check if `docs/team-memory.md` exists in the project repo using the Read tool:
 - [pattern]: [when it applies] (discovered YYYY-MM-DD)
 ````
 
-**Rotation rule:** When any section reaches 10 entries and a new entry needs to be added:
-1. Read (or create) `docs/team-memory-archive.md` using the Read/Write tools
-2. Move the oldest entry to the archive with a `[archived YYYY-MM-DD]` prefix
-3. Add the new entry to team-memory.md
+**A section holds at most 10 entries.** To add one to a full section, first move its oldest entry to `docs/team-memory-archive.md`, with `[archived YYYY-MM-DD]` in front. Move it and do not delete it: an old fact can matter again.
 
-Do NOT delete rotated entries. Archived facts may become relevant again.
+## 2. Patterns across projects
 
-### Step 2: Extract cross-project patterns
+Look at "Recurring patterns" in the completion summary. A pattern belongs here if it appeared in 2 or more sessions, or clearly holds everywhere, such as "migration PRs always need schema DDL verification". What is specific to this project belongs in step 1.
 
-Review the completion summary's "Recurring patterns" section. If any pattern is general enough to apply across projects (not specific to this codebase), add it to coding-team's own memory.
-
-Check if `/Users/cevin/.claude/skills/coding-team/memory/patterns.md` exists using the Read tool:
-- **If it exists:** Read it. Only add patterns not already captured.
-- **If it doesn't exist:** Create it using the Write tool with frontmatter:
+Read `~/.claude/skills/coding-team/memory/patterns.md` and add what is not there yet. If the file does not exist, create it:
 
 ````markdown
 ---
@@ -57,11 +50,9 @@ type: feedback
 - [pattern]: [evidence from N projects] (first seen YYYY-MM-DD)
 ````
 
-Only add a pattern to cross-project memory if it appeared in 2+ sessions or is clearly universal (e.g., "migration PRs always need schema DDL verification"). Do NOT add project-specific observations.
+## 3. The episode in the vault
 
-### Step 3: Write structured episode to vault
-
-Write a structured episode using the Write tool to `~/Documents/obsidian-vault/AI/context/patterns/episodes/YYYY-MM-DD-<feature-slug>.md`:
+Write it to `~/Documents/obsidian-vault/AI/context/patterns/episodes/YYYY-MM-DD-<feature-slug>.md`:
 
 ````markdown
 # Episode: <Feature Name> (YYYY-MM-DD)
@@ -89,28 +80,24 @@ Write a structured episode using the Write tool to `~/Documents/obsidian-vault/A
 - [[<previous related episode if any>]]
 ````
 
-Write the episode description to be **pattern-rich, not keyword-specific.** The description should capture the underlying pattern so that engram hybrid search can match it to future situations with different surface details. For example:
+Describe the pattern behind what happened, not only its surface. Later sessions find an episode by searching for a similar situation, and the details will be different then.
 
-- BAD: "Fixed bug in edges.explanation route" (keyword-specific, won't match future schema drift)
-- GOOD: "Code referenced database schema columns that didn't exist yet — discovered when route handler queried a column added in a migration that hadn't been applied" (pattern-rich, matches any schema drift scenario)
+- Hard to find again: "Fixed bug in edges.explanation route"
+- Easy to find: "Code referenced database schema columns that didn't exist yet — discovered when route handler queried a column added in a migration that hadn't been applied"
 
-### Step 4: Present for review
+## 4. Show what was written
 
-Print the extracted items to the user:
+Print this, with the real paths, so that the user can change or delete an entry:
 
 ```
 ## Memory Nudge
 
-**Codebase facts** (→ docs/team-memory.md):
+**Codebase facts** (docs/team-memory.md):
 - [fact 1]
-- [fact 2]
 
-**Cross-project patterns** (→ memory/patterns.md):
-- [pattern 1] (or "None — no new cross-project patterns")
+**Cross-project patterns** (<path>):
+- [pattern 1], or "None"
 
-**Episode** (→ vault):
-- [episode title and 1-line summary]
-
+**Episode** (<path>):
+- [title and a one-line summary]
 ```
-
-Write all three using the Write tool, then print the paths written. Do not ask first — memory files are cheap, editable, and reviewable after the fact, so a confirmation here buys nothing and stalls the phase. Print the paths so the user can edit or delete any entry immediately.
