@@ -85,8 +85,9 @@ def main() -> None:
     has_result = any(
         event.get(k) is not None
         # tool_output is speculative/unobserved fallback, not a confirmed payload
-        # key — the live-probe finding (harness-modularization
-        # .paul/phases/01-spine/01-02-PROBE-FINDING.md:24-26) disproved it as
+        # key — the live-probe finding
+        # (docs/reports/2026-12-30-hook-contract-probe.md, PostToolUse key list)
+        # disproved it as
         # something a subagent wrongly asserted from docs. Kept anyway: a
         # harmless widened fallback costs nothing, but do not cite its
         # presence here as evidence of a real contract.

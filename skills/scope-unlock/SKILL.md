@@ -1,6 +1,6 @@
 ---
 name: scope-unlock
-description: "Remove a /scope-lock edit restriction (coding-team pipeline). For removing a /freeze restriction, use /unfreeze instead."
+description: "Remove a /scope-lock edit restriction (coding-team pipeline)."
 ---
 
 # /scope-unlock — Remove Edit Restriction

@@ -5,6 +5,7 @@ import os
 import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
+import fcntl
 import hashlib
 import shutil
 import subprocess
@@ -12,7 +13,13 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-from _lib.event import parse_event, get_tool_name, get_tool_input, get_tool_result
+from _lib.event import (
+    parse_event,
+    get_tool_name,
+    get_tool_input,
+    get_tool_result,
+    is_post_tool_use,
+)
 from _lib.output import update_input
 
 USAGE_LOG = os.path.expanduser("~/.config/codesight-mcp/usage.log")
@@ -51,6 +58,10 @@ def is_code_work(prompt: str) -> bool:
 SRC_PREFIX = os.path.expanduser("~/src/")
 PROJECT_MARKERS = ("pyproject.toml", "package.json", "Cargo.toml", "go.mod")
 DEBOUNCE_SECONDS = 30
+# Added to a project's debounce-stamp path to name its indexer lock file.
+LOCK_SUFFIX = ".lock"
+# Longest a single field of a usage-log line may be, in characters.
+USAGE_FIELD_MAX_CHARS = 500
 
 
 def codesight_covers_cwd() -> bool:
@@ -68,23 +79,63 @@ def codesight_covers_cwd() -> bool:
         return False
 
 
+def resolved_src_root() -> str:
+    """~/src with every symlink resolved: the one root the indexer may work in."""
+    return os.path.realpath(SRC_PREFIX.rstrip("/"))
+
+
 def find_project_root(file_path: str) -> str | None:
-    """Walk up from file_path to find the project root under ~/src/."""
-    d = file_path
-    while d != SRC_PREFIX.rstrip("/") and d != "/":
-        d = os.path.dirname(d)
+    """The project a written file belongs to, as a resolved path, or None.
+
+    Works on resolved paths only, so neither `..` nor a symlink can lead out of
+    ~/src. Walks up from the file's directory and returns the first directory
+    that carries a project marker. Every directory it looks at lies strictly
+    inside the resolved ~/src: the walk ends before ~/src itself, and a file
+    outside ~/src has no project.
+    """
+    if not os.path.isabs(file_path):
+        return None
+    inside_src = resolved_src_root() + os.sep
+    directory = os.path.realpath(os.path.dirname(file_path))
+    while directory.startswith(inside_src):
         for marker in PROJECT_MARKERS:
-            if os.path.exists(os.path.join(d, marker)):
-                return d
-        if os.path.isdir(os.path.join(d, ".git")):
-            return d
+            if os.path.exists(os.path.join(directory, marker)):
+                return directory
+        if os.path.isdir(os.path.join(directory, ".git")):
+            return directory
+        directory = os.path.dirname(directory)
     return None
+
+
+def reindex_state_path(project_root: str) -> str:
+    """Where the debounce stamp of one project lives; its lock file adds LOCK_SUFFIX."""
+    root_hash = hashlib.md5(project_root.encode()).hexdigest()
+    return os.path.join(tempfile.gettempdir(), f"codesight-reindex-{root_hash}")
+
+
+def acquire_reindex_lock(project_root: str) -> int | None:
+    """Take the project's indexer lock without waiting.
+
+    Returns the open descriptor that holds the lock, or None when another
+    indexer of this project is still running or the lock file cannot be used.
+    The lock belongs to the open file, so it lasts until the last process that
+    holds this descriptor closes it or exits. The caller must close it.
+    """
+    try:
+        lock_fd = os.open(reindex_state_path(project_root) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:  # BlockingIOError (held elsewhere) is one of these
+        os.close(lock_fd)
+        return None
+    return lock_fd
 
 
 def should_debounce(project_root: str) -> bool:
     """Return True if reindex should be skipped (debounced)."""
-    root_hash = hashlib.md5(project_root.encode()).hexdigest()
-    debounce_file = os.path.join(tempfile.gettempdir(), f"codesight-reindex-{root_hash}")
+    debounce_file = reindex_state_path(project_root)
     now = int(time.time())
     try:
         with open(debounce_file) as f:
@@ -124,13 +175,34 @@ def handle_post_write(event: dict) -> None:
     """Auto-reindex codesight when source files under ~/src/ are written."""
     tool_input = get_tool_input(event)
     file_path = tool_input.get("file_path", "")
-    if not file_path or not file_path.startswith(SRC_PREFIX):
+    if not file_path or not isinstance(file_path, str):
         return
 
-    project_root = find_project_root(file_path)
+    try:
+        project_root = find_project_root(file_path)
+    except (OSError, ValueError):  # a path that cannot be resolved has no project
+        return
     if not project_root:
         return
 
+    # One indexer per project: the lock is held from here until the indexer
+    # this call starts has exited, or until this call returns without one.
+    lock_fd = acquire_reindex_lock(project_root)
+    if lock_fd is None:
+        return
+    try:
+        start_reindex(project_root, lock_fd)
+    finally:
+        os.close(lock_fd)  # the indexer, if one was started, keeps its own copy
+
+
+def start_reindex(project_root: str, lock_fd: int) -> None:
+    """Start the background indexer for one project unless it ran too recently.
+
+    The indexer inherits `lock_fd`, which keeps the project's lock for as long
+    as it runs. It gets a session of its own and no stdin, so an interrupt sent
+    to the Claude Code session's process group does not stop it mid-run.
+    """
     if should_debounce(project_root):
         return
 
@@ -138,18 +210,26 @@ def handle_post_write(event: dict) -> None:
     if not binary:
         return
 
-    log_dir = "/private/tmp/claude"
-    os.makedirs(log_dir, exist_ok=True)
+    log_dir = os.path.join(tempfile.gettempdir(), "claude")
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        log_file = open(os.path.join(log_dir, "codesight-reindex.log"), "a")
+    except OSError:
+        return  # nowhere to send the indexer's output: skip this reindex
 
     env = os.environ.copy()
-    env["IRONMUNCH_ALLOWED_ROOTS"] = os.path.expanduser("~/src")
+    # The variable codesight-mcp reads; without it `index` allows its own target.
+    env["CODESIGHT_ALLOWED_ROOTS"] = resolved_src_root()
 
-    with open(os.path.join(log_dir, "codesight-reindex.log"), "a") as log_file:
+    with log_file:
         subprocess.Popen(
             [binary, "index", project_root, "--no-ai"],
+            stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=log_file,
             env=env,
+            start_new_session=True,
+            pass_fds=(lock_fd,),
         )
 
 
@@ -172,6 +252,21 @@ def _derive_status(event: dict) -> str:
     return "ok"
 
 
+def usage_field(value: object) -> str:
+    """One field of a usage-log line: a single line with no tab, at most
+    USAGE_FIELD_MAX_CHARS characters, with `…` added when it was cut.
+
+    The values come from the tool input, which a caller controls. A tab or a
+    line break left in one would add a column or a whole forged line.
+    """
+    text = str(value)
+    was_cut = len(text) > USAGE_FIELD_MAX_CHARS
+    text = text[:USAGE_FIELD_MAX_CHARS]
+    for separator in ("\t", "\r", "\n"):
+        text = text.replace(separator, " ")
+    return text + "…" if was_cut else text
+
+
 def handle_post_query(event: dict) -> None:
     """Append one TSV line to USAGE_LOG for each codesight query call."""
     try:
@@ -182,10 +277,11 @@ def handle_post_query(event: dict) -> None:
         query = params.get("query") or params.get("symbol_id") or ""
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         status = _derive_status(event)
-        line = f"{timestamp}\t{operation}\t{repo}\t{query}\t{status}\n"
+        fields = (timestamp, operation, repo, query, status)
+        line = "\t".join(usage_field(field) for field in fields) + "\n"
         os.makedirs(os.path.dirname(USAGE_LOG), exist_ok=True)
         try:
-            with open(USAGE_LOG, "a") as f:
+            with open(USAGE_LOG, "a", encoding="utf-8") as f:
                 f.write(line)
         except OSError:
             pass
@@ -199,7 +295,7 @@ def main() -> None:
         return
 
     tool_name = get_tool_name(event)
-    is_post = "tool_result" in event
+    is_post = is_post_tool_use(event)
 
     if not is_post and tool_name == "Agent":
         handle_pre_agent(event)

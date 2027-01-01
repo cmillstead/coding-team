@@ -879,17 +879,21 @@ def has_identity_framing(content: str) -> bool:
 
 
 def check_identity_framing(tool_name: str, tool_input: dict) -> str | None:
-    """Check identity framing. Returns advisory reason or None."""
+    """Check identity framing on a Write. Returns the reminder text or None.
+
+    Write only: it carries the whole file. An Edit carries just `new_string`,
+    which cannot say how the file opens, so nearly every partial edit of an
+    agent file would read as "lacks framing".
+    """
+    if tool_name != "Write":
+        return None
+
     file_path = tool_input.get("file_path", "")
 
     if not file_path or not is_identity_file(file_path):
         return None
 
-    # For Write, check full content; for Edit, check new_string
-    if tool_name == "Write":
-        content = tool_input.get("content", "")
-    else:
-        content = tool_input.get("new_string", "")
+    content = tool_input.get("content", "")
 
     if not content:
         return None
@@ -962,10 +966,14 @@ def check_skill_line_cap(tool_name: str, tool_input: dict) -> str | None:
 # PAUL phase gate
 # ---------------------------------------------------------------------------
 PHASE_SKIP_OVERRIDE_ENV = "WRITE_GUARD_ALLOW_PHASE_SKIP"
-_PHASE_GATE_LOG = Path("~/.claude/security/phase-gate-overrides.log").expanduser()
 
 # Regex matching a PLAN artifact basename like "03-01-PLAN.md"
 _PLAN_BASENAME_RE = re.compile(r"^\d+-\d+-PLAN\.md$")
+
+
+def _phase_gate_log_path() -> Path:
+    """Phase-gate override log path. Resolved from HOME per call so tests can redirect it."""
+    return Path.home() / ".claude" / "security" / "phase-gate-overrides.log"
 
 
 def _phase_skip_overridden() -> bool:
@@ -978,9 +986,10 @@ def _log_phase_gate_override(file_path: str, missing_upstream: str) -> None:
     """Best-effort: append one override log line.  Never raises."""
     try:
         import datetime
-        _PHASE_GATE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        log_path = _phase_gate_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with _PHASE_GATE_LOG.open("a") as fh:
+        with log_path.open("a") as fh:
             fh.write(f"{ts}\t{file_path}\t{missing_upstream}\n")
     except Exception:  # noqa: BLE001 — best-effort logging, never raise
         pass
@@ -1212,7 +1221,9 @@ def main():
     #
     # Block-mode graduated results: emit ONE block and return immediately.
     # Advisory-mode results: collect all reasons (identity, path-safety, and
-    # graduated checks) then emit exactly ONE advisory with joined reasons.
+    # graduated checks) then emit exactly ONE context object with joined
+    # reasons. Context makes no permission decision and reaches the model; the
+    # legacy {"decision":"allow","reason":...} shape never did.
     graduated_results = _graduated_checks.dispatch(tool_name, tool_input)
 
     block_reasons = [r.reason for r in graduated_results if r.mode == "block"]
@@ -1230,7 +1241,7 @@ def main():
     advisory_reasons.extend(r.reason for r in graduated_results if r.mode == "advisory")
 
     if advisory_reasons:
-        _output.advisory("\n\n".join(advisory_reasons))
+        _output.context("PreToolUse", "\n\n".join(advisory_reasons))
 
 
 if __name__ == "__main__":

@@ -13,7 +13,8 @@ entries are excluded automatically.
 
 | Entry | Graduated to | Coverage scope | Mode | Date |
 |-------|-------------|----------------|------|------|
-| C1 | _lib/graduated_checks.check_c1_path_trust | language-agnostic (path-input thesis) | advisory | 2026-06-21 |
+
+C1 returned to the live set on 2026-12-30: its hook advisory never reached the model (docs/reports/2026-12-30-hook-contract-probe.md) and was too broad to deliver.
 
 ## Partial enforcement (entry stays live)
 

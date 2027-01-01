@@ -1,6 +1,6 @@
 ---
 name: second-opinion
-description: "Use when you want an independent second opinion from a different AI model (OpenAI Codex CLI). Three modes: review (pass/fail gate on a plan or diff), challenge (adversarial — actively tries to break your code), and consult (open-ended question to a different model). Use after /review for cross-model coverage, or during Phase 4 planning for independent plan validation. Requires Codex CLI installed: npm install -g @openai/codex"
+description: "Use when you want an independent second opinion from a different AI model (OpenAI Codex CLI). Three modes: review (pass/fail gate on a plan or diff), challenge (adversarial — actively tries to break your code), and consult (open-ended question to a different model). Use after /code-review for cross-model coverage, or during Phase 4 planning for independent plan validation. Requires Codex CLI installed: npm install -g @openai/codex"
 ---
 
 # /second-opinion — Cross-Model Second Opinion
@@ -138,7 +138,7 @@ After Codex returns, before presenting results:
 **Findings:**
 - [P1] file:line — description
 - [P2] file:line — description
-**Overlap with Claude review:** (if /review or audit has also run)
+**Overlap with Claude review:** (if /code-review or audit has also run)
 - [finding] — flagged by both (high confidence)
 **Codex-only findings:**
 - [finding] — investigate

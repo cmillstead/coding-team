@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import engram_seam_env
+
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
 HOOK_PATH = HOOKS_DIR / "clean-tree-gate.py"
 
@@ -486,8 +488,10 @@ def test_plan_file_not_in_any_repo_allows(tmp_path):
 DISPATCHER = HOOKS_DIR / "pretooluse-dispatcher.py"
 
 
-def _run_dispatcher(event: dict, cwd: Path, env: dict) -> tuple[str, int]:
-    run_env = {**os.environ, **env}
+def _run_dispatcher(event: dict, cwd: Path, env: "dict | None" = None) -> tuple[str, int]:
+    """Run the PreToolUse dispatcher; its engram injector gets `engram_seam_env()`,
+    so no dispatch runs the real engram or appends to the real delivery log."""
+    run_env = {**os.environ, **engram_seam_env(), **(env or {})}
     result = subprocess.run(
         [sys.executable, str(DISPATCHER)], input=json.dumps(event),
         capture_output=True, text=True, timeout=10, cwd=str(cwd), env=run_env)
@@ -503,9 +507,10 @@ def test_dispatcher_routes_completion_transition_to_clean_tree_gate(tmp_path):
     _commit_all(repo)
     env = _tmpdir_env(tmp_path)
     out, rc = _run_dispatcher(_edit_planned_to_in_progress(plan), repo, env)   # arm via dispatcher
-    # Arming must not BLOCK. A sibling advisory hook (engram reference-data) may
-    # add non-blocking additionalContext on a plan-file edit, so assert the
-    # absence of a block decision rather than empty stdout.
+    # Arming must not BLOCK. The engram injector adds nothing here: `_run_dispatcher`
+    # points it at a binary that does not exist (`engram_seam_env`), so it fails
+    # open. write-guard may still answer a plan-file edit with a non-blocking
+    # advisory, so assert the absence of a block decision rather than empty stdout.
     assert rc == 0 and '"decision": "block"' not in out
     plan.write_text(plan.read_text().replace("status: planned", "status: in-progress", 1))
     (repo / "src.py").write_text("v2\n")           # NEW dirt
@@ -522,36 +527,71 @@ def test_dispatcher_allows_non_plan_edit(tmp_path):
     (repo / "src.py").write_text("v1\n")
     _commit_all(repo)
     (repo / "src.py").write_text("v2\n")
-    result = subprocess.run(
-        [sys.executable, str(DISPATCHER)],
-        input=json.dumps({"tool_name": "Edit", "tool_input": {
-            "file_path": str(repo / "src.py"), "old_string": "v1", "new_string": "v2"}}),
-        capture_output=True, text=True, timeout=10, cwd=str(repo),
+    out, rc = _run_dispatcher(
+        {"tool_name": "Edit", "tool_input": {
+            "file_path": str(repo / "src.py"), "old_string": "v1", "new_string": "v2"}},
+        repo,
     )
-    assert result.stdout.strip() == "" and result.returncode == 0
+    assert out.strip() == "" and rc == 0
+    # The injector the dispatcher chains to logged this Edit to the run's own
+    # delivery log (not the real one) and never reached a real engram.
+    delivery_log = Path(engram_seam_env()["ENGRAM_DELIVERY_LOG"])
+    assert Path(tempfile.gettempdir()) == delivery_log.parent
+    records = [json.loads(line) for line in delivery_log.read_text().splitlines()]
+    mine = [record for record in records if record["file"] == str(repo / "src.py")]
+    assert [record["reason"] for record in mine] == ["engram-error"]
 
 
-def test_dispatcher_clean_tree_precedes_write_guard_advisory(tmp_path):
-    """Ordering (FIX 7) preserved: clean-tree runs BEFORE write-guard, so a dirty
-    completion whose plan content also triggers write-guard's C1 allow-advisory
-    is still BLOCKED. Arm-first."""
+FAKE_CONTEXT_WRITE_GUARD = (
+    "import json\n"
+    'print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",'
+    ' "additionalContext": "FAKE-ADVISORY"}}))\n'
+)
+
+
+def test_dispatcher_clean_tree_precedes_write_guard_advisory(tmp_path, fake_hooks_home):
+    """Ordering (FIX 7): clean-tree runs BEFORE write-guard. write-guard can answer
+    a plan Write with non-blocking context, and the dispatcher exits on the first
+    handler that prints anything — so if write-guard ran first, a dirty completion
+    would get through with that context and never reach the gate.
+
+    Runs the COPIED dispatcher (HOME = the copy), whose write-guard is replaced by
+    a handler that ALWAYS prints context. The second assertion proves that context
+    reaches the dispatcher's stdout, so the first one fails if the order is swapped."""
+    hooks = fake_hooks_home / ".claude" / "hooks"
+    (hooks / "write-guard.py").write_text(FAKE_CONTEXT_WRITE_GUARD)
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_repo(repo)
     plan = _make_plan(repo, status="planned")
     (repo / "src.py").write_text("v1\n")
     _commit_all(repo)
-    env = _tmpdir_env(tmp_path)
-    out, rc = _run_dispatcher(_edit_planned_to_in_progress(plan), repo, env)
-    assert rc == 0 and '"decision": "block"' not in out   # arming must not block
+    env = {**os.environ, **engram_seam_env(), **_tmpdir_env(tmp_path),
+           "HOME": str(fake_hooks_home)}
+
+    def dispatch(event: dict) -> tuple[str, int]:
+        result = subprocess.run(
+            [sys.executable, str(hooks / "pretooluse-dispatcher.py")],
+            input=json.dumps(event), capture_output=True, text=True, timeout=10,
+            cwd=str(repo), env=env)
+        return result.stdout, result.returncode
+
+    out, rc = dispatch(_edit_planned_to_in_progress(plan))   # arm-first
+    assert rc == 0 and '"decision": "block"' not in out      # arming must not block
     plan.write_text(plan.read_text().replace("status: planned", "status: in-progress", 1))
+    completion = {"tool_name": "Write", "tool_input": {
+        "file_path": str(plan), "content": "---\nstatus: complete\n---\n\n# Plan\n"}}
+
     (repo / "src.py").write_text("v2\n")           # NEW dirt
-    content = ("---\nstatus: complete\n---\n\n# Plan\n\n"
-               "See docs/plans/feature.md and call path.resolve() here.\n")
-    out, rc = _run_dispatcher(
-        {"tool_name": "Write", "tool_input": {"file_path": str(plan), "content": content}},
-        repo, env)
+    out, rc = dispatch(completion)
     assert '"decision": "block"' in out
+    assert "FAKE-ADVISORY" not in out              # clean-tree answered; write-guard never ran
+
+    (repo / "src.py").write_text("v1\n")           # dirt gone: clean-tree stays silent
+    out, rc = dispatch(completion)
+    assert rc == 0 and '"decision": "block"' not in out
+    assert json.loads(out) == {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "additionalContext": "FAKE-ADVISORY"}}
 
 
 def _add_worktree(main_root: Path, wt_path: Path, branch: str) -> None:

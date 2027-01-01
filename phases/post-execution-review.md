@@ -50,7 +50,7 @@ After all tasks are executed and verified:
 > **Continuing to Phase 6** — completion.
 >
 > **Preview — offered again in Phase 6:**
-> - `/retrospective` — engineering retrospective (coding-team's, not gstack's `/retro`)
+> - `/retrospective` — engineering retrospective
 > - `/doc-sync` — update docs to match shipped code
 > - `/prompt-craft audit` — if this feature changed any skills or prompts
 >

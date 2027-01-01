@@ -41,6 +41,8 @@ ALLOWLIST = {
     # inheritance model — kept for archaeology, not a live reference.
     ("cookbook/context-inheritance-matrix.md", "cookbook/phases/"),
     ("cookbook/context-inheritance-matrix.md", "cookbook/references/"),
+    # The Credits section links gstack as prior art, on purpose.
+    ("README.md", "gstack"),
 }
 
 DEAD_REFERENCE_PATTERNS = [
@@ -54,6 +56,12 @@ DEAD_REFERENCE_PATTERNS = [
     r"\bct-plan-reviewer\.md\b",
     r"\bct-prompt-reviewer\.md\b",
     r"Teammate\(",
+    r"/brainstorming\b",
+    r"skill-taxonomy\.yml",
+    r"/harness-retro\b",
+    r"TaskOutput\(",
+    r"context-keep|ContextKeep",
+    r"\bgstack\b",
 ]
 DEAD_REFERENCE_RE = re.compile("|".join(DEAD_REFERENCE_PATTERNS))
 

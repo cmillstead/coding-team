@@ -5,15 +5,21 @@ Combines secret-guard, branch-guard, and pre-completion-checklist into a single
 hook with deterministic execution order:
 
 PreToolUse on Bash:
-  1. Secret check — block git add of secret files or broad adds
-  2. Branch check — block commit/push/merge on main/master
-  3. Verification checklist — require test+lint PASSED before commit/push
-  Track verification commands for checklist state.
+  1. Staging checks — block a git add/stage, anywhere in the command, that is
+     broad, names a secret file, or cannot be read; block git commit -a
+  2. Branch and push checks — block commit/merge/rebase/push and a non
+     fast-forward pull on main/master, also when the same command switches to
+     main first; block a push to main/master from any branch
+  3. Verification checklist — block a commit/push unless the most recent
+     test run and the most recent lint run of the last 30 minutes were seen
+     to pass
+  Record each test or lint command as a pending run.
 
 PostToolUse on Bash:
-  Capture exit codes from verification commands (lint, test, typecheck).
-  Used by the PreToolUse commit gate to verify tests/lint actually PASSED,
-  not just that they were run.
+  Mark the run the PreToolUse event recorded as passed. Claude Code sends
+  this event only when the command exited 0, or when the call was
+  backgrounded or timed out, which the event says; a run whose exit status
+  the shell hides (a pipe, `;`, `&`) is never marked. Prints nothing.
 """
 
 import os
@@ -27,10 +33,10 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from _lib import event, git, state, output
-from _lib import compound_allow
 
 # ---------------------------------------------------------------------------
 # Secret patterns
@@ -45,29 +51,6 @@ SECRET_PREFIXES = {"credentials", "secret", "serviceaccount"}
 STALE_SECONDS = 7200  # 2 hours
 RECENCY_WINDOW_SECONDS = 1800  # 30 minutes — the pre-completion checklist's recency bound
 MAX_VERIFICATIONS = 500  # safety backstop only; the window prune above is the real bound
-
-VERIFICATION_PATTERNS = [
-    r'\bnpm\s+test\b',
-    r'\bnpm\s+run\s+test\b',
-    r'\bnpx\s+jest\b',
-    r'\bnpx\s+vitest\b',
-    r'\bnpx\s+pytest\b',
-    r'\bpytest\b',
-    r'\bcargo\s+test\b',
-    r'\bgo\s+test\b',
-    r'\bnpm\s+run\s+lint\b',
-    r'\bnpx\s+eslint\b',
-    r'\bnpx\s+tsc\s+--noEmit\b',
-    r'\btsc\s+--noEmit\b',
-    r'\bmypy\b',
-    r'\bruff\s+check\b',
-    r'\bcargo\s+clippy\b',
-    r'\bmake\s+test\b',
-    r'\bmake\s+lint\b',
-    r'\bmake\s+check\b',
-    r'\bbash\s+-n\b',
-    r'\bshellcheck\b',
-]
 
 COMMIT_PREFIXES = ["feat:", "fix:", "test:", "docs:", "refactor:", "chore:"]
 
@@ -175,8 +158,8 @@ def _verified_repo_route_root() -> str | None:
     at all -- including CI.
 
     No fallback: git resolution failing returns None, and None denies.
-    resolve_commit_target_root is left byte-identical so its call sites at
-    :1011, :1023 and :1033 are unaffected.
+    resolve_commit_target_root is left byte-identical so its call sites in
+    main() are unaffected.
 
     Takes no command: route 2 only ever runs for a command that
     _is_plain_local_git_commit has already accepted, and such a command commits
@@ -376,74 +359,428 @@ def is_secret_file(filepath: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Verification classifier: which test / lint runner a command runs
+# ---------------------------------------------------------------------------
+_TEST_KIND = "test"
+_LINT_KIND = "lint"
+
+_NEGATION = "!"
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_]\w*=")
+_PYTHON_RE = re.compile(r"^python[0-9.]*$")
+_TIMEOUT_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+_MAKE_JOBS_RE = re.compile(r"^-j\d+$")
+
+# wrapper basename -> (word that must follow it or None, flags skipped, flags
+# skipped together with their value). Any other flag after the wrapper leaves
+# the segment unclassified.
+_VERIFICATION_WRAPPERS: dict[str, tuple[str | None, frozenset[str], frozenset[str]]] = {
+    "rtk": (None, frozenset(), frozenset()),
+    "time": (None, frozenset({"-p"}), frozenset()),
+    "env": (None, frozenset({"-i", "--"}), frozenset({"-u"})),
+    "timeout": (
+        None,
+        frozenset({"--preserve-status", "--foreground", "-v"}),
+        frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    ),
+    "uv": (
+        "run",
+        frozenset({"--frozen", "--locked", "--no-sync", "--isolated", "--all-extras",
+                   "--dev", "--no-dev", "-q", "--"}),
+        frozenset({"--with", "--python", "-p", "--project", "--directory", "--group",
+                   "--extra"}),
+    ),
+    "poetry": ("run", frozenset(), frozenset()),
+    "pipenv": ("run", frozenset(), frozenset()),
+    "pnpm": ("exec", frozenset(), frozenset()),
+    "npx": (
+        None,
+        frozenset({"-y", "--yes", "--no-install", "--"}),
+        frozenset({"-p", "--package"}),
+    ),
+}
+
+_TEST_HEADS = frozenset({"pytest", "py.test", "jest", "vitest"})
+_LINT_HEADS = frozenset({
+    "eslint", "tsc", "mypy", "pyright", "pylint", "flake8", "shellcheck", "golangci-lint",
+})
+# head basename -> {the word after it: kind}
+_SUBCOMMAND_HEADS: dict[str, dict[str, str]] = {
+    "ruff": {"check": _LINT_KIND},
+    "bun": {"test": _TEST_KIND},
+    "cargo": {"test": _TEST_KIND, "clippy": _LINT_KIND},
+    "go": {"test": _TEST_KIND, "vet": _LINT_KIND},
+    "bash": {"-n": _LINT_KIND},  # a syntax check: lint, never a test run
+}
+_BOTH_KINDS = frozenset({_TEST_KIND, _LINT_KIND})
+# prefix of a package script name or exact `make` target -> kinds
+_SCRIPT_PREFIX_KINDS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("test", frozenset({_TEST_KIND})),
+    ("lint", frozenset({_LINT_KIND})),
+    ("typecheck", frozenset({_LINT_KIND})),
+    ("type-check", frozenset({_LINT_KIND})),
+    ("check", _BOTH_KINDS),
+)
+_MAKE_TARGET_KINDS: dict[str, frozenset[str]] = {
+    "test": frozenset({_TEST_KIND}),
+    "lint": frozenset({_LINT_KIND}),
+    "check": _BOTH_KINDS,
+}
+_MAKE_VALUE_FLAGS = frozenset({"-C", "-f"})
+_MAKE_FLAGS = frozenset({"-s", "-k", "-j"})
+# script runners: the words after which a script name is read (None: directly)
+_SCRIPT_RUNNERS: dict[str, tuple[str | None, ...]] = {
+    "npm": ("run",),
+    "pnpm": ("run", None),
+    "yarn": ("run", None),
+    "bun": ("run",),
+}
+_NPM_TEST_RUNNERS = frozenset({"npm", "pnpm", "yarn"})
+
+# Flags that make a runner exit 0 without verifying anything.
+_NON_VERIFYING_FLAGS = frozenset({
+    "--collect-only", "--co", "--setup-plan", "--setup-only", "--fixtures", "--markers",
+    "--exit-zero", "--show-files", "--show-settings", "--no-run", "--if-present",
+    "--passWithNoTests", "--listTests", "--list", "--dry-run", "--help", "-h",
+    "--version", "-V",
+    "--collectonly", "--fixtures-per-test", "--funcargs", "--print-config", "--env-info",
+    "--init", "--showConfig", "--listFilesOnly", "--install-types", "--just-print",
+    "--recon", "--question",
+})
+# The same, for flags that only mean it to ONE runner (`pytest -q`, `pytest -c
+# FILE` and `pytest -n 4` are ordinary runs). head basename -> flags, matched
+# anywhere behind the head, bare or as `flag=value`.
+_HEAD_NON_VERIFYING_FLAGS: dict[str, frozenset[str]] = {
+    "make": frozenset({"-n", "-q", "-i"}),
+    "go": frozenset({"-list", "-c"}),
+    "ruff": frozenset({"-e"}),
+    "bash": frozenset({"-c"}),
+}
+_PYTEST_HEADS = frozenset({"pytest", "py.test"})
+# Options handed to pytest from outside its visible command line: what they
+# hold is not judged, so a run that takes them is not counted.
+_PYTEST_ADDOPTS_ASSIGNMENT = "PYTEST_ADDOPTS="
+_PYTEST_ADDOPTS_OVERRIDES = ("addopts=", "-oaddopts=", "--override-ini=addopts=")
+
+
+def _runs_without_verifying(name: str, arguments: list[str]) -> bool:
+    """True when the runner *name* gets an argument that makes it exit 0 unverified."""
+    flags = _HEAD_NON_VERIFYING_FLAGS.get(name, frozenset())
+    if any(argument.split("=", 1)[0] in flags for argument in arguments):
+        return True
+    if name in _PYTEST_HEADS:
+        return any(argument.startswith(_PYTEST_ADDOPTS_OVERRIDES) for argument in arguments)
+    if name == "bash" and arguments[:1] == ["-n"]:
+        # `bash -n` with no file checks its stdin, which the scan does not see.
+        return all(argument.startswith("-") for argument in arguments[1:])
+    return False
+
+
+def _basename(token: str) -> str:
+    return token.rsplit("/", 1)[-1]
+
+
+# More prefixes than this in front of one segment's head: not classified. No
+# real command stacks that many, and the bound keeps the work per segment small.
+_MAX_PREFIXES = 16
+
+# A command holding one of these words runs (part of) itself inside a loop, a
+# conditional, a `[[ ... ]]` test or a function body, where a runner may never
+# run or its result is not the command's. Such a command is not classified.
+_UNCOUNTED_CONSTRUCT_WORDS = frozenset({
+    "do", "then", "else", "elif", "case", "[[", "function",
+})
+
+
+def _wrapper_end(name: str, tokens: list[str], start: int) -> int | None:
+    """Index of the first token behind the wrapper *name* at ``tokens[start]``.
+
+    None when it is no wrapper. A flag that is not in the wrapper's row is
+    where the result points, so that flag becomes the head and the segment
+    classifies as nothing. Reads *tokens* in place: no copies.
+    """
+    wrapper = _VERIFICATION_WRAPPERS.get(name)
+    if wrapper is None:
+        return None
+    subcommand, flags, value_flags = wrapper
+    count = len(tokens)
+    index = start + 1
+    if subcommand is not None:
+        if index >= count or tokens[index] != subcommand:
+            return None
+        index += 1
+    while index < count:
+        token = tokens[index]
+        if token in flags or (name == "env" and _ASSIGNMENT_RE.match(token)):
+            index += 1
+        elif token in value_flags:
+            index += 2
+        else:
+            break
+    if name == "timeout":
+        if index >= count or not _TIMEOUT_DURATION_RE.match(tokens[index]):
+            return count
+        index += 1
+    return min(index, count)
+
+
+def _head_position(segment: list[str]) -> tuple[int, bool] | None:
+    """Where the head of *segment* starts, behind `!`, `NAME=value` and wrappers.
+
+    Returns ``(index of the head, the head is a module run by `python -m`)``,
+    or None when more than _MAX_PREFIXES prefixes lead the segment. `python
+    -m` ends the stripping: the module must follow it directly.
+
+    One pass with an index: the time is linear in the segment, whatever it holds.
+    """
+    count = len(segment)
+    index = 0
+    for _ in range(_MAX_PREFIXES + 1):
+        if index >= count:
+            return index, False
+        first = segment[index]
+        if first == _NEGATION or _ASSIGNMENT_RE.match(first):
+            index += 1
+            continue
+        name = _basename(first)
+        if _PYTHON_RE.match(name) and index + 1 < count and segment[index + 1] == "-m":
+            return index + 2, True
+        after_wrapper = _wrapper_end(name, segment, index)
+        if after_wrapper is None:
+            return index, False
+        index = after_wrapper
+    return None
+
+
+def _has_uncounted_construct(segments: list[list[str]]) -> bool:
+    """True when the command holds a loop, conditional, `[[` or function definition."""
+    previous = ""
+    for segment in segments:
+        for token in segment:
+            if token in _UNCOUNTED_CONSTRUCT_WORDS:
+                return True
+            if token == ")" and previous.endswith("("):
+                return True  # `name() { ...` / `name () { ...`: a function definition
+            previous = token
+    return False
+
+
+def _script_kinds(script: str | None) -> frozenset[str]:
+    if script is None:
+        return frozenset()
+    for prefix, kinds in _SCRIPT_PREFIX_KINDS:
+        if script.startswith(prefix):
+            return kinds
+    return frozenset()
+
+
+def _make_kinds(arguments: list[str]) -> frozenset[str]:
+    """Kinds of the first `make` target, after the flags the grammar skips."""
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        if token in _MAKE_VALUE_FLAGS:
+            index += 2
+        elif token in _MAKE_FLAGS or _MAKE_JOBS_RE.match(token):
+            index += 1
+        else:
+            break
+    if index >= len(arguments):
+        return frozenset()
+    return _MAKE_TARGET_KINDS.get(arguments[index], frozenset())
+
+
+def _package_script_kinds(name: str, arguments: list[str]) -> frozenset[str]:
+    """Kinds of `npm test` / `<runner> run <script>` / `pnpm <script>` and the like."""
+    first = arguments[0] if arguments else None
+    if name in _NPM_TEST_RUNNERS and first == "test":
+        return frozenset({_TEST_KIND})
+    for lead in _SCRIPT_RUNNERS[name]:
+        if lead is None:
+            return _script_kinds(first)
+        if first == lead:
+            return _script_kinds(arguments[1] if len(arguments) > 1 else None)
+    return frozenset()
+
+
+# script runner -> the flags that name the directory it runs in. Written
+# `flag <dir>`; the long ones also `flag=<dir>`.
+_RUNNER_DIRECTORY_FLAGS: dict[str, frozenset[str]] = {
+    "npm": frozenset({"--prefix"}),
+    "pnpm": frozenset({"-C", "--dir"}),
+    "yarn": frozenset({"--cwd"}),
+    "bun": frozenset({"--cwd"}),
+}
+
+
+def _without_directory_flag(name: str, arguments: list[str]) -> list[str]:
+    """*arguments* of the script runner *name* without ONE leading directory flag.
+
+    `npm --prefix /abs test` reads as `npm test`. Only a flag in the first
+    position is skipped, with its value; a flag with no value leaves nothing
+    behind it, and a second directory flag is left where it is, so neither
+    classifies.
+    """
+    flags = _RUNNER_DIRECTORY_FLAGS.get(name)
+    if not flags or not arguments:
+        return arguments
+    first = arguments[0]
+    if first in flags:
+        return arguments[2:]
+    flag, separator, value = first.partition("=")
+    if separator and value and flag in flags and flag.startswith("--"):
+        return arguments[1:]
+    return arguments
+
+
+def _head_kinds(tokens: list[str], is_python_module: bool) -> frozenset[str]:
+    """Kinds of the runner at the front of *tokens* (prefixes already stripped)."""
+    if not tokens:
+        return frozenset()
+    name = _basename(tokens[0])
+    arguments = tokens[1:]
+    if _runs_without_verifying(name, arguments):
+        return frozenset()
+    arguments = _without_directory_flag(name, arguments)
+    if name == "unittest":
+        return frozenset({_TEST_KIND}) if is_python_module else frozenset()
+    if name in _TEST_HEADS:
+        return frozenset({_TEST_KIND})
+    if name in _LINT_HEADS:
+        return frozenset({_LINT_KIND})
+    if name == "cargo" and arguments and arguments[0].startswith("+"):
+        arguments = arguments[1:]
+    if name in _SUBCOMMAND_HEADS and arguments:
+        kind = _SUBCOMMAND_HEADS[name].get(arguments[0])
+        if kind is not None:
+            return frozenset({kind})
+    if name in _SCRIPT_RUNNERS:
+        return _package_script_kinds(name, arguments)
+    if name == "make":
+        return _make_kinds(arguments)
+    return frozenset()
+
+
+def _segment_kinds(segment: list[str]) -> frozenset[str]:
+    if any(token in _NON_VERIFYING_FLAGS for token in segment):
+        return frozenset()
+    position = _head_position(segment)
+    if position is None:
+        return frozenset()
+    head_index, is_python_module = position
+    if any(token.startswith(_PYTEST_ADDOPTS_ASSIGNMENT) for token in segment[:head_index]):
+        return frozenset()
+    return _head_kinds(segment[head_index:], is_python_module)
+
+
+def classify(command: str) -> set[str]:
+    """Which kinds of verification *command* runs: a subset of {"test", "lint"}.
+
+    The command line is cut into segments by `git.and_segments`, at each `&&`
+    OPERATOR. A quoted or escaped `&&` (`echo '&&' pytest`) is an argument and
+    cuts nothing. A command that cannot be parsed classifies as nothing.
+
+    Each segment is read from its head:
+
+    1. Prefixes are stripped: `!`, `NAME=value`, and the wrappers in
+       `_VERIFICATION_WRAPPERS` (`rtk`, `time`, `env`, `timeout DURATION`,
+       `uv run`, `poetry run`, `pipenv run`, `pnpm exec`, `npx`, and
+       `python[N] -m`, recognised by basename) with only the flags listed
+       there. Any other flag after a wrapper: not classified. More than
+       `_MAX_PREFIXES` prefixes in front of one head: not classified.
+    2. The head is the basename of the first token left, plus the next token
+       where the tables say so (`ruff check`, `cargo test`, `go vet`,
+       `bash -n`, `npm run <script>`, `make <target>`). Whole tokens only.
+    3. A segment holding one of `_NON_VERIFYING_FLAGS` (`--collect-only`,
+       `--exit-zero`, `--help`, ...) does not count. Nor does a runner given
+       one of its own such flags (`_HEAD_NON_VERIFYING_FLAGS`: `make -n`,
+       `go test -c`, `ruff check -e`, `bash -n -c`), `bash -n` with no file,
+       or a pytest run that takes options from outside its command line
+       (a `PYTEST_ADDOPTS=` assignment in front, `-o addopts=...`).
+
+    The result is the union over the segments.
+
+    What is NOT counted, because the runner is not the head of a segment:
+      * a runner behind `;`, `|`, `||`, `&` or a newline (`echo hi; pytest`);
+      * a runner directly behind an opening `(` or `{` (`(pytest)`,
+        `{ pytest; }`). One behind an `&&` inside such a group IS counted
+        (`(cd sub && pytest)` is a real run in a subshell);
+      * anything inside `$( ... )` or backticks, or in a heredoc fed to a
+        shell: those are commands of their own and are in no segment, also
+        when they hold an `&&` (`echo $(true && pytest)`).
+
+    And a command classifies as nothing AS A WHOLE when any token of it is one
+    of `_UNCOUNTED_CONSTRUCT_WORDS` (`do`, `then`, `else`, `elif`, `case`,
+    `[[`, `function`) or it defines a function (`name() { ... }`): inside a
+    loop, a conditional, a `[[ ... ]]` test or a function body a runner may
+    never run. The rule is by token, so it is deliberately blunt: a runner
+    elsewhere in such a command (`pytest -q && if ...; then ...; fi`) and a
+    command with one of those words as a plain argument (`grep then f &&
+    pytest`) are not counted either.
+
+    Never raises.
+    """
+    segments, parsed = git.and_segments(command)
+    if not parsed or _has_uncounted_construct(segments):
+        return set()
+    kinds: set[str] = set()
+    for segment in segments:
+        kinds |= _segment_kinds(segment)
+    return kinds
+
+
 def is_verification(command: str) -> bool:
-    return any(re.search(p, command) for p in VERIFICATION_PATTERNS)
+    return bool(classify(command))
 
 
 def is_commit_or_push(command: str) -> bool:
     return git.has_git_subcommand(command, "commit", "push")
 
 
-def is_commit_push_or_merge(command: str) -> bool:
-    """Return True if the command contains a git commit, push, or merge anywhere.
+def branch_gated_operations(command: str) -> set[str]:
+    """Return the git operations in *command* that the branch gate must judge.
 
-    Scans every git invocation in the chain rather than only the first, so
-    chained commands like `git add f && git commit -m x` are not misclassified by
-    first-subcommand extraction (which would return 'add' and skip the branch
-    check entirely).
+    A commit, merge or rebase anywhere in the command; a pull that is not
+    `--ff-only`; a push, unless every push in the command only deletes remote
+    branches. Scans every git invocation in the chain rather than only the
+    first, so `git add f && git commit -m x` is seen as a commit.
+
+    Left out on purpose: `git pull --ff-only` only moves a branch forward to
+    what the remote already has, and a delete-only push writes no commit
+    anywhere (whether it may delete THAT branch is classify_push's question).
     """
-    return git.has_git_subcommand(command, "commit", "push", "merge")
+    return git.branch_gated_operations(command)
+
+
+def is_checked_commit_or_push(command: str) -> bool:
+    """True iff *command* has a commit, or a push that is not delete-only.
+
+    These are the operations the digest-sync gate and the verification
+    checklist apply to. A delete-only push chained with a commit is still
+    checked for the commit.
+    """
+    subcommands = git.git_subcommands(command)
+    if "commit" in subcommands:
+        return True
+    return "push" in subcommands and not is_delete_only_push(command)
 
 
 def is_delete_only_push(command: str) -> bool:
-    """Return True iff command is a push that deletes remote branches and nothing else.
+    """Return True iff EVERY push in command deletes remote branches and nothing else.
 
     Two supported forms:
     - Flag form:   git push [opts] --delete|-d <remote> <branch>...
     - Colon form:  git push [opts] <remote> :<ref>... (every refspec starts with ':')
 
     Mixed pushes (some refspecs are deletions, some are normal) return False so
-    the safety guards still apply. On any parsing uncertainty, returns False
+    the safety guards still apply, and so does a command with a second push
+    that is not a deletion. On any parsing uncertainty, returns False
     (fail-safe: guards stay ON).
+
+    This only says the push sends no commits. It does not say the deletion is
+    allowed: git.classify_push refuses `:main` and `--delete main`.
     """
-    # Isolate the push invocation's post-subcommand args; None => no push at all.
-    push_args = None
-    for sub, args in git.git_invocations(command):
-        if sub == "push":
-            push_args = args
-            break
-    if push_args is None:
-        return False
-
-    # --- Flag form: --delete or -d present among the push args ---
-    if "--delete" in push_args or "-d" in push_args:
-        return True
-
-    # --- Colon form: every non-flag, non-remote arg starts with ':' ---
-    # push_args are already the tokens AFTER `push`, so no re-tokenising or
-    # leading-fragment stripping is needed.
-    saw_remote = False
-    refspecs: list[str] = []
-    i = 0
-    while i < len(push_args):
-        tok = push_args[i]
-        if tok.startswith("-"):
-            # Flags that take a separate value: consume the next token too.
-            if tok in ("--repo", "--push-option", "-o", "--recurse-submodules"):
-                i += 2
-                continue
-            i += 1
-            continue
-        if not saw_remote:
-            saw_remote = True
-            i += 1
-            continue
-        refspecs.append(tok)
-        i += 1
-
-    if not refspecs:
-        return False
-    return all(r.startswith(":") for r in refspecs)
+    return git.is_delete_only_push(command)
 
 
 def extract_commit_message(command: str) -> str | None:
@@ -852,10 +1189,10 @@ def check_codex_digest_sync(command: str, target_root: str) -> str | None:
     robustness of a grammar-free check is the deliberate design choice, and the
     parsing it would require is exactly the C10 anti-pattern this rewrite removed.
 
-    NOTE — ``git -c k=v commit`` style global-option invocations are not detected
-    by the shared ``is_commit_or_push`` guard that gates this function in
-    main(); that is a pre-existing limitation of that guard, tracked separately,
-    and is NOT addressed here.
+    NOTE — main() calls this function only for a command that
+    ``is_checked_commit_or_push`` accepts. That check reads git's global
+    options, so ``git -c k=v commit`` and ``git -C <dir> commit`` reach this
+    gate like a plain ``git commit``.
 
     Trigger / check:
       - The to-be-committed candidate set is the UNION of staged
@@ -973,100 +1310,6 @@ def check_codex_digest_sync(command: str, target_root: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Compound auto-allow gating
-# ---------------------------------------------------------------------------
-
-def _has_gated_git_op(command: str) -> bool:
-    """Return True iff the command contains a git op this hook gates (fail-safe True on error).
-
-    The gated subcommands are add/commit/push (secret/branch/verify/format gates)
-    and merge. A command carrying ANY of them must flow through the existing block
-    logic and is NEVER a candidate for the compound deny/bless path — that path
-    only fires for compound commands without a gated git op, so it cannot override
-    a guard.
-
-    has_git_subcommand already never raises, but the try/except stays: its
-    fail-safe answer is False ("no git command detected"), and on the auto-allow
-    path the safe answer is the opposite one — treat the command as gated.
-    """
-    try:
-        return git.has_git_subcommand(command, "add", "commit", "push", "merge")
-    except Exception:
-        return True  # on any error, treat as gated → do NOT auto-allow
-
-
-# Operator toggle for compound-command hygiene. When set to a truthy value
-# (1/true/yes/on), the multi-statement compound BLOCK in
-# _deny_compound_unless_blessed is disabled UNCONDITIONALLY: every multi-statement
-# compound falls through to CC's normal permission handling (allowlist prompt or
-# pass) — NOT a silent auto-allow, and NOT re-blocked just because the command
-# contains a literal "git" token somewhere (including inside a quoted free-text
-# argument, e.g. a `codex exec "...review the git plan..."` prompt). Recognized
-# gated git ops (add/commit/push/merge) remain owned by the earlier
-# secret/branch/verify guards in main(), which this toggle does not affect.
-# Mirrors write-guard.py's INSTRUCTION_EDIT_OVERRIDE_ENV idiom.
-COMPOUND_ALLOW_OVERRIDE_ENV = "GIT_SAFETY_ALLOW_COMPOUND"
-
-
-def _compound_allow_overridden() -> bool:
-    """True if the operator has disabled compound-command hygiene via env flag."""
-    return os.environ.get(COMPOUND_ALLOW_OVERRIDE_ENV, "").strip().lower() in (
-        "1", "true", "yes", "on"
-    )
-
-
-def _deny_compound_unless_blessed(command: str) -> bool:
-    """Deny multi-statement compounds; let value-captures fall through to a prompt.
-
-    Returns True iff a block decision was emitted (caller stops). Returns False
-    to fall through to CC's normal permission handling (allowlist prompt or pass).
-
-    Routing:
-      - Override ``GIT_SAFETY_ALLOW_COMPOUND`` truthy: returns False immediately —
-        ALL multi-statement compounds fall through to CC's normal permission
-        handling, regardless of any ``git`` token appearing anywhere in the
-        command (including inside a quoted free-text argument). Gated git ops
-        (add/commit/push/merge) are still owned by the earlier secret/branch/
-        verify guards in main(), which this override does not affect.
-      - Gated git ops (add/commit/push/merge): returns False immediately —
-        owned by the secret/branch/verify checks earlier in main().
-      - Single command (not multi-statement): returns False — CC's normal
-        allowlist handles it.
-      - Blessed value-capture ``VAR=$(single-inner)``: returns False — falls
-        through to the normal CC permission PROMPT (not auto-allowed, not blocked).
-      - Any other multi-statement compound: emits a block with an actionable
-        message and returns True.
-
-    Self-guards: on exception returns False (fall through to the normal prompt),
-    never block-closed.
-    """
-    try:
-        if _compound_allow_overridden():
-            # Operator disabled compound hygiene entirely. ALL multi-statement
-            # compounds fall through to CC's normal permission handling regardless
-            # of any "git" token appearing anywhere in the command (including
-            # inside a quoted free-text argument). Gated git ops (add/commit/push/
-            # merge) are still owned by the earlier secret/branch/verify guards in
-            # main() — this override does not affect them.
-            return False
-        if _has_gated_git_op(command):
-            return False  # git ops are owned by the secret/branch/verify checks
-        if not compound_allow.is_multi_statement(command):
-            return False  # single command — CC's normal allowlist applies
-        if compound_allow.is_blessed_value_capture(command):
-            return False  # value-capture -> normal permission PROMPT (not blocked, not auto-allowed)
-        # multi-statement and not a blessed value-capture -> BLOCK
-        output.block(
-            "One command per Bash call. Split this into separate calls — run each "
-            "command on its own and read its output before the next. (Compounds can't "
-            "match the allowlist and prompt every time.)"
-        )
-        return True
-    except Exception:
-        return False
-
-
-# ---------------------------------------------------------------------------
 # Node / nvm hygiene
 # ---------------------------------------------------------------------------
 
@@ -1108,58 +1351,431 @@ def _prune_verifications(verifications: list) -> list:
     OVER-blocking (a genuine pass could be dropped and a commit wrongly blocked),
     never toward under-blocking, so it is the safe direction."""
     now = time.time()
-    in_window = [v for v in verifications if now - v.get("time", 0) < RECENCY_WINDOW_SECONDS]
+    in_window = [
+        v for v in verifications
+        if isinstance(v, dict) and _is_finite_number(v.get("time"))
+        and now - v["time"] < RECENCY_WINDOW_SECONDS
+    ]
     return in_window[-MAX_VERIFICATIONS:]
 
 
-def _extract_exit_code(tool_result) -> int | None:
-    """Extract exit code from Bash tool_result."""
-    if isinstance(tool_result, dict):
-        # CC provides exit_code in structured result
-        if "exit_code" in tool_result:
-            return int(tool_result["exit_code"])
-        # Fallback: check stdout for common exit code patterns (not reliably parseable)
-        pass
-    elif isinstance(tool_result, str):
-        pass
-    else:
+# ---------------------------------------------------------------------------
+# Verification state: which test and lint runs were seen to pass
+# ---------------------------------------------------------------------------
+# One entry per run: {"command", "time", "tool_use_id", "kinds", "status"}.
+# The PreToolUse event of the call appends it as pending. The PostToolUse event
+# of the same call turns it into passed: Claude Code sends that event only when
+# the command exited 0, or when the call was backgrounded or hit the Bash
+# timeout, and then the event says so (payloads:
+# docs/reports/2026-12-30-hook-contract-probe.md). So a run that failed, was
+# interrupted, or was never seen to finish simply stays pending.
+_VERIFICATION_STATE_PREFIX = "claude-verification"
+_STATUS_PENDING = "pending"
+_STATUS_PASSED = "passed"
+_STATUSES = frozenset({_STATUS_PENDING, _STATUS_PASSED})
+_WRITE_FAILED_SUFFIX = ".write-failed"
+_WRITE_FAILED_TAIL_BYTES = 4096
+
+# A `tool_response` key with one of these in its lower-cased name means the
+# call did not finish in the foreground (`backgroundTaskId`,
+# `backgroundOutputPath`, `timedOutAfterMs`). Matched by part of the name so a
+# later key of the same family also fails toward "not passed".
+_UNFINISHED_KEY_PARTS = ("background", "timedout", "timeout")
+# None of these is in today's success payload. They are refused so that a
+# later payload that reports a failure through PostToolUse cannot unlock a
+# commit. Matched by lower-cased key name, so another spelling of a key
+# (`IsError`, `exitStatus`) is refused too. A truthy value of one of the first
+# set is a failure; a key of the second set must hold the int 0; `success`
+# must not be exactly False.
+_FAILURE_WHEN_TRUTHY_KEYS = frozenset({
+    "is_error", "iserror", "error", "killed", "signal", "timed_out", "timedout",
+})
+_EXIT_STATUS_KEYS = frozenset({
+    "exit_code", "exitcode", "returncode", "exit_status", "exitstatus",
+})
+_SUCCESS_KEY = "success"
+# The characters the shell operators `;`, `|`, `||`, `&`, `|&` are made of.
+_OPERATOR_CHARS = frozenset(";|&")
+
+_RUNS_THAT_COUNT = (
+    "Runs that count — tests: pytest, python -m pytest/unittest, jest, vitest, bun test, "
+    "cargo test, go test, npm/pnpm/yarn test, `npm run test*`, `make test`, `make check`. "
+    "Lint: ruff check, eslint, tsc, mypy, pyright, pylint, flake8, shellcheck, cargo clippy, "
+    "go vet, golangci-lint, `npm run lint*`/`typecheck*`/`type-check*`, `make lint`, `make check`, `bash -n`. "
+    "Wrappers understood: rtk, env, time, timeout, uv run, poetry run, pipenv run, pnpm exec, "
+    "npx, python -m. The run must be its own command: no pipe, no `;`, not backgrounded, "
+    "not timed out."
+)
+_NOT_CONFIRMED_ADVICE = (
+    "It did not finish with exit status 0, or its exit status could not be observed "
+    "(piped, `;`-chained, backgrounded, timed out or interrupted).\n"
+    "Re-run it on its own as a plain command, with a timeout long enough for it to "
+    "finish (the Bash result already contains the output and the exit code), and "
+    "commit after it passes.\n\n"
+    "The run named above may have been started by another agent in this session; "
+    "the record is shared by the whole session.\n"
+    "A failure that was already there before your change still blocks. Fix it or "
+    'report it to the user; "pre-existing" is not a reason to commit.'
+)
+_STATE_WRITE_FAILED_MESSAGE = (
+    "VERIFICATION STATE WRITE FAILED\n\n"
+    "A test or lint result could not be recorded (state file locked or unwritable), "
+    "so the recorded results may be out of date.\n"
+    "Re-run the tests and the linter, each as its own command, then commit."
+)
+
+
+def _is_finite_number(value) -> bool:
+    """True for an int or float that is a real number (not a bool, NaN or infinity)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return float("-inf") < value < float("inf")
+
+
+def _exit_status_observable(command) -> bool:
+    """True when the exit status of *command* is the exit status of the runner in it.
+
+    False when, outside quotes, the command has a pipe (`|`, `|&`, `||`), a
+    `;`, a newline, a background `&`, a `$( ... )` or a backtick, or a
+    segment that starts with `!`; and when it cannot be parsed. `&&` chains
+    and redirections (`> out.txt 2>&1`, `&> out.txt`) leave the status
+    observable: `git.and_segments` cuts at the first and drops the second.
+
+    Read from the scan's tokens, which have lost their quotes, so two shapes
+    are refused that the shell would run as one plain command: an argument
+    that is nothing but operator characters (`-k '|'`) and a quoted `$(` or
+    backtick. Both fail toward "not observable".
+    """
+    if isinstance(command, str):
+        # A newline that only ends the command line is not a second command.
+        command = command.strip()
+    segments, parsed = git.and_segments(command)
+    if not parsed:
+        return False
+    has_token = False
+    for segment in segments:
+        # A `!` anywhere in front of the head negates it: `time ! pytest -q`
+        # exits 0 when the tests fail, as `! pytest -q` does.
+        position = _head_position(segment)
+        if position is None or _NEGATION in segment[:position[0]]:
+            return False
+        for token in segment:
+            has_token = True
+            if "$(" in token or "`" in token:
+                return False
+            if token and _OPERATOR_CHARS.issuperset(token):
+                return False
+    return has_token
+
+
+def _has_failure_marker(holder: dict) -> bool:
+    """True when *holder* (the event, or its `tool_response`) reports a failure.
+
+    Keys are compared by their lower-cased name.
+    """
+    for key, value in holder.items():
+        name = str(key).lower()
+        if name in _FAILURE_WHEN_TRUTHY_KEYS and value:
+            return True
+        # A value that is not an int counts as non-zero.
+        if name in _EXIT_STATUS_KEYS and (
+            isinstance(value, bool) or not isinstance(value, int) or value != 0
+        ):
+            return True
+        if name == _SUCCESS_KEY and value is False:
+            return True
+    return False
+
+
+def _post_event_shows_clean_finish(ev: dict) -> bool:
+    """True when the PostToolUse event *ev* is that of a call that ran in the
+    foreground to its end and reports no failure."""
+    tool_input = ev.get("tool_input")
+    response = ev.get("tool_response")
+    if not isinstance(tool_input, dict) or not isinstance(response, dict):
+        return False
+    if tool_input.get("run_in_background") or response.get("interrupted"):
+        return False
+    for key in response:
+        lowered = str(key).lower()
+        if any(part in lowered for part in _UNFINISHED_KEY_PARTS):
+            return False
+    # Today these are only ever inside `tool_response`; at the top level they
+    # are refused as well, in case a later payload moves them.
+    for key, value in ev.items():
+        lowered = str(key).lower()
+        if "background" in lowered or (lowered == "interrupted" and value):
+            return False
+    return not (_has_failure_marker(ev) or _has_failure_marker(response))
+
+
+def _read_verification_state() -> dict:
+    """The session's verification state as stored; {} when it is missing,
+    unreadable or not a JSON object. Read without the lock: every writer
+    replaces the file by rename, so a reader sees one whole version."""
+    try:
+        loaded = state.load_state(state.get_state_file(_VERIFICATION_STATE_PREFIX), {})
+    except (ValueError, RecursionError):  # not UTF-8, or JSON nested too deep to parse
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _state_is_stale(st: dict) -> bool:
+    """True when nothing was written to *st* for STALE_SECONDS, or it does not say."""
+    last_updated = st.get("last_updated")
+    return not _is_finite_number(last_updated) or time.time() - last_updated > STALE_SECONDS
+
+
+def _update_verifications(change: Callable[[list], None]) -> None:
+    """Apply *change* to the session's list of runs, under the state lock.
+
+    The list handed to *change* holds only readable in-window entries, and is
+    empty when the stored state is stale or malformed. When the write does not
+    happen, `state.update_state` has left a line in `<state>.write-failed`,
+    which the commit gate reads: there is nothing else to do here.
+    """
+    def mutate(st: dict) -> None:
+        entries = st.get("verifications")
+        if not isinstance(entries, list) or _state_is_stale(st):
+            entries = []
+        entries = _prune_verifications(entries)
+        change(entries)
+        st["verifications"] = entries[-MAX_VERIFICATIONS:]
+        st["last_updated"] = time.time()
+
+    state.update_state(state.get_state_file(_VERIFICATION_STATE_PREFIX), {}, mutate)
+
+
+def _record_pending_run(ev: dict, command: str) -> None:
+    """PreToolUse: append *command* as a pending run when it is a test or lint run."""
+    kinds = sorted(classify(command))
+    if not kinds or is_commit_or_push(command):
+        return
+    tool_use_id = ev.get("tool_use_id")
+    entry = {
+        "command": command,
+        "time": time.time(),
+        "tool_use_id": tool_use_id if isinstance(tool_use_id, str) else None,
+        "kinds": kinds,
+        "status": _STATUS_PENDING,
+    }
+    _update_verifications(lambda entries: entries.append(entry))
+
+
+def _record_post_tool_use(ev: dict) -> None:
+    """PostToolUse: mark the run this event belongs to as passed, if it passed.
+
+    Which entry, in this order:
+      1. The event has a `tool_use_id`. Not a non-empty string: nothing is
+         done. An entry with that id: that entry, whatever the event's command
+         says (it is the `rtk`-rewritten one and may not classify).
+      2. No `tool_use_id` key, or an id no entry has: only when the event's
+         own command is a test or lint run, the most recent pending entry with
+         that command, or else a new entry.
+    The entry becomes passed only when the event shows a clean finish AND the
+    exit status of the entry's command is the runner's; otherwise it is left
+    as it is. Prints nothing.
+    """
+    has_id = "tool_use_id" in ev
+    tool_use_id = ev.get("tool_use_id")
+    if has_id and not (isinstance(tool_use_id, str) and tool_use_id):
+        return
+    command = event.get_command(ev)
+    if not isinstance(command, str):
+        command = ""
+    kinds = [] if is_commit_or_push(command) else sorted(classify(command))
+    if not kinds:
+        # Most Bash calls end here, with no lock taken and nothing written.
+        recorded = _read_verification_state().get("verifications")
+        if not has_id or not isinstance(recorded, list) or not any(
+            isinstance(entry, dict) and entry.get("tool_use_id") == tool_use_id
+            for entry in recorded
+        ):
+            return
+    finished_clean = _post_event_shows_clean_finish(ev)
+
+    def settle(entries: list) -> None:
+        entry = None
+        if has_id:
+            entry = next(
+                (run for run in reversed(entries) if run.get("tool_use_id") == tool_use_id), None,
+            )
+        if entry is None:
+            if not kinds:
+                return
+            entry = next(
+                (run for run in reversed(entries)
+                 if run.get("status") == _STATUS_PENDING and run.get("command") == command),
+                None,
+            )
+        if entry is None:
+            entry = {
+                "command": command,
+                "time": time.time(),
+                "tool_use_id": tool_use_id,
+                "kinds": kinds,
+                "status": _STATUS_PENDING,
+            }
+            entries.append(entry)
+        if finished_clean and _exit_status_observable(entry.get("command")):
+            entry["status"] = _STATUS_PASSED
+
+    _update_verifications(settle)
+
+
+def _runs_in_window(st: dict, now: float) -> list[dict]:
+    """The entries of *st* the gate may judge: readable, complete, inside the window.
+
+    An entry without `kinds` or `status`, or with a value of the wrong type,
+    is left out, so the gate treats it as a run that never happened.
+    """
+    entries = st.get("verifications")
+    if not isinstance(entries, list):
+        return []
+    runs = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not _is_finite_number(entry.get("time")):
+            continue
+        if not now - entry["time"] < RECENCY_WINDOW_SECONDS:
+            continue
+        status = entry.get("status")
+        if (
+            isinstance(entry.get("command"), str)
+            and isinstance(entry.get("kinds"), list)
+            and isinstance(status, str) and status in _STATUSES
+        ):
+            runs.append(entry)
+    return runs
+
+
+def _newest_write_failure(state_file: Path) -> float | None:
+    """The newest time in `<state_file>.write-failed`; None when it holds none.
+
+    Reads the end of the file only (lines are appended in time order) and
+    never through a symlink.
+    """
+    failed = state_file.with_name(state_file.name + _WRITE_FAILED_SUFFIX)
+    try:
+        failure_fd = os.open(failed, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
         return None
-    # If the tool_result is from a failed command, CC typically wraps it
-    # in an error block — we can't reliably extract exit code from text
+    try:
+        start = max(os.fstat(failure_fd).st_size - _WRITE_FAILED_TAIL_BYTES, 0)
+        lines = os.pread(failure_fd, _WRITE_FAILED_TAIL_BYTES, start).split(b"\n")
+    except OSError:
+        return None
+    finally:
+        os.close(failure_fd)
+    if start:
+        lines = lines[1:]  # the read began inside this line
+    times = []
+    for line in lines:
+        try:
+            value = float(line)
+        except ValueError:
+            continue
+        if _is_finite_number(value):
+            times.append(value)
+    return max(times, default=None)
+
+
+def _checklist_failed_message(has_tests: bool, has_lint: bool) -> str | None:
+    """The block text for a commit with no test run or no lint run on record."""
+    missing = []
+    if not has_tests:
+        missing.append("tests (npm test, pytest, cargo test, etc.)")
+    if not has_lint:
+        missing.append("linting/typecheck (npm run lint, tsc --noEmit, mypy, etc.)")
+    if not missing:
+        return None
+    msg = "PRE-COMPLETION CHECKLIST FAILED\n\n"
+    msg += "You are about to commit/push but have NOT run:\n"
+    for m in missing:
+        msg += f"  - {m}\n"
+    msg += "\nYou MUST run verification before committing. "
+    msg += "Golden Principle #7: Verify Before Claiming Done.\n\n"
+    msg += "Known rationalizations: 'I verified by reading the code' -- reading is not running. "
+    msg += "'Changes are too small for tests' -- size does not exempt verification.\n\n"
+    msg += "Run the missing checks first, then retry the commit.\n"
+    msg += "If tests/linting don't apply to this repo, explain why to the user.\n\n"
+    return msg + _RUNS_THAT_COUNT
+
+
+def _verification_block() -> str | None:
+    """Why the recorded runs do not allow a commit or push; None when they do.
+
+    In this order: no test run or no lint run inside the window; the most
+    recent test run or the most recent lint run was not seen to pass; a
+    recording was lost after one of those two runs.
+    """
+    state_file = state.get_state_file(_VERIFICATION_STATE_PREFIX)
+    runs = _runs_in_window(_read_verification_state(), time.time())
+    tests = [run for run in runs if _TEST_KIND in run["kinds"]]
+    lint = [run for run in runs if _LINT_KIND in run["kinds"]]
+    checklist = _checklist_failed_message(bool(tests), bool(lint))
+    if checklist is not None:
+        return checklist
+    latest = [(label, of_kind[-1]) for label, of_kind in (("tests", tests), ("lint", lint)) if of_kind]
+    unconfirmed = [(label, run) for label, run in latest if run["status"] != _STATUS_PASSED]
+    if unconfirmed:
+        named = "".join(f"Most recent {label} run: `{run['command']}`\n" for label, run in unconfirmed)
+        return f"VERIFICATION NOT CONFIRMED PASSING\n\n{named}{_NOT_CONFIRMED_ADVICE}"
+    newest_failure = _newest_write_failure(state_file)
+    if newest_failure is not None and any(newest_failure > run["time"] for _, run in latest):
+        return _STATE_WRITE_FAILED_MESSAGE
     return None
 
 
-def _handle_post_tool_use(ev: dict) -> None:
-    """PostToolUse: capture exit codes from verification commands."""
-    command = event.get_command(ev)
-    if not command or not is_verification(command) or is_commit_or_push(command):
-        return
+AMBIGUOUS_DIRECTORY_MESSAGE = (
+    "Ambiguous working directory for a commit, merge, rebase, pull or push — "
+    "the safety guard can't confirm which repo/branch it targets. That is the "
+    "case when the command changes directory in a way the guard cannot follow, "
+    "runs inside ( ... ), { ... } or a substitution, or names the repo with a "
+    "value the shell only produces at run time.\n"
+    "Run it as a SINGLE command with an absolute repo path:\n"
+    "  git -C /abs/repo commit -m \"...\"\n"
+    "Known rationalization: 'I know which dir it runs in' — the guard must "
+    "confirm the branch itself; use the -C form so it can."
+)
+ON_PROTECTED_BRANCH_MESSAGE = (
+    "Create a feature branch first. Direct commits to "
+    "main/master are not allowed. Run: git checkout -b <feature-name>"
+)
+REBASE_ON_MAIN_MESSAGE = (
+    "`git rebase` on main is blocked. Rebase on a feature branch, or update "
+    "main with `git fetch origin main:main`."
+)
+PULL_ON_MAIN_MESSAGE = (
+    "`git pull` on main is blocked. Use `git fetch origin main:main`, or "
+    "`git pull --ff-only`."
+)
+CHAINED_CHECKOUT_MESSAGE = (
+    "This command switches to main (or to a branch the guard cannot read) and "
+    "then runs a commit, merge, rebase, pull or push in the same call. Run the "
+    "checkout as its own call."
+)
+PUSH_TO_MAIN_MESSAGE = (
+    "Direct push to main/master is not allowed from any branch. Open a PR."
+)
+PUSH_UNREADABLE_MESSAGE = (
+    "Cannot confirm this push does not target main/master. Name the remote and "
+    "branch literally, for example `git push -u origin HEAD`."
+)
 
-    tool_result = ev.get("tool_result", "")
-    exit_code = _extract_exit_code(tool_result)
 
-    # Heuristic: if tool_result contains "error" or "Error" lines indicative
-    # of lint/test failures, treat as non-zero even without explicit exit code.
-    # CC Bash tool sets exit_code in the result dict when available.
-    if exit_code is None and isinstance(tool_result, str):
-        # Check if the output was from a command that CC reported as failed
-        # CC wraps failed commands with "Exit code: N" in some contexts
-        import re as _re
-        m = _re.search(r'Exit code:\s*(\d+)', tool_result)
-        if m:
-            exit_code = int(m.group(1))
+def _protected_branch_message(operations: set[str]) -> str:
+    """The block message for *operations* run while the branch is main/master."""
+    if operations & {"commit", "merge", "push"}:
+        return ON_PROTECTED_BRANCH_MESSAGE
+    if "rebase" in operations:
+        return REBASE_ON_MAIN_MESSAGE
+    return PULL_ON_MAIN_MESSAGE
 
-    state_file = state.get_state_file("claude-verification")
-    st = state.load_state(state_file, {"verifications": [], "last_updated": time.time()})
-    if state.is_stale(st):
-        st = {"verifications": [], "last_updated": time.time()}
-    st["verifications"].append({
-        "command": command,
-        "time": time.time(),
-        "exit_code": exit_code,
-    })
-    st["verifications"] = _prune_verifications(st["verifications"])
-    state.save_state(state_file, st)
+
+def _event_cwd(ev: dict) -> str | None:
+    """The working directory the event names, or None when it names none."""
+    cwd = ev.get("cwd")
+    return cwd if isinstance(cwd, str) and cwd else None
 
 
 def main():
@@ -1171,9 +1787,14 @@ def main():
     if tool_name != "Bash":
         return
 
-    # PostToolUse: capture exit codes from verification commands
-    if "tool_result" in ev:
-        _handle_post_tool_use(ev)
+    # PostToolUse: settle the run the PreToolUse event recorded. Wrapped, and
+    # silent: a recorder that fails leaves the run pending, which the commit
+    # gate reads as "not seen to pass".
+    if event.is_post_tool_use(ev):
+        try:
+            _record_post_tool_use(ev)
+        except Exception:
+            pass  # not recorded; never an answer to a PostToolUse event
         return
 
     command = event.get_command(ev)
@@ -1196,37 +1817,44 @@ def main():
         )
         return
 
-    git_subcmd = git.extract_git_command(command)
+    # --- Record a test or lint command as a pending run ---
+    # Its PostToolUse event turns it into a passed one. Wrapped: whatever goes
+    # wrong here must never deny the command being intercepted; a run that was
+    # not recorded is one the commit gate has not seen pass.
+    try:
+        _record_pending_run(ev, command)
+    except Exception:
+        pass  # not recorded; never propagate
 
-    # --- Track verification commands in PreToolUse too (fallback if PostToolUse misses) ---
-    # Wrapped fail-open: if state.py or /tmp raises any exception (restricted sandbox,
-    # unexpected exception type), swallow it and continue — verification tracking is
-    # best-effort; a crash here must never deny the command being intercepted.
-    if is_verification(command) and not is_commit_or_push(command):
-        try:
-            state_file = state.get_state_file("claude-verification")
-            st = state.load_state(state_file, {"verifications": [], "last_updated": time.time()})
-            if state.is_stale(st):
-                st = {"verifications": [], "last_updated": time.time()}
-            # Only add if not already tracked by PostToolUse (check last entry)
-            recent = st.get("verifications", [])
-            already_tracked = (
-                recent and recent[-1].get("command") == command
-                and time.time() - recent[-1]["time"] < 5
+    # --- 1. Staging checks (git add / git stage, anywhere in the command) ---
+    # Order matters: each check trusts less than the one after it. A command
+    # that cannot be tokenized is refused before anything reads its tokens, and
+    # a file list the guard cannot see is refused before the checks that need
+    # to see it.
+    if git.git_parse_failed(command) and git.mentions_git_staging(command):
+        # Decided on the raw text, not on has_git_subcommand: with an unbalanced
+        # quote the tokens are a whitespace split and cannot be relied on to
+        # show the add at all.
+        output.block(
+            "BLOCKED: Cannot parse this `git add` (unbalanced quote). "
+            "Re-run it with balanced quotes.\n\n"
+            "With a quote left open the guard cannot tell which files the command "
+            "stages, so it cannot check them for secrets or for a broad add."
+        )
+        return
+
+    if git.has_git_subcommand(command, "add", "stage"):
+        if git.add_paths_unreadable(command):
+            output.block(
+                "BLOCKED: Cannot inspect what this `git add` stages. "
+                "Name the files literally.\n\n"
+                "The file list comes from a variable, a command substitution, a glob "
+                "or brace list (`*`, `?`, `{a,b}`), pathspec magic (`:(...)`, `:!x`) "
+                "or --pathspec-from-file, so the guard cannot check it for secret files.\n"
+                "Use explicit file listing instead: git add file1.py file2.py"
             )
-            if not already_tracked:
-                st["verifications"].append({
-                    "command": command,
-                    "time": time.time(),
-                    "exit_code": None,  # Unknown until PostToolUse
-                })
-                st["verifications"] = _prune_verifications(st["verifications"])
-                state.save_state(state_file, st)
-        except Exception:
-            pass  # fail-open: treat as no state recorded; never propagate
+            return
 
-    # --- 1. Secret check (git add) ---
-    if git_subcmd == "add":
         # Broad add check
         if git.is_broad_add(command):
             output.block(
@@ -1261,37 +1889,62 @@ def main():
             output.block(msg)
             return
 
-    # --- 2. Branch check (commit/push/merge) ---
-    # ORDERING DEPENDENCY (do not reorder): this gate returns early on BOTH an
-    # ambiguous working directory AND a protected branch. The later best-effort
-    # sites — the codex digest-sync gate (~:1330) and the verification checklist
-    # (~:1340), which still call resolve_commit_target_root/resolve_command_target_dir
-    # — therefore only ever run on a commit whose target dir resolved cleanly to a
-    # NON-protected branch. Weakening this early-return would expose those sites to
-    # the ambiguous-cwd cases that resolve_branch_check_target exists to reject.
-    if is_commit_push_or_merge(command) and not is_delete_only_push(command):
+    # --- 1b. Commit that stages for itself (git commit -a / broad pathspec) ---
+    # `git commit -a` is `git add -u` plus a commit: it stages every tracked
+    # change without any `git add` for the checks above to read.
+    if git.commit_stages_broadly(command):
+        output.block(
+            "BLOCKED: this `git commit` stages every tracked change (`-a` or a broad "
+            "pathspec), including edits you did not make. Stage files by name with "
+            "`git add <files>`, then commit."
+        )
+        return
+
+    # --- 2. Branch and push checks (commit/merge/rebase/pull/push) ---
+    # ORDERING DEPENDENCY (do not reorder): for a gated operation this section
+    # returns early on BOTH an ambiguous working directory AND a protected
+    # branch. The later best-effort sites — the codex digest-sync gate and the
+    # verification checklist, which still call resolve_commit_target_root /
+    # resolve_command_target_dir — therefore only ever run on a commit or push
+    # whose target dir resolved cleanly to a NON-protected branch. Weakening
+    # this early-return would expose those sites to the ambiguous-cwd cases
+    # that resolve_branch_check_target exists to reject.
+    #
+    # The four checks, in order:
+    #   a. the current branch is main/master: every gated operation is refused;
+    #   b. a push names main as its destination, or a destination the guard
+    #      cannot read, from ANY branch. It runs for a delete-only push too
+    #      (`git push origin :main`), which is not a gated operation, and
+    #      before (d) because an explicit refspec needs no directory;
+    #   c. the command switches to main itself before a gated operation: the
+    #      branch read in (a) is the one from before that switch;
+    #   d. the directory cannot be confirmed.
+    gated_operations = branch_gated_operations(command)
+    has_push = git.has_git_subcommand(command, "push")
+    if gated_operations or has_push:
         root, ambiguous = git.resolve_branch_check_target(command)
-        if ambiguous:
-            output.block(
-                "Ambiguous working directory for a commit/push/merge in a compound "
-                "command — the safety guard can't confirm which repo/branch it targets.\n"
-                "Run it as a SINGLE command with an absolute repo path:\n"
-                "  git -C /abs/repo commit -m \"...\"\n"
-                "Known rationalization: 'I know which dir it runs in' — the guard must "
-                "confirm the branch itself; use the -C form so it can."
-            )
+        if gated_operations and not ambiguous and git.is_protected_branch(cwd=root):
+            output.block(_protected_branch_message(gated_operations))
             return
-        if git.is_protected_branch(cwd=root):
-            output.block(
-                "Create a feature branch first. Direct commits to "
-                "main/master are not allowed. Run: git checkout -b <feature-name>"
-            )
+        if has_push:
+            push_verdict = git.classify_push(command, _event_cwd(ev) if ambiguous else root)
+            if push_verdict.action == "block_protected":
+                output.block(f"{PUSH_TO_MAIN_MESSAGE}\nDestination: {push_verdict.detail}")
+                return
+            if push_verdict.action == "block_unreadable":
+                output.block(f"{PUSH_UNREADABLE_MESSAGE}\nUnreadable: {push_verdict.detail}")
+                return
+        if git.switches_to_protected_branch_before_gated_operation(command):
+            output.block(CHAINED_CHECKOUT_MESSAGE)
+            return
+        if gated_operations and ambiguous:
+            output.block(AMBIGUOUS_DIRECTORY_MESSAGE)
             return
 
     # --- 2.5 Codex digest-sync gate (inline --check) ---
     # Runs BEFORE the docs-only exemption: entries/digest are .md and would
     # otherwise be skipped by is_docs_only_commit's early return.
-    if is_commit_or_push(command) and not is_delete_only_push(command):
+    if is_checked_commit_or_push(command):
         target_root = resolve_commit_target_root(command)
         digest_block = check_codex_digest_sync(command, target_root)
         if digest_block:
@@ -1299,80 +1952,30 @@ def main():
             return
 
     # --- 3. Verification checklist (commit/push) ---
-    if is_commit_or_push(command) and not is_delete_only_push(command):
+    if is_checked_commit_or_push(command):
         # Evaluate the docs-only exemption against the repo the commit actually
         # targets (parsed from `cd <path> && git ...`), NOT the hook process cwd.
         target_root = resolve_commit_target_root(command)
         if not has_project_infrastructure(target_root):
             return  # docs-only repo, no verification needed
-        if is_docs_only_commit(command, target_root) or is_pointer_only_commit(command, target_root):
-            return  # docs- or pointer-only — nothing to test/lint
-
-        state_file = state.get_state_file("claude-verification")
-        st = state.load_state(state_file, {"verifications": [], "last_updated": time.time()})
-        if state.is_stale(st):
-            st = {"verifications": [], "last_updated": time.time()}
-
-        # Recent verifications (within 30 minutes)
-        recent = [v for v in st.get("verifications", [])
-                  if time.time() - v["time"] < RECENCY_WINDOW_SECONDS]
-
-        has_tests = any(
-            re.search(r'test|jest|vitest|pytest|cargo\s+test|go\s+test|bash\s+-n|make\s+(?:check|test)', v["command"])
-            for v in recent
+        # A docs-only or pointer-only commit has nothing to test or lint. Both
+        # checks read the index as it is NOW, before the command runs, so they
+        # only count when the commit records that index and nothing else: a
+        # `git add` earlier in the same command, a pathspec, or `-i`/`-o` puts
+        # files into the commit that this reading never saw.
+        nothing_to_verify = git.commit_takes_only_the_index(command) and (
+            is_docs_only_commit(command, target_root)
+            or is_pointer_only_commit(command, target_root)
         )
-        has_lint = any(
-            re.search(r'lint|eslint|tsc|mypy|ruff|clippy|bash\s+-n|shellcheck|make\s+(?:check|lint)', v["command"])
-            for v in recent
-        )
+        if not nothing_to_verify:
+            verification_block = _verification_block()
+            if verification_block is not None:
+                output.block(verification_block)
+                return
 
-        # Check that the most recent test and lint runs actually passed
-        # Exit code 5 = pytest "no tests collected" — treat as passing
-        failed_tests = [v for v in recent
-                        if re.search(r'test|jest|vitest|pytest|cargo\s+test|go\s+test', v["command"])
-                        and v.get("exit_code") is not None and v["exit_code"] not in (0, 5)]
-        failed_lint = [v for v in recent
-                       if re.search(r'lint|eslint|tsc|mypy|ruff|clippy|shellcheck', v["command"])
-                       and v.get("exit_code") is not None and v["exit_code"] != 0]
-
-        # NOTE: this path is DORMANT in this harness — PostToolUse delivers no exit_code
-        # and does not fire on non-zero exit (see 01-02-PROBE-FINDING.md); exit codes in
-        # state come only from the PreToolUse fallback (which records None). Retained as a
-        # safe failed-state placeholder pending the verification-stamp phase.
-        if failed_tests or failed_lint:
-            msg = "VERIFICATION RAN BUT FAILED (advisory — review before committing)\n\n"
-            msg += "Verification commands were recorded as failed:\n"
-            if failed_tests:
-                msg += f"  - Tests failed (exit code {failed_tests[-1]['exit_code']}): {failed_tests[-1]['command']}\n"
-            if failed_lint:
-                msg += f"  - Lint failed (exit code {failed_lint[-1]['exit_code']}): {failed_lint[-1]['command']}\n"
-            msg += "\nReview the failures and consider whether they affect this commit. "
-            msg += "Known rationalization: 'pre-existing failure, not my regression' — "
-            msg += "a failing test is a failing test regardless of when it was introduced.\n"
-            output.advisory(msg)
-            return
-
-        missing = []
-        if not has_tests:
-            missing.append("tests (npm test, pytest, cargo test, etc.)")
-        if not has_lint:
-            missing.append("linting/typecheck (npm run lint, tsc --noEmit, mypy, etc.)")
-
-        if missing:
-            msg = "PRE-COMPLETION CHECKLIST FAILED\n\n"
-            msg += "You are about to commit/push but have NOT run:\n"
-            for m in missing:
-                msg += f"  - {m}\n"
-            msg += "\nYou MUST run verification before committing. "
-            msg += "Golden Principle #8: Verify Before Claiming Done.\n\n"
-            msg += "Known rationalizations: 'I verified by reading the code' -- reading is not running. "
-            msg += "'Changes are too small for tests' -- size does not exempt verification.\n\n"
-            msg += "Run the missing checks first, then retry the commit.\n"
-            msg += "If tests/linting don't apply to this repo, explain why to the user."
-            output.block(msg)
-            return
-
-        # Commit message format check (only for git commit, not push)
+        # Commit message format check (only for git commit, not push). An
+        # exempt commit is checked as well: the exemption is about test and
+        # lint runs, not about the message.
         if git.has_git_subcommand(command, "commit"):
             # Skip if --amend or --no-edit (no new message expected)
             if re.search(r'--amend|--no-edit', command):
@@ -1409,14 +2012,6 @@ def main():
                     "Circumventing a safety hook is a policy violation."
                 )
                 return
-
-    # --- 4. Compound deny / value-capture fall-through (LAST: after every block check) ---
-    # Multi-statement and not a gated git op -> BLOCK (deny posture).
-    # Exception: a blessed VAR=$(single-inner) value-capture -> falls through to CC prompt.
-    # Single commands fall through to CC's normal allowlist (no output from here).
-    if _deny_compound_unless_blessed(command):
-        return
-
 
 
 if __name__ == "__main__":

@@ -5,31 +5,41 @@ Consolidates the per-tool PostToolUse entries from settings.json into a single
 matcher="" entry that routes internally by tool_name.
 
 Current PostToolUse topology (before consolidation):
-  - Bash                   → loop-detection.py, lint-warning-enforcer.py, ci-watch-arm.py
+  - Bash                   → lint-warning-enforcer.py, git-safety-guard.py
+                             (marks a test or lint run as passed; prints
+                             nothing), ci-watch-arm.py
   - Skill                  → coding-team-lifecycle.py
-  - Write|Edit             → codesight-hooks.py (reindex), builder-self-check.py
+  - Write|Edit             → codesight-hooks.py (reindex)
   - mcp__codesight__query  → codesight-hooks.py (usage logging)
 
 Why subprocess (not runpy):
   - coding-team-lifecycle.py can emit BLOCKING decisions. Subprocessing it preserves
     its stdout verbatim so the block payload reaches Claude Code unchanged.
-  - loop-detection.py and lint-warning-enforcer.py use sys.path.insert(__file__-relative)
-    that is safest subprocessed.
-  - codesight-hooks.py and builder-self-check.py are side-effect-only for PostToolUse;
-    subprocessing them provides full isolation.
+  - lint-warning-enforcer.py uses sys.path.insert(__file__-relative) that is
+    safest subprocessed.
+  - codesight-hooks.py is side-effect-only for PostToolUse; subprocessing it
+    provides full isolation.
 
 Output merging contract (multiple-handler case):
-  When multiple handlers match one tool_name (currently Bash: loop-detection +
-  lint-warning-enforcer; Write|Edit: codesight-hooks + builder-self-check):
+  When multiple handlers match one tool_name (currently Bash:
+  lint-warning-enforcer + git-safety-guard + ci-watch-arm):
     1. Run handlers in registration order.
     2. Exit-code 2 block (mechanism b): if a handler exits 2, write its stderr to
        real stderr and sys.exit(2) immediately — first such handler wins and no
        further handlers run. Preserves the exit-2-via-stderr shape verbatim.
     3. Stdout JSON block (mechanism a): {"decision":"block","reason":"..."} →
        collect all blocks, emit merged block JSON (exit 0). All handlers still run.
-    4. ADVISORIES: {"decision":"allow","reason":"..."} → merge all reasons joined
-       by double-newline into one advisory (exit 0). All handlers still run.
-    5. If all handlers are silent: exit 0 (no output).
+       The reason is the block reasons, then any context texts (item 4), joined
+       by a blank line: a co-firing block never drops context.
+    4. CONTEXT: {"hookSpecificOutput":{"hookEventName":"PostToolUse",
+       "additionalContext":"..."}} → merge all texts, in handler order, joined
+       by a blank line into one answer of the same shape (exit 0). All handlers
+       still run. This is the shape Claude Code delivers to the model
+       (docs/reports/2026-12-30-hook-contract-probe.md, case c2).
+    5. LEGACY ADVISORY: {"decision":"allow","reason":"..."} is NOT passed on —
+       the model never sees it (same report, case c1). The handler is named on
+       stderr ("legacy advisory shape is not delivered") and treated as silent.
+    6. If all handlers are silent: exit 0 (no output).
 
 Escape hatches:
   CT_POSTTOOLUSE_DISPATCHER_DISABLE=1  → exit 0 immediately.
@@ -46,17 +56,18 @@ HOME = Path(os.path.expanduser("~"))
 HOOKS = HOME / ".claude" / "hooks"
 
 # Canonical handler paths.
-LOOP_DETECTION = str(HOOKS / "loop-detection.py")
 LINT_WARNING_ENFORCER = str(HOOKS / "lint-warning-enforcer.py")
 CODING_TEAM_LIFECYCLE = str(HOOKS / "coding-team-lifecycle.py")
 CODESIGHT_HOOKS = str(HOOKS / "codesight-hooks.py")
-BUILDER_SELF_CHECK = str(HOOKS / "builder-self-check.py")
 CI_WATCH_ARM = str(HOOKS / "ci-watch-arm.py")
+GIT_SAFETY_GUARD = str(HOOKS / "git-safety-guard.py")
 
-# Bash PostToolUse handler chain (registration order). ci-watch-arm.py is
-# side-effect-only (arms the detached CI watcher; emits no decision), so it runs
-# last, after the loop/lint handlers that may emit advisories or block.
-BASH_HANDLERS = [LOOP_DETECTION, LINT_WARNING_ENFORCER, CI_WATCH_ARM]
+# Bash PostToolUse handler chain (registration order). git-safety-guard.py and
+# ci-watch-arm.py are side-effect-only and print nothing: the guard marks the
+# test or lint run its PreToolUse run recorded as passed (the commit gate reads
+# that), ci-watch-arm.py arms the detached CI watcher. They run after the lint
+# handler, which may give context.
+BASH_HANDLERS = [LINT_WARNING_ENFORCER, GIT_SAFETY_GUARD, CI_WATCH_ARM]
 
 
 def _skip_names() -> set[str]:
@@ -110,13 +121,19 @@ def _run_handler(
         return "", "", 0
 
 
-def _classify_output(raw_stdout: str) -> tuple[str, str]:
+def _classify_output(raw_stdout: str, *, handler: str = "a handler") -> tuple[str, str]:
     """Parse handler stdout into (type, content).
 
     Returns:
-        ("block", reason_string)    — handler wants to block
-        ("advisory", reason_string) — handler emits advisory
-        ("", "")                    — handler is silent or output unrecognized
+        ("block", reason_string) — handler wants to block
+        ("context", text)        — handler gives text to the model
+                                   (hookSpecificOutput.additionalContext)
+        ("", "")                 — handler is silent or output unrecognized
+
+    The legacy advisory, a top-level allow decision with a reason, is also
+    ("", ""): Claude Code does not show it to the model on PostToolUse, so
+    passing it on would deliver nothing. `handler` (a file name) is named on
+    stderr so that the handler still printing it can be found.
     """
     text = raw_stdout.strip()
     if not text:
@@ -132,7 +149,18 @@ def _classify_output(raw_stdout: str) -> tuple[str, str]:
     if decision == "block":
         return "block", str(reason) if reason else ""
     if decision == "allow" and reason:
-        return "advisory", str(reason)
+        print(
+            f"posttooluse-dispatcher: {handler} printed a top-level allow decision with a "
+            "reason: this legacy advisory shape is not delivered to the model on PostToolUse; "
+            "print hookSpecificOutput.additionalContext instead (_lib.output.context)",
+            file=sys.stderr,
+        )
+        return "", ""
+    specific = obj.get("hookSpecificOutput")
+    if isinstance(specific, dict):
+        additional = specific.get("additionalContext")
+        if isinstance(additional, str) and additional:
+            return "context", additional
     return "", ""
 
 
@@ -146,12 +174,13 @@ def _run_and_emit(handlers: list[str], payload: str, skip: set[str]) -> None:
     Priority:
       1. Exit-code 2 (mechanism b): write handler stderr to real stderr, sys.exit(2).
          First exit-2 handler wins; remaining handlers are not run.
-      2. Stdout JSON block (mechanism a): emit merged block JSON, exit 0.
-      3. Advisories: merge into one allow JSON, exit 0.
-      4. All silent: exit 0.
+      2. Stdout JSON block (mechanism a): emit merged block JSON, exit 0. Its
+         reason carries the block reasons, then every context text.
+      3. Context: merge into one additionalContext JSON, exit 0.
+      4. All silent (a legacy advisory counts as silent): exit 0.
     """
     blocks: list[str] = []
-    advisories: list[str] = []
+    contexts: list[str] = []
 
     for script in handlers:
         if _is_skipped(script, skip):
@@ -180,18 +209,22 @@ def _run_and_emit(handlers: list[str], payload: str, skip: set[str]) -> None:
                 f"exit code {rc} (not 0 or 2) — possible crash, not an intentional block",
                 file=sys.stderr,
             )
-        kind, content = _classify_output(stdout)
+        kind, content = _classify_output(stdout, handler=Path(script).name)
         if kind == "block":
             blocks.append(content)
-        elif kind == "advisory":
-            advisories.append(content)
+        elif kind == "context":
+            contexts.append(content)
 
     if blocks:
-        print(json.dumps({"decision": "block", "reason": "\n\n".join(blocks)}))
+        # A block answer has no additionalContext of its own that is known to
+        # be delivered, so the context texts ride in the reason, after the
+        # block reasons: a co-firing block never drops them.
+        print(json.dumps({"decision": "block", "reason": "\n\n".join(blocks + contexts)}))
         return
 
-    if advisories:
-        print(json.dumps({"decision": "allow", "reason": "\n\n".join(advisories)}))
+    if contexts:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": "\n\n".join(contexts)}}))
 
 
 def main() -> None:
@@ -219,7 +252,7 @@ def main() -> None:
         _run_and_emit([CODING_TEAM_LIFECYCLE], payload, skip)
 
     elif tool_name in ("Write", "Edit"):
-        _run_and_emit([CODESIGHT_HOOKS, BUILDER_SELF_CHECK], payload, skip)
+        _run_and_emit([CODESIGHT_HOOKS], payload, skip)
 
     elif tool_name == "mcp__codesight__query":
         _run_and_emit([CODESIGHT_HOOKS], payload, skip)

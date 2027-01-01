@@ -2,7 +2,6 @@
 
 import contextlib
 import hashlib
-import io
 import json
 import os
 import re
@@ -19,24 +18,43 @@ if str(_HOOKS_DIR) not in sys.path:
     sys.path.insert(0, str(_HOOKS_DIR))
 
 
-def _seed_verification_state(session_id: str, *, test_exit_code=None, lint_exit_code=None):
-    """Seed verification state so commit format checks are reached.
+def _verification_state_file(session_id: str) -> Path:
+    """Where the guard keeps the verification state of the session *session_id*."""
+    session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
+    return Path(f"/tmp/claude-verification-{session_hash}.json")
+
+
+def _verification_entry(command: str, kinds: list[str], *, status: str = "passed",
+                        age_seconds: float = 0.0, tool_use_id: str | None = None) -> dict:
+    """One entry of the verification state, in the shape the guard writes."""
+    return {
+        "command": command,
+        "time": time.time() - age_seconds,
+        "tool_use_id": tool_use_id,
+        "kinds": sorted(kinds),
+        "status": status,
+    }
+
+
+def _write_verification_state(session_id: str, entries: list[dict]) -> Path:
+    state_file = _verification_state_file(session_id)
+    state_file.write_text(json.dumps({"verifications": entries, "last_updated": time.time()}))
+    return state_file
+
+
+def _seed_verification_state(session_id: str, *, test_status: str = "passed",
+                             lint_status: str = "passed") -> Path:
+    """Seed one test run and one lint run so the commit format checks are reached.
 
     Args:
-        session_id: The CLAUDE_SESSION_ID used for state file naming.
-        test_exit_code: Exit code for the test command (None = unknown).
-        lint_exit_code: Exit code for the lint command (None = unknown).
+        session_id: The session id the state file is keyed on.
+        test_status: "passed" or "pending" for the test run.
+        lint_status: "passed" or "pending" for the lint run.
     """
-    session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
-    state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
-    now = time.time()
-    state_file.write_text(json.dumps({
-        "verifications": [
-            {"command": "pytest tests/", "time": now, "exit_code": test_exit_code},
-            {"command": "ruff check .", "time": now, "exit_code": lint_exit_code},
-        ],
-        "last_updated": now,
-    }))
+    return _write_verification_state(session_id, [
+        _verification_entry("pytest tests/", ["test"], status=test_status),
+        _verification_entry("ruff check .", ["lint"], status=lint_status),
+    ])
 
 
 def _init_feature_repo(path: Path) -> None:
@@ -55,6 +73,51 @@ def _init_feature_repo(path: Path) -> None:
     """
     _git(["init", "-b", "feat/test", str(path)], cwd=path.parent)
     (path / "Makefile").touch()
+
+
+# One distinctive phrase per staging rule, so a test can say WHICH rule blocked.
+_BROAD_ADD_RULE = "adds ALL files"
+_SECRET_FILE_RULE = "targets secret/credential file(s)"
+_UNPARSEABLE_ADD_RULE = "Cannot parse this `git add` (unbalanced quote)"
+_UNREADABLE_ADD_RULE = "Cannot inspect what this `git add` stages"
+_BROAD_COMMIT_RULE = "this `git commit` stages every tracked change"
+_STAGING_RULES = (
+    _BROAD_ADD_RULE, _SECRET_FILE_RULE, _UNPARSEABLE_ADD_RULE,
+    _UNREADABLE_ADD_RULE, _BROAD_COMMIT_RULE,
+)
+
+
+def _staging_rules_in(reason: str) -> list[str]:
+    """The staging rules whose message appears in *reason*."""
+    return [rule for rule in _STAGING_RULES if rule in reason]
+
+
+@pytest.fixture
+def staging_repo(tmp_path):
+    """A real git repo on a feature branch with no build markers.
+
+    With no markers the verification checklist does not apply, so any block the
+    guard prints for a command run here comes from a staging or branch rule.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _make_repo_on_branch(repo, branch="feat/staging")
+    return repo
+
+
+def _guard_reason(command: str, repo: Path, make_event) -> str:
+    """Run the real guard on *command* from *repo*; return its block reason, or ''.
+
+    The command is only handed to the hook as event JSON; it is never executed.
+    """
+    result = _run_guard_in_bare_env(make_event("Bash", command=command), repo)
+    assert result.returncode == 0, f"hook crashed on {command!r}: {result.stderr!r}"
+    assert "HOOK CRASH" not in result.stdout, result.stdout
+    if result.stdout.strip() == "":
+        return ""
+    parsed = json.loads(result.stdout)
+    assert parsed["decision"] == "block", f"unexpected hook output: {result.stdout!r}"
+    return parsed["reason"]
 
 
 class TestSecretGuard:
@@ -80,6 +143,654 @@ class TestBroadAddGuard:
         assert result.parsed is not None
         assert result.parsed["decision"] == "block"
         assert "broad" in result.parsed["reason"].lower() or "git add" in result.parsed["reason"].lower()
+
+    @pytest.mark.parametrize("command", [
+        "git status && git add -A",
+        "git add -u",
+        "git add --update",
+        "git add -Av",
+        "git stage -A",
+        "git add ./",
+        # Abbreviated long options, read the way git reads them.
+        "git add --al",
+        "git add --a",
+        "git add --upd",
+        "git add --u",
+        "git add --no-ignore-removal",
+        "git add --no-ignore-r",
+        "git add ./.",
+    ])
+    def test_broad_add_anywhere_in_the_chain_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, f"{command!r} was not blocked as a broad add: {reason!r}"
+
+    @pytest.mark.parametrize("command", ["git add -A", "git add .", "git add -- -A"])
+    def test_broad_add_that_was_already_blocked_stays_blocked(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, f"{command!r} lost its broad-add block: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git add src/a.py tests/test_a.py",
+        "git add -p src/a.py",
+        'git add "my file.py"',
+        "git add 'a b.py' c.py",
+        "git add -- src/a.py",
+        "git add --verbose file.py",
+        "git add --patch",
+        "git add --no-all src/a.py",
+        "git add 'app/[id]/page.tsx'",
+        "git add app/[id]/page.tsx",
+    ])
+    def test_add_of_named_files_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"an explicit add must not be blocked: {command!r} -> {reason!r}"
+
+
+class TestSecretInChain:
+    """A secret file staged by ANY add in the chain is blocked, not only by the first."""
+
+    @pytest.mark.parametrize("command", [
+        "git status && git add .env",
+        "git add src/a.py && git add secrets.pem",
+    ])
+    def test_secret_add_later_in_the_chain_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _SECRET_FILE_RULE in reason, f"{command!r} was not blocked as a secret add: {reason!r}"
+
+    def test_chain_of_safe_adds_is_silent(self, make_event, staging_repo):
+        # Act
+        reason = _guard_reason("git add src/a.py && git add tests/test_a.py", staging_repo, make_event)
+        # Assert
+        assert reason == ""
+
+
+class TestStagingParseFailure:
+    """An add whose quotes do not balance cannot be read, so it is refused."""
+
+    @pytest.mark.parametrize("command", [
+        'git add ".env',
+        "git add 'secrets.pem",
+        'git add "-A',
+        'git status && git add ".',
+    ])
+    def test_add_with_unbalanced_quote_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _UNPARSEABLE_ADD_RULE in reason, f"{command!r} was not refused as unparseable: {reason!r}"
+
+    def test_unbalanced_quote_without_an_add_is_silent(self, make_event, staging_repo):
+        # Act
+        reason = _guard_reason('echo "unbalanced', staging_repo, make_event)
+        # Assert
+        assert reason == ""
+
+
+class TestUnreadableAddPaths:
+    """An add whose file list the guard cannot read literally is refused."""
+
+    @pytest.mark.parametrize("command", [
+        "git add --pathspec-from-file=list.txt",
+        "git add --pathspec-from-file list.txt",
+        "git add --pathspec-file-nul --pathspec-from-file=-",
+        'git add "$FILE"',
+        "git add $(git ls-files -m)",
+        "git add `cat list.txt`",
+        "git add ':(glob)**/*.py'",
+        # An abbreviated `--pathspec-from-file`.
+        "git add --pathspec-from=list.txt",
+        "git add --pathspec-from list.txt",
+        # A brace list or a glob: the shell, or git itself, picks the files.
+        "git add {.env,README.md}",
+        "git add .env*",
+        "git add ./*",
+        "git add '*.py'",
+        "git add ':!x'",
+        "git add ':^x'",
+    ])
+    def test_add_with_uninspectable_paths_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _UNREADABLE_ADD_RULE in reason, f"{command!r} was not refused as unreadable: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git add src/a.py",
+        "git add -- src/a.py",
+        "git add -p src/a.py",
+    ])
+    def test_add_with_literal_paths_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == ""
+
+
+class TestMultiLineStaging:
+    """A command on a second line is gated exactly like one after `;`."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("git status\ngit add -A", _BROAD_ADD_RULE),
+        ("git status\ngit add .env", _SECRET_FILE_RULE),
+        ('git status\ngit commit -a -m "fix: x"', _BROAD_COMMIT_RULE),
+    ])
+    def test_staging_on_a_second_line_is_blocked(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"second line of {command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git status\ngit add src/a.py",
+        # A newline inside quotes is message text: one commit, nothing staged broadly.
+        'git commit -m "fix: x\nsecond line of the message"',
+        # Backslash-newline continues the line: one add naming two files.
+        "git add src/a.py \\\ntests/test_a.py",
+    ])
+    def test_harmless_multi_line_command_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestGroupedStaging:
+    """Staging inside `( )`, `{ }`, backticks or `$( )` is gated like a bare command."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("(git add .env)", _SECRET_FILE_RULE),
+        ("{ git add .env; }", _SECRET_FILE_RULE),
+        ("( git add .env)", _SECRET_FILE_RULE),
+        ("git add .env; echo x", _SECRET_FILE_RULE),
+        ('git add .;git commit -m "fix: x"', _BROAD_ADD_RULE),
+        ("if true; then git add .env; fi", _SECRET_FILE_RULE),
+        ("(git add -A)", _BROAD_ADD_RULE),
+        ("`git add .env`", _SECRET_FILE_RULE),
+        ("$(git add .env)", _SECRET_FILE_RULE),
+    ])
+    def test_grouped_or_glued_staging_is_blocked(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_grouped_add_of_a_named_file_is_silent(self, make_event, staging_repo):
+        # Act
+        reason = _guard_reason("(git add src/a.py)", staging_repo, make_event)
+        # Assert
+        assert reason == ""
+
+    @pytest.mark.parametrize("command", [
+        # Unquoted: `$(pwd` is taken as the -C value and `)` as the subcommand,
+        # so the guard sees no add here. It said nothing before the glued-opener
+        # change and must say nothing after it.
+        "git -C $(pwd) add src/a.py",
+        'git -C "$(pwd)" status',
+    ])
+    def test_substitution_as_a_global_option_value_is_silent(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} changed behaviour: {reason!r}"
+
+
+class TestCommitStagesBroadly:
+    """`git commit -a` and a broad commit pathspec stage files nobody named."""
+
+    @pytest.mark.parametrize("command", [
+        'git commit -a -m "fix: x"',
+        'git commit -am "fix: x"',
+        'git commit --all -m "fix: x"',
+        'git commit -m "fix: x" .',
+        'git commit -m "fix: x" -- .',
+        'git commit -m "fix: x" ./',
+        'git commit --pathspec-from-file=list.txt -m "fix: x"',
+        'git commit --pathspec-from=list.txt -m "fix: x"',
+        'git commit --pathspec-from list.txt -m "fix: x"',
+        'git commit -m "fix: x" ./.',
+    ])
+    def test_commit_that_stages_broadly_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_COMMIT_RULE in reason, f"{command!r} was not blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        'git commit -m "fix: handle -a flag"',
+        "git commit -m a",
+        'git commit -m "fix: dot . in message"',
+        'git commit -m "fix: x" src/a.py',
+        "git commit -F msg.txt",
+    ])
+    def test_commit_of_staged_or_named_files_passes_the_staging_rule(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert not _staging_rules_in(reason), f"{command!r} hit a staging rule: {reason!r}"
+
+
+class TestStagingRulesLeaveOtherGitAlone:
+    @pytest.mark.parametrize("command", [
+        "git status",
+        "git log --oneline -5",
+        "git stash",
+        "git diff --stat",
+        "git add README.md",
+    ])
+    def test_everyday_git_command_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+@pytest.fixture
+def main_repo(tmp_path):
+    """A real git repo on `main`, where a commit/push/merge is refused outright."""
+    repo = tmp_path / "main-repo"
+    repo.mkdir()
+    _make_repo_on_branch(repo, branch="main")
+    return repo
+
+
+class TestRedirectsInStaging:
+    """A redirection is not a command separator and its target is not a staged path."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("git add a.py 2>&1 .env", _SECRET_FILE_RULE),
+        ("git add a.py 2>&1 -A", _BROAD_ADD_RULE),
+        ("git add a.py &>/dev/null .env", _SECRET_FILE_RULE),
+        ("git add a.py >/dev/null 2>&1 .", _BROAD_ADD_RULE),
+        ('git commit -m "fix: x" 2>&1 -a', _BROAD_COMMIT_RULE),
+        # A lone `&` is a real separator: the second command is gated on its own.
+        ("git add a.py & git add -A", _BROAD_ADD_RULE),
+    ])
+    def test_argument_after_a_redirect_is_still_gated(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git add a.py 2>&1",
+        "git add a.py > /dev/null 2>&1",
+        # The redirect target is a file the shell writes, not one git stages.
+        "git add a.py 2> errors.pem",
+    ])
+    def test_add_with_only_a_redirect_after_it_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestHeredocBodies:
+    """A heredoc body is data for the command reading it, unless that command is a shell."""
+
+    @pytest.mark.parametrize("command", [
+        # Backticks in a body are literal only under a QUOTED delimiter; under an
+        # unquoted one the shell runs them (TestLiveSubstitutionInHeredocBody).
+        "cat <<'EOF' > notes.md\nRun `git add -A` never\nEOF",
+        "cat <<'EOF' > notes.md\nUse `git push` to publish\nEOF",
+        "cat <<'EOF' > notes.md\nUse `git merge` with care\nEOF",
+        "cat <<EOF > notes.md\nRun git add -A never, and git push neither\nEOF",
+        "cat <<'EOF' > notes.md\ndon't run git add here\nEOF",
+        "python3 - <<'PY'\nimport subprocess\n# don't stage everything\n"
+        'subprocess.run(["git", "add", "a.py"])\nPY',
+        'cat <<"EOF" > notes.md\ngit add -A\nEOF',
+        "cat <<-'EOF' > notes.md\n\tRun `git add -A` never\n\tEOF",
+        # Two heredocs on one line: both bodies are data.
+        "cat <<A > a.txt; cat <<B > b.txt\ngit add -A\nA\ngit add .env\nB",
+        # No terminator: everything after the operator line is body.
+        "cat <<EOF > notes.md\ngit add -A",
+    ])
+    def test_heredoc_body_of_a_non_shell_command_is_not_gated(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"heredoc body was read as a command: {command!r} -> {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "cat <<EOF > notes.md\ngit push origin main\nEOF",
+        "cat <<'EOF' > notes.md\ngit commit -m wip\nEOF",
+    ])
+    def test_heredoc_body_line_starting_with_git_is_not_gated_on_main(
+        self, command, make_event, main_repo
+    ):
+        # Act
+        reason = _guard_reason(command, main_repo, make_event)
+        # Assert
+        assert reason == "", f"heredoc body was read as a command: {command!r} -> {reason!r}"
+
+    def test_commit_reading_its_message_from_a_heredoc_passes_the_staging_rules(
+        self, make_event, staging_repo
+    ):
+        # Arrange
+        command = "git commit -F - <<'EOF'\nfix: don't git add everything\nEOF"
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert not _staging_rules_in(reason), f"message text hit a staging rule: {reason!r}"
+
+    @pytest.mark.parametrize("command,rule", [
+        # A shell reads its heredoc as commands, so the body stays gated.
+        ("bash <<'EOF'\ngit add -A\nEOF", _BROAD_ADD_RULE),
+        ("/bin/sh -s <<EOF\ngit add .env\nEOF", _SECRET_FILE_RULE),
+        ("cat <<EOF | bash\ngit add -A\nEOF", _BROAD_ADD_RULE),
+        # A real command AFTER the heredoc.
+        ("cat <<EOF\nbody\nEOF\ngit add -A", _BROAD_ADD_RULE),
+        # A real command on the operator line, after the operator.
+        ("cat <<EOF > notes.txt && git add -A\nbody\nEOF", _BROAD_ADD_RULE),
+        ("cat <<A <<B\nx\nA\ny\nB\ngit add -A", _BROAD_ADD_RULE),
+        # `<<<` is a here-string: the next line is a command, not a body.
+        ("cat <<< EOF\ngit add -A", _BROAD_ADD_RULE),
+        # A quoted `<<` is text, not an operator.
+        ("echo '<<EOF'\ngit add -A\nEOF", _BROAD_ADD_RULE),
+    ])
+    def test_command_outside_a_data_heredoc_is_still_gated(
+        self, command, rule, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git commit -m \"$(cat <<'EOF'\nfix: x\n\nDon't stage with `git add -A`.\nEOF\n)\"",
+        "gh pr create --title t --body \"$(cat <<'EOF'\nDon't `git add -A` or git push here.\nEOF\n)\"",
+    ])
+    def test_quoted_heredoc_message_form_is_silent_as_before(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} changed behaviour: {reason!r}"
+
+
+class TestLiteralDollarNames:
+    """Only a `$` or backtick the shell will expand makes a path unreadable."""
+
+    @pytest.mark.parametrize("command", [
+        "git add 'app/routes/posts.$id.tsx'",
+        "git add app/routes/posts.\\$id.tsx",
+        "git add 'a`b.py'",
+    ])
+    def test_literal_dollar_or_backtick_in_a_name_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"a literal file name was refused: {command!r} -> {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        'git add "$FILE"',
+        "git add $FILE",
+        'git add "posts.$id.tsx"',
+        'git add "a`b`.py"',
+    ])
+    def test_live_dollar_or_backtick_in_a_path_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _UNREADABLE_ADD_RULE in reason, f"{command!r} was not refused: {reason!r}"
+
+
+class TestSubstitutionAnywhere:
+    """A command substitution runs its command wherever in a word it starts."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("x=$(git add .env)", _SECRET_FILE_RULE),
+        ("x=`git add -A`", _BROAD_ADD_RULE),
+        ("out=$(git commit -a -m x)", _BROAD_COMMIT_RULE),
+        ('echo "$(git add -A)"', _BROAD_ADD_RULE),
+        ("echo $( git add -A )", _BROAD_ADD_RULE),
+        ("` git add .env`", _SECRET_FILE_RULE),
+        ('git commit -m "docs: what `git add -A` does"', _BROAD_ADD_RULE),
+    ])
+    def test_substitution_glued_after_text_is_gated(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_push_inside_an_assignment_on_main_is_blocked(self, make_event, main_repo):
+        # Act
+        reason = _guard_reason("x=$(git push)", main_repo, make_event)
+        # Assert: the unquoted substitution hides the working directory.
+        assert "Ambiguous working directory" in reason, reason
+
+    def test_push_inside_a_quoted_substitution_on_main_is_blocked(self, make_event, main_repo):
+        # Act
+        reason = _guard_reason('echo "$(git push)"', main_repo, make_event)
+        # Assert
+        assert "Create a feature branch first" in reason, reason
+
+    @pytest.mark.parametrize("command", [
+        # Single quotes: the text is literal, nothing runs.
+        "echo '$(git add -A)'",
+        "x=$(git rev-parse HEAD)",
+        'echo "$(git status)"',
+        "for f in $(git ls-files); do echo $f; done",
+    ])
+    def test_literal_or_read_only_substitution_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_escaped_dollar_before_a_paren_stays_blocked(self, make_event, staging_repo):
+        """`echo \\$(git add -A)`: pinned. It was a broad-add block before this change."""
+        # Act
+        reason = _guard_reason("echo \\$(git add -A)", staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, reason
+
+
+class TestSubstitutionAsGlobalOptionValue:
+    """`git -C $(pwd) <subcommand>`: the substitution is the option's value, whole."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("git -C $(pwd) add .env", _SECRET_FILE_RULE),
+        ("git -C $(pwd) add -A", _BROAD_ADD_RULE),
+        ("git -C $(pwd) commit -a -m x", _BROAD_COMMIT_RULE),
+        ("git -C $(git rev-parse --show-toplevel) add .env", _SECRET_FILE_RULE),
+        ("git -C `pwd` add .env", _SECRET_FILE_RULE),
+        ("git --git-dir $(pwd)/.git add -A", _BROAD_ADD_RULE),
+    ])
+    def test_subcommand_after_a_substituted_value_is_gated(
+        self, command, rule, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git -C $(pwd) add src/a.py",
+        "git -C $(pwd) status",
+    ])
+    def test_harmless_subcommand_after_a_substituted_value_is_silent(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+_BRANCH_RULES = ("Ambiguous working directory", "Create a feature branch first")
+
+
+def _branch_rules_in(reason: str) -> list[str]:
+    """The branch-gate messages that appear in *reason*."""
+    return [rule for rule in _BRANCH_RULES if rule in reason]
+
+
+class TestCommentsAreNotScanned:
+    """A `#` at the start of a word begins a comment; nothing in it is shell syntax."""
+
+    @pytest.mark.parametrize("command", [
+        "# a << b\ngit add -A",
+        "git add app.py # see a << b\ngit add -A",
+        'echo "# not a comment" ; git add -A',
+        "git add -A # trailing comment",
+    ])
+    def test_command_next_to_a_comment_is_still_gated(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        '# a << b\ngit commit -m "fix: x"',
+        "# a << b\ngit push",
+    ])
+    def test_commit_or_push_after_a_comment_on_main_is_blocked(self, command, make_event, main_repo):
+        # Act
+        reason = _guard_reason(command, main_repo, make_event)
+        # Assert
+        assert "Create a feature branch first" in reason, f"{command!r} -> {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "# Don't stage everything\ngit add app.py",
+        "git add app.py # don't forget",
+        "git add 'a#b.py'",
+        "git add a#b.py",
+        # The comment is not a command.
+        "git add app.py # git add -A",
+        "git add app.py # .env",
+    ])
+    def test_comment_text_is_not_gated(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestArithmeticIsNotAHeredoc:
+    """A `<<` inside `(( ))`, `$(( ))` or `$[ ]` is a shift: the next line still runs."""
+
+    @pytest.mark.parametrize("command", [
+        "(( x << 2 ))\ngit add -A",
+        "(( x <<= 2 ))\ngit add -A",
+        "echo $(( (1+(2)) << 3 ))\ngit add -A",
+        "echo $[1<<2]\ngit add -A",
+    ])
+    def test_command_after_an_arithmetic_shift_is_gated(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_push_after_an_arithmetic_shift_on_main_is_blocked(self, make_event, main_repo):
+        # Act
+        reason = _guard_reason("(( x << 2 ))\ngit push", main_repo, make_event)
+        # Assert
+        assert _branch_rules_in(reason), reason
+
+    @pytest.mark.parametrize("command", [
+        "echo $((1 << 2))",
+        "(( i++ )); git add src/a.py",
+    ])
+    def test_arithmetic_with_a_harmless_command_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestProcessSubstitutionAsRedirectTarget:
+    """`< <(cmd)` runs cmd: the target of that redirect is a command, not a file name."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("while read l; do echo $l; done < <(git add .env)", _SECRET_FILE_RULE),
+        ("cat < <(git add -A)", _BROAD_ADD_RULE),
+        ("echo x > >(git add -A)", _BROAD_ADD_RULE),
+    ])
+    def test_staging_inside_a_redirected_process_substitution_is_gated(
+        self, command, rule, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_push_inside_a_redirected_process_substitution_on_main_is_blocked(
+        self, make_event, main_repo
+    ):
+        # Act
+        reason = _guard_reason("cat < <(git push)", main_repo, make_event)
+        # Assert
+        assert _branch_rules_in(reason), reason
+
+    @pytest.mark.parametrize("command", [
+        "diff <(sort a) <(sort b)",
+        "while read l; do echo $l; done < <(git ls-files)",
+    ])
+    def test_harmless_process_substitution_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestLiveSubstitutionInHeredocBody:
+    """With an unquoted delimiter the shell expands `$( )` and backticks in the body."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("cat <<EOF\n$(git add .env)\nEOF", _SECRET_FILE_RULE),
+        ("cat <<EOF\n`git add -A`\nEOF", _BROAD_ADD_RULE),
+        ("cat <<EOF > notes.md\nDon't run `git add -A`\nEOF", _BROAD_ADD_RULE),
+        ("cat <<-EOF\n\tstaged: $(git add -A)\n\tEOF", _BROAD_ADD_RULE),
+    ])
+    def test_substitution_in_an_unquoted_heredoc_body_is_gated(
+        self, command, rule, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_push_substitution_in_an_unquoted_heredoc_body_on_main_is_blocked(
+        self, make_event, main_repo
+    ):
+        # Act
+        reason = _guard_reason("cat <<EOF\n$(git push)\nEOF", main_repo, make_event)
+        # Assert
+        assert _branch_rules_in(reason), reason
+
+    @pytest.mark.parametrize("command", [
+        # A quoted or escaped delimiter switches expansion off: the body is literal.
+        "cat <<'EOF' > notes.md\nDon't run `git add -A`\nEOF",
+        'cat <<"EOF"\n$(git add -A)\nEOF',
+        "cat <<\\EOF\n$(git add -A)\nEOF",
+        # Unquoted delimiter: plain text and a harmless substitution are fine.
+        "cat <<EOF\nIt's $(date) today\nEOF",
+        # A backslash makes the `$(` literal even with an unquoted delimiter.
+        "cat <<EOF\n\\$(git add -A)\nEOF",
+        'cat <<EOF\nHe said "don\'t" and left an open ( paren\nEOF',
+    ])
+    def test_literal_heredoc_body_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
 
 
 class TestAllowedCommands:
@@ -1018,238 +1729,141 @@ class TestCommitMessageUnparseable:
             os.chdir(old_cwd)
 
 
+_NOT_CONFIRMED_RULE = "VERIFICATION NOT CONFIRMED PASSING"
+_CHECKLIST_FAILED_RULE = "PRE-COMPLETION CHECKLIST FAILED"
+_STATE_WRITE_FAILED_RULE = "VERIFICATION STATE WRITE FAILED"
+# How the checklist block lists a kind that has no run on record.
+_MISSING_TESTS_LINE = "  - tests ("
+_MISSING_LINT_LINE = "  - linting/typecheck ("
+
+
 class TestExitCodeCheck:
-    """Tests that the commit gate checks verification exit codes, not just existence."""
+    """The commit gate reads the recorded status of the latest test and lint run."""
 
-    def test_advises_commit_when_tests_failed(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """Commit is advisory (not blocked) when most recent test run had non-zero exit code."""
-        _init_feature_repo(tmp_path)
+    def _commit_reason(self, run_hook, make_event, repo: Path) -> str:
+        _init_feature_repo(repo)
         old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        _seed_verification_state(tmp_state_dir, test_exit_code=1, lint_exit_code=0)
+        os.chdir(repo)
         try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.parsed is not None
-            assert result.parsed["decision"] == "allow"
-            assert "FAILED" in result.parsed["reason"]
-            assert "Tests failed" in result.parsed["reason"]
+            result = run_hook(
+                "git-safety-guard.py", make_event("Bash", command='git commit -m "feat: add feature"'),
+            )
         finally:
             os.chdir(old_cwd)
-
-    def test_advises_commit_when_lint_failed(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """Commit is advisory (not blocked) when most recent lint run had non-zero exit code."""
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        _seed_verification_state(tmp_state_dir, test_exit_code=0, lint_exit_code=1)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.parsed is not None
-            assert result.parsed["decision"] == "allow"
-            assert "FAILED" in result.parsed["reason"]
-            assert "Lint failed" in result.parsed["reason"]
-        finally:
-            os.chdir(old_cwd)
-
-    def test_advises_commit_when_both_failed(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """Commit is advisory (not blocked) when both test and lint runs failed."""
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        _seed_verification_state(tmp_state_dir, test_exit_code=2, lint_exit_code=1)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.parsed is not None
-            assert result.parsed["decision"] == "allow"
-            assert "Tests failed" in result.parsed["reason"]
-            assert "Lint failed" in result.parsed["reason"]
-        finally:
-            os.chdir(old_cwd)
+        assert result.returncode == 0, result.stderr
+        if result.stdout.strip() == "":
+            return ""
+        assert result.parsed["decision"] == "block", result.stdout
+        return result.parsed["reason"]
 
     def test_allows_commit_when_both_passed(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """Commit allowed when both test and lint exit codes are 0."""
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        _seed_verification_state(tmp_state_dir, test_exit_code=0, lint_exit_code=0)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.stdout.strip() == ""
-        finally:
-            os.chdir(old_cwd)
+        # Arrange
+        _seed_verification_state(tmp_state_dir, test_status="passed", lint_status="passed")
+        # Act
+        reason = self._commit_reason(run_hook, make_event, tmp_path)
+        # Assert
+        assert reason == ""
 
-    def test_allows_commit_when_exit_codes_unknown(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """Commit allowed when exit codes are None (unknown — PreToolUse fallback)."""
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        _seed_verification_state(tmp_state_dir, test_exit_code=None, lint_exit_code=None)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.stdout.strip() == ""
-        finally:
-            os.chdir(old_cwd)
+    @pytest.mark.parametrize("test_status,lint_status,unconfirmed,confirmed", [
+        ("pending", "passed", "Most recent tests run: `pytest tests/`", "Most recent lint run"),
+        ("passed", "pending", "Most recent lint run: `ruff check .`", "Most recent tests run"),
+    ])
+    def test_blocks_commit_when_one_run_is_not_confirmed(
+        self, run_hook, make_event, tmp_state_dir, tmp_path,
+        test_status, lint_status, unconfirmed, confirmed,
+    ):
+        # Arrange
+        _seed_verification_state(tmp_state_dir, test_status=test_status, lint_status=lint_status)
+        # Act
+        reason = self._commit_reason(run_hook, make_event, tmp_path)
+        # Assert
+        assert reason.startswith(_NOT_CONFIRMED_RULE), reason
+        assert unconfirmed in reason
+        assert confirmed not in reason
 
-    def test_pytest_exit_code_5_treated_as_passing(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """Exit code 5 (pytest no tests collected) should not block commits."""
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        _seed_verification_state(tmp_state_dir, test_exit_code=5, lint_exit_code=0)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.stdout.strip() == ""
-        finally:
-            os.chdir(old_cwd)
+    def test_blocks_commit_when_neither_run_is_confirmed(self, run_hook, make_event, tmp_state_dir, tmp_path):
+        # Arrange
+        _seed_verification_state(tmp_state_dir, test_status="pending", lint_status="pending")
+        # Act
+        reason = self._commit_reason(run_hook, make_event, tmp_path)
+        # Assert
+        assert reason.startswith(_NOT_CONFIRMED_RULE), reason
+        assert "Most recent tests run: `pytest tests/`" in reason
+        assert "Most recent lint run: `ruff check .`" in reason
 
-    def test_pre_existing_failure_rationalization_in_message(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """Advisory message includes named rationalization about pre-existing failures."""
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        _seed_verification_state(tmp_state_dir, test_exit_code=1, lint_exit_code=0)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.parsed is not None
-            assert result.parsed["decision"] == "allow"
-            assert "pre-existing failure" in result.parsed["reason"].lower()
-        finally:
-            os.chdir(old_cwd)
+    @pytest.mark.parametrize("broken_entry", [
+        {"command": "pytest tests/", "time": "now", "kinds": ["test"], "status": "passed"},
+        {"command": "pytest tests/", "kinds": ["test"], "status": "passed"},
+        {"command": "pytest tests/", "time": 0, "status": "passed"},
+        {"command": "pytest tests/", "time": 0, "kinds": "test", "status": "passed"},
+        {"command": "pytest tests/", "time": 0, "kinds": ["test"]},
+        {"command": "pytest tests/", "time": 0, "kinds": ["test"], "status": "green"},
+        {"command": "pytest tests/", "time": 0, "kinds": ["test"], "exit_code": 0},
+        {"command": 7, "time": 0, "kinds": ["test"], "status": "passed"},
+        "pytest tests/",
+        None,
+    ])
+    def test_a_malformed_entry_counts_as_no_entry(
+        self, run_hook, make_event, tmp_state_dir, tmp_path, broken_entry,
+    ):
+        # Arrange: `time: 0` stands for "now", filled in here
+        if isinstance(broken_entry, dict) and broken_entry.get("time") == 0:
+            broken_entry = {**broken_entry, "time": time.time()}
+        _write_verification_state(tmp_state_dir, [
+            broken_entry, _verification_entry("ruff check .", ["lint"]),
+        ])
+        # Act
+        reason = self._commit_reason(run_hook, make_event, tmp_path)
+        # Assert
+        assert reason.startswith(_CHECKLIST_FAILED_RULE), reason
+        assert _MISSING_TESTS_LINE in reason
+        assert _MISSING_LINT_LINE not in reason
+
+    @pytest.mark.parametrize("content", [
+        "not json {{{", "[1, 2]", '{"verifications": "oops"}', '{"verifications": null}', "\xff\xfe",
+    ])
+    def test_an_unreadable_state_file_counts_as_nothing_run(
+        self, run_hook, make_event, tmp_state_dir, tmp_path, content,
+    ):
+        # Arrange
+        _verification_state_file(tmp_state_dir).write_bytes(content.encode("latin-1"))
+        # Act
+        reason = self._commit_reason(run_hook, make_event, tmp_path)
+        # Assert
+        assert reason.startswith(_CHECKLIST_FAILED_RULE), reason
+        assert _MISSING_TESTS_LINE in reason
+        assert _MISSING_LINT_LINE in reason
 
 
 class TestPostToolUseCapture:
     """Tests for PostToolUse behavior with the real tool_response schema."""
 
-    def test_posttooluse_tool_response_event_no_exit_code_captured(
-        self, run_hook, make_event, tmp_state_dir
-    ):
-        """Reality test: a real PostToolUse `tool_response`-keyed event does NOT produce
-        a captured non-None exit code in state.
-
-        Documents the REAL wire schema (01-02-PROBE-FINDING.md): CC delivers PostToolUse
-        Bash results under `tool_response` (keys: stdout/stderr/interrupted/isImage/
-        noOutputExpected — NO exit_code). Because git-safety-guard.py :752 discriminates
-        Pre vs Post on `"tool_result" in ev`, a real `tool_response`-only event has NO
-        `tool_result` key and is therefore routed to the PreToolUse branch, which records
-        exit_code=None. This is WHY de-registering git-safety-guard from PostToolUse is
-        safe: even if it received real PostToolUse events it could never capture exit codes
-        from them. The hook cannot capture failures from real PostToolUse events.
-        """
-        import hashlib
-        import json
-        from pathlib import Path
-
-        # Arrange: REAL PostToolUse wire shape — `tool_response` key, NO `tool_result`,
-        # NO exit_code field. Build the dict literally (not via make_event, which only
-        # adds `tool_result`).
-        real_post_tool_use_event = {
-            "tool_name": "Bash",
-            "tool_input": {"command": "pytest tests/"},
-            "tool_response": {
-                "stdout": "FAILED test_foo.py::test_bar - AssertionError",
-                "stderr": "",
-                "interrupted": False,
-                "isImage": False,
-                "noOutputExpected": False,
-                # NO exit_code — matches 01-02-PROBE-FINDING.md ground truth
-            },
-        }
-
-        # Seed a prior state entry so the hook has a state file to append to
-        _seed_verification_state(tmp_state_dir, test_exit_code=None, lint_exit_code=None)
-
-        # Act: run the hook — no `tool_result` key → routes to PreToolUse branch,
-        # tracks command with exit_code=None (the PreToolUse fallback behaviour)
-        result = run_hook("git-safety-guard.py", real_post_tool_use_event)
-
-        # The hook is silent (no JSON output) for a non-git command
+    def test_legacy_tool_result_event_records_no_pass(self, run_hook, make_event, tmp_state_dir):
+        """An event in the older hand-made shape (`tool_result`, no `tool_response`)
+        is read as a PostToolUse event, and never as a passing run."""
+        # Arrange
+        event = make_event("Bash", command="pytest tests/", tool_result={"stdout": "", "exit_code": 0})
+        # Act
+        result = run_hook("git-safety-guard.py", event)
+        # Assert
         assert result.returncode == 0, f"Hook crashed: stderr={result.stderr!r}"
-        assert result.stdout.strip() == "", (
-            f"Hook should emit no output for this event; got: {result.stdout!r}"
-        )
+        assert result.stdout == ""
+        entries = json.loads(_verification_state_file(tmp_state_dir).read_text())["verifications"]
+        assert [(entry["command"], entry["status"]) for entry in entries] == [("pytest tests/", "pending")]
 
-        # Assert: the captured exit code is None — the PreToolUse fallback records None
-        # because no exit_code field existed on the real `tool_response` payload
-        session_hash = hashlib.sha256(tmp_state_dir.encode()).hexdigest()[:12]
-        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
-        if state_file.exists():
-            st = json.loads(state_file.read_text())
-            verifications = st.get("verifications", [])
-            pytest_entries = [v for v in verifications if "pytest" in v["command"]]
-            if pytest_entries:
-                last_pytest = pytest_entries[-1]
-                assert last_pytest["exit_code"] is None, (
-                    f"Expected exit_code=None (PreToolUse fallback, no exit_code on wire), "
-                    f"got {last_pytest['exit_code']!r}"
-                )
-
-    def test_failed_state_produces_advisory_not_block_on_commit(
-        self, run_hook, make_event, tmp_state_dir, tmp_path
-    ):
-        """A state with exit_code=1 recorded produces advisory (not block) on commit."""
-        # Arrange: state with a failed pytest run (exit_code=1)
-        _seed_verification_state(tmp_state_dir, test_exit_code=1, lint_exit_code=0)
-
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        try:
-            # Act: PreToolUse commit attempt
-            ev = make_event("Bash", command='git commit -m "feat: something"')
-            result = run_hook("git-safety-guard.py", ev)
-
-            # Assert: advisory (allow + reason), NOT block
-            assert result.parsed is not None, (
-                f"Expected advisory JSON, got: {result.stdout!r}"
-            )
-            assert result.parsed["decision"] == "allow", (
-                f"Expected advisory (allow), got decision={result.parsed['decision']!r}"
-            )
-            assert "FAILED" in result.parsed["reason"], (
-                "Advisory reason should mention FAILED"
-            )
-        finally:
-            os.chdir(old_cwd)
-
-    def test_posttooluse_none_tool_result_does_not_crash(
-        self, run_hook, make_event, tmp_state_dir
-    ):
-        """PostToolUse with None/string tool_result does not crash and stays silent."""
-        # tool_result=None: make_event omits tool_result entirely — use a string instead
-        # to exercise the string-path in _extract_exit_code
-        ev = make_event("Bash", command="pytest tests/", tool_result="some output text")
-        result = run_hook("git-safety-guard.py", ev)
-        # Should be silent (no block, no crash)
-        assert result.returncode == 0, f"Hook crashed: stderr={result.stderr!r}"
-        assert result.stdout.strip() == "", (
-            f"Expected silent output for string tool_result, got: {result.stdout!r}"
-        )
-
-    def test_posttooluse_missing_tool_result_no_output(
-        self, run_hook, make_event, tmp_state_dir
-    ):
-        """PostToolUse event with no tool_result field (omitted) is treated as PreToolUse.
-
-        Codifies the dormant discriminator: git-safety-guard.py :752 gates on
-        `"tool_result" in ev`; a real PostToolUse event (which carries `tool_response`,
-        not `tool_result`) therefore falls through to the PreToolUse branch. This is
-        consistent with git-safety-guard being de-registered from PostToolUse — it was
-        never routing real PostToolUse events correctly anyway.
-        """
-        # When tool_result is not in the event, the hook treats it as PreToolUse.
-        # A non-git command should produce no output (silent pass-through).
-        ev = make_event("Bash", command="pytest tests/")
-        # No tool_result key → PreToolUse path → tracks as verification, no output
-        result = run_hook("git-safety-guard.py", ev)
+    def test_event_with_no_result_key_is_recorded_as_a_pending_run(self, run_hook, make_event, tmp_state_dir):
+        """With no `hook_event_name` and no result key the event is a PreToolUse one."""
+        # Arrange
+        event = make_event("Bash", command="pytest tests/")
+        # Act
+        result = run_hook("git-safety-guard.py", event)
+        # Assert
         assert result.returncode == 0
-        assert result.stdout.strip() == ""
+        assert result.stdout == ""
+        entries = json.loads(_verification_state_file(tmp_state_dir).read_text())["verifications"]
+        assert [(entry["command"], entry["kinds"], entry["status"]) for entry in entries] == [
+            ("pytest tests/", ["test"], "pending"),
+        ]
 
     def test_missing_verification_still_blocks(
         self, run_hook, make_event, tmp_state_dir, tmp_path
@@ -1284,40 +1898,33 @@ class TestPostToolUseCapture:
         finally:
             os.chdir(old_cwd)
 
-    def test_post_tool_use_does_not_record_commit(self, run_hook, make_event, tmp_state_dir):
-        """PostToolUse recording gate excludes commit/push: a `git commit` whose
-        MESSAGE contains a verification token (`pytest`) must NOT be appended to
-        the verification state, so it cannot self-satisfy a later commit's
-        checklist. Pins the second recording gate (is_commit_or_push at
-        _handle_post_tool_use).
+    @pytest.mark.parametrize("tool_use_id", ["toolu_commit", None])
+    def test_post_tool_use_does_not_record_commit(self, run_hook, make_event, tmp_state_dir, tool_use_id):
+        """A command that runs a real test runner AND a `git commit` is not
+        recorded by the PostToolUse recorder, with or without a `tool_use_id`,
+        so it cannot satisfy a later commit's checklist.
 
-        Non-vacuous: the message contains `pytest`, so is_verification(command)
-        is True; WITHOUT the is_commit_or_push guard, _handle_post_tool_use would
-        append the commit command. The `tool_result` key routes the event to the
-        PostToolUse branch (main() discriminates on `"tool_result" in ev`), which
-        is the gate under test.
+        Non-vacuous: the command's first `&&` segment is `pytest -q`, so it
+        classifies as a test run; without the commit/push exclusion the
+        recorder would append it as a passed entry.
         """
-        # Seed a prior state so there is a file to read back and a baseline count.
-        _seed_verification_state(tmp_state_dir, test_exit_code=None, lint_exit_code=None)
-        session_hash = hashlib.sha256(tmp_state_dir.encode()).hexdigest()[:12]
-        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
+        # Arrange
+        state_file = _seed_verification_state(tmp_state_dir)
         before = json.loads(state_file.read_text())["verifications"]
-
-        # PostToolUse event: the `tool_result` key routes to _handle_post_tool_use.
-        commit_command = 'git commit -m "test: add pytest coverage"'
-        event = make_event("Bash", command=commit_command,
-                           tool_result={"stdout": "", "exit_code": 0})
+        commit_command = 'pytest -q && git commit -m "test: add pytest coverage"'
+        event = make_event(
+            "Bash", command=commit_command, hook_event_name="PostToolUse",
+            tool_response={"stdout": "", "stderr": "", "interrupted": False},
+        )
+        if tool_use_id is not None:
+            event["tool_use_id"] = tool_use_id
+        # Act
         result = run_hook("git-safety-guard.py", event)
+        # Assert
         assert result.returncode == 0, f"hook crashed: stderr={result.stderr!r}"
-
+        assert result.stdout == ""
         after = json.loads(state_file.read_text())["verifications"]
-        # The commit command must NOT have been appended as a verification.
-        assert all("git commit" not in v["command"] for v in after), (
-            f"commit was recorded as a verification: {after!r}"
-        )
-        assert len(after) == len(before), (
-            f"state length changed (commit recorded?): before={len(before)}, after={len(after)}"
-        )
+        assert [entry["command"] for entry in after] == [entry["command"] for entry in before]
 
 
 # ---------------------------------------------------------------------------
@@ -1530,8 +2137,9 @@ class TestBranchCheckChainingBypass:
     so the condition `git_subcmd in ('commit', 'push', 'merge')` is False
     and the branch check is skipped — a direct commit to main slips through.
 
-    Fix: replace the fragile first-token condition with is_commit_push_or_merge(command),
-    which uses a regex to find commit/push/merge *anywhere* in the command.
+    Fix: the branch check asks branch_gated_operations(command), which reads
+    every git invocation in the command and so finds a commit, merge, rebase,
+    pull or push *anywhere* in it.
     """
 
     def test_chained_add_then_commit_blocked_on_main(self, run_hook, make_event, tmp_path):
@@ -1874,23 +2482,29 @@ class TestHasProjectInfrastructurePackageJson:
 
 
 class TestLongCommandVerificationTracking:
-    """The full command (not command[:100]) must be stored so (a) the commit gate's
-    test/lint regex matches a verify token even past char 100, and (b) the PreToolUse
-    dedup distinguishes commands that differ only in their tail."""
+    """The full command (not command[:100]) must be stored so (a) a runner past
+    char 100 is still in the recorded entry, and (b) two commands that differ
+    only in their tail are two entries."""
 
     def _state_path(self, session_id: str) -> Path:
-        session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
-        return Path(f"/tmp/claude-verification-{session_hash}.json")
+        return _verification_state_file(session_id)
 
     def test_full_command_stored_untruncated(self, run_hook, make_event, tmp_state_dir):
         cmd = "cd /repo && echo " + ("x" * 110) + " && cargo test --workspace"
         assert "cargo test" not in cmd[:100]
-        run_hook("git-safety-guard.py",
-                 make_event("Bash", command=cmd, tool_result={"exit_code": 0}))
+        run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
         st = json.loads(self._state_path(tmp_state_dir).read_text())
-        stored = st["verifications"][-1]["command"]
-        assert stored == cmd
-        assert "cargo test" in stored
+        stored = st["verifications"][-1]
+        assert stored["command"] == cmd
+        assert stored["kinds"] == ["test"]
+
+    def test_the_same_command_run_twice_is_two_entries(self, run_hook, make_event, tmp_state_dir):
+        """Each run is judged on its own: the recorder does not fold a repeat
+        of a command into the earlier entry."""
+        for _ in range(2):
+            run_hook("git-safety-guard.py", make_event("Bash", command="pytest -q"))
+        st = json.loads(self._state_path(tmp_state_dir).read_text())
+        assert [v["command"] for v in st["verifications"]] == ["pytest -q", "pytest -q"]
 
     def test_dedup_distinguishes_commands_differing_only_in_tail(self, run_hook, make_event, tmp_state_dir):
         pad = "x" * 90
@@ -2575,8 +3189,15 @@ class TestCodexDigestSyncGate:
         old = os.getcwd()
         os.chdir(str(outer))
         try:
-            run_hook("git-safety-guard.py",
-                     make_event("Bash", command=long_cmd, tool_result={"exit_code": 0}))
+            run_hook("git-safety-guard.py", {
+                **make_event("Bash", command=long_cmd, hook_event_name="PreToolUse"),
+                "tool_use_id": "toolu_long",
+            })
+            run_hook("git-safety-guard.py", {
+                **make_event("Bash", command=long_cmd, hook_event_name="PostToolUse",
+                             tool_response={"stdout": "", "stderr": "", "interrupted": False}),
+                "tool_use_id": "toolu_long",
+            })
             result = run_hook("git-safety-guard.py",
                               make_event("Bash", command=f'cd {outer} && git commit -m "feat: add mod"'))
             assert result.stdout.strip() == "", f"gate false-failed: {result.stdout!r}"
@@ -2585,359 +3206,143 @@ class TestCodexDigestSyncGate:
 
 
 # ---------------------------------------------------------------------------
-# Tests for compound-hygiene warn-mode advisory (Increment 1)
+# Compound commands: the hook has no opinion on the shape, only on the git op
 # ---------------------------------------------------------------------------
 
-class TestCompoundHygieneAdvisory:
-    """Updated for A2 deny posture: multi-statement compounds are BLOCKED, not warned.
+# The only variables the hook subprocess gets in these tests. Everything else in
+# the ambient env is left out, so no operator flag of any name can change the
+# answer: what is asserted is what the hook does with nothing switched on.
+# The two GIT_CONFIG names are conftest.py's `isolated_git_config`: without
+# them the hook's own git calls would read the developer's global config.
+_BARE_ENV_KEYS = (
+    "PATH", "HOME", "TMPDIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+)
 
-    This class previously tested the Increment 1 warn-only advisory
-    (_emit_compound_hygiene_advisory_if_unknown). With the deny posture,
-    all multi-statement compounds are BLOCKED unless they are a blessed
-    VAR=$(allowlisted-single) value-capture. The advisory path is replaced by
-    a hard block with an actionable message.
-    """
 
-    @staticmethod
-    def _known_atom():
-        """Return a simple single-statement atom for use in compound tests.
+def _run_guard_in_bare_env(event: dict, cwd: Path) -> subprocess.CompletedProcess:
+    """Run the real git-safety-guard on *event* from *cwd* with a minimal env."""
+    env = {key: os.environ[key] for key in _BARE_ENV_KEYS if key in os.environ}
+    return subprocess.run(
+        [sys.executable, str(_HOOKS_DIR / "git-safety-guard.py")],
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=str(cwd),
+        env=env,
+    )
 
-        These tests need a command that, when used in a compound (e.g. `cmd && other`),
-        triggers the deny path. Any single atom works — the hook blocks ALL non-blessed
-        multi-statement compounds regardless of allowlist membership.
-        """
-        return "echo checking"
 
-    def test_unknown_atom_compound_now_blocks(self, run_hook, make_event):
-        # A2 deny posture: a known atom chained with an unknown binary → BLOCK.
-        # The old warn-only path emitted permissionDecision:"ask"; the new path
-        # emits a hard block with an actionable message.
-        known = self._known_atom()
-        cmd = f"{known} && zzznotarealbinary --version"
-        result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-        assert result.returncode == 0, f"hook crashed: {result.stderr!r}"
-        assert result.parsed is not None, (
-            f"block did NOT fire (no JSON emitted). stdout={result.stdout!r}"
-        )
-        assert result.parsed.get("decision") == "block", (
-            f"expected block for unknown-atom compound, got {result.parsed!r}"
-        )
-        assert "One command per Bash call" in result.parsed.get("reason", ""), (
-            f"block reason must be actionable: {result.parsed!r}"
-        )
+class TestBareEnvKeepsTheGlobalGitConfigOfTheRun:
+    """The guard asks git for `push.default` and `remote.*.push`. In these
+    tests that question must be answered from the run's own global config file,
+    never from the developer's `~/.gitconfig`."""
 
-    def test_non_gated_compound_always_blocks_regardless_of_allowlist(self, run_hook, make_event):
-        # A2: even an all-allowlisted compound (not a blessed value-capture) is BLOCKED.
-        # The old auto-allow fold (_emit_compound_allow_if_safe) is gone.
-        known = self._known_atom()
-        cmd = f"{known} && {known}"
-        result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-        assert result.returncode == 0, f"hook crashed: {result.stderr!r}"
-        assert result.parsed is not None, (
-            f"block did NOT fire for all-known compound. stdout={result.stdout!r}"
-        )
-        assert result.parsed.get("decision") == "block", (
-            f"expected block for non-blessed compound, got {result.parsed!r}"
-        )
-        assert "One command per Bash call" in result.parsed.get("reason", "")
+    def test_guard_reads_the_global_config_the_test_points_it_at(
+        self, make_event, clone_on_feature, tmp_path
+    ):
+        # Arrange: a global config of this test's own that makes a bare push unreadable.
+        global_config = tmp_path / "gitconfig"
+        global_config.write_text("[push]\n\tdefault = matching\n")
+        # Act
+        with _env_override("GIT_CONFIG_GLOBAL", str(global_config)):
+            reason = _guard_reason("git push", clone_on_feature, make_event)
+        # Assert
+        assert reason == f"{_PUSH_UNREADABLE_RULE}\nUnreadable: push.default=matching"
 
-    def test_single_command_unaffected(self, run_hook, make_event):
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="git status"))
-        assert result.returncode == 0
-        assert result.stdout.strip() == ""
+    def test_guard_allows_the_same_push_under_the_empty_global_config_of_the_run(
+        self, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason("git push", clone_on_feature, make_event)
+        # Assert
+        assert reason == ""
 
-    def test_gated_git_compound_routed_to_branch_verify_not_deny_path(self, run_hook, make_event, tmp_path):
-        # A compound containing a gated git op (commit) goes to the branch/verify path.
-        # The deny path skips it (_has_gated_git_op → True). On a feature branch the
-        # deny block "One command per Bash call" must NOT appear.
+    def test_bare_env_carries_both_git_config_variables(self):
+        assert "GIT_CONFIG_GLOBAL" in _BARE_ENV_KEYS
+        assert "GIT_CONFIG_NOSYSTEM" in _BARE_ENV_KEYS
+
+
+class TestCompoundWithoutDenyPath:
+    """A compound is not blocked for being a compound; a gated git op inside one still is."""
+
+    @pytest.mark.parametrize("command", [
+        "ls; pwd",
+        "echo a && echo b",
+        "ls | wc -l",
+        "for f in *; do echo x; done",
+    ])
+    def test_compound_without_git_op_is_silent(self, command, make_event, tmp_path):
+        # Arrange
+        event = make_event("Bash", command=command)
+        # Act
+        result = _run_guard_in_bare_env(event, tmp_path)
+        # Assert
+        assert result.returncode == 0, f"hook crashed on {command!r}: {result.stderr!r}"
+        assert result.stdout == "", f"hook must say nothing about {command!r}: {result.stdout!r}"
+
+    @pytest.mark.parametrize("command", [
+        "echo x && git add .env",
+        "echo x; git add .env",
+        "echo x | git add .env",
+    ])
+    def test_secret_add_inside_compound_is_blocked(self, command, make_event, tmp_path):
+        # Arrange
+        event = make_event("Bash", command=command)
+        # Act
+        result = _run_guard_in_bare_env(event, tmp_path)
+        # Assert
+        parsed = json.loads(result.stdout)
+        assert parsed["decision"] == "block"
+        assert "secret" in parsed["reason"].lower()
+
+    @pytest.mark.parametrize("template,reason", [
+        ('cd {repo} && git add new_file.py && git commit -m "feat: add x"', "feature branch"),
+        ('git add new_file.py; git commit -m "feat: add x"', "feature branch"),
+        ('echo x | git commit -m "feat: add x"', "feature branch"),
+        # A brace group hides which directory the commit runs in, so the branch
+        # gate refuses it outright instead of guessing.
+        ('{{ git commit -m "feat: add x"; }}', "ambiguous working directory"),
+    ])
+    def test_commit_inside_compound_on_main_is_blocked(
+        self, template, reason, make_event, tmp_path
+    ):
+        # Arrange
         repo = tmp_path / "repo"
         repo.mkdir()
-        _make_repo_on_branch(repo, branch="feature/x")
-        old_cwd = os.getcwd()
-        os.chdir(str(repo))
-        try:
-            cmd = f"cd {repo} && git commit -m 'feat: x' && zzznotarealbinary run"
-            result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-            assert result.returncode == 0
-            # Must NOT emit the deny-path "One command per Bash call" block.
-            assert "One command per Bash call" not in result.stdout, (
-                f"Deny path must not fire on gated-git compound: {result.stdout!r}"
-            )
-        finally:
-            os.chdir(old_cwd)
-
-    def test_redirect_is_not_multi_statement_fails_open(self, run_hook, make_event):
-        # Redirects (> / <) are NOT in _MULTI_SIGNALS; is_multi_statement returns False.
-        # The deny path falls through for redirects — fail-open behavior preserved.
-        cmd = "echo hi > /tmp/zzz_test_out.txt"
-        result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-        assert result.returncode == 0
-        # A redirect is NOT flagged as multi-statement; deny path falls through.
-        if result.parsed is not None:
-            assert "One command per Bash call" not in result.parsed.get("reason", ""), (
-                f"Deny path must not fire on redirect: {result.parsed!r}"
-            )
-
-    def test_deny_path_never_crashes_on_garbage(self, run_hook, make_event):
-        # Self-guard: _deny_compound_unless_blessed catches all exceptions → False.
-        # Garbage that is multi-statement may block; garbage that triggers an exception
-        # falls through. Either way the hook must not crash (returncode == 0).
-        for cmd in ["$(", "`", ";;;", "&& ||", "echo a && ", "()", "><"]:
-            result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-            assert result.returncode == 0, f"crashed on {cmd!r}: {result.stderr!r}"
-
-
-# ---------------------------------------------------------------------------
-# Tests for _deny_compound_unless_blessed (A2: deny posture for compounds)
-# ---------------------------------------------------------------------------
-
-class TestDenyCompoundUnlessBlessed:
-    """Tests for _deny_compound_unless_blessed — the new §4 deny path.
-
-    Phase 1 (dormant): tests invoke the function directly via _load_hook_module()
-    so they validate the function's logic before it is wired into main().
-    Phase 2 integration tests (run_hook) become meaningful after the §4 wiring.
-    """
-
-    def _fn(self):
-        """Return the _deny_compound_unless_blessed function."""
-        return _load_hook_module()._deny_compound_unless_blessed
-
-    # --- Non-git multi-statement → block emitted ---
-
-    def test_pipe_is_blocked(self, run_hook, make_event):
-        """ls | wc -l is multi-statement and non-git → block after wiring."""
-        fn = self._fn()
-        # Non-vacuous: assert the function returns True (decision emitted) for a pipe.
-        # We capture stdout to check it emits a block.
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("ls | wc -l")
-        assert result is True
-        output_text = buf.getvalue()
-        parsed = json.loads(output_text)
+        _make_repo_on_branch(repo, branch="main")
+        (repo / "new_file.py").write_text("x = 1\n")
+        event = make_event("Bash", command=template.format(repo=repo))
+        # Act
+        result = _run_guard_in_bare_env(event, repo)
+        # Assert
+        parsed = json.loads(result.stdout)
         assert parsed["decision"] == "block"
-        assert "One command per Bash call" in parsed["reason"]
+        assert reason in parsed["reason"].lower()
 
-    def test_and_and_is_blocked(self, run_hook, make_event):
-        """a && b is multi-statement and non-git → block."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("a && b")
-        assert result is True
-        parsed = json.loads(buf.getvalue())
-        assert parsed["decision"] == "block"
-        assert "One command per Bash call" in parsed["reason"]
-
-    def test_for_loop_is_blocked(self, run_hook, make_event):
-        """for f in *; do x; done is multi-statement and non-git → block."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("for f in *; do x; done")
-        assert result is True
-        parsed = json.loads(buf.getvalue())
-        assert parsed["decision"] == "block"
-        assert "One command per Bash call" in parsed["reason"]
-
-    # --- Blessed value-capture → falls through to prompt (no block, no auto-allow) ---
-
-    def test_blessed_capture_falls_through(self, run_hook, make_event):
-        """REPO=$(git rev-parse --show-toplevel) — blessed shape → no decision emitted (prompt)."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("REPO=$(git rev-parse --show-toplevel)")
-        # Returns False (no decision emitted) — falls through to CC prompt
-        assert result is False, "Blessed value-capture must fall through (return False, no auto-allow)"
-        output_text = buf.getvalue().strip()
-        assert output_text == "", f"No output expected for blessed fall-through, got: {output_text!r}"
-
-    # --- Blessed but inner NOT allowlisted → NEITHER block NOR allow ---
-
-    def test_blessed_unlisted_inner_falls_through(self):
-        """X=$(some-unlisted-tool) — blessed shape but inner not allowlisted → no decision."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("X=$(zzznotarealtool123)")
-        # Returns False (no decision emitted)
-        assert result is False, "Blessed but unlisted inner must fall through (return False)"
-        # Non-vacuous: assert BOTH no block AND no allow in output
-        output_text = buf.getvalue().strip()
-        assert output_text == "", f"No output expected for fall-through, got: {output_text!r}"
-
-    # --- Blessed captures of any kind → fall through to prompt ---
-
-    def test_bash_capture_falls_through(self):
-        """X=$(bash --version) — blessed shape (no compound inner) → falls through to prompt."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("X=$(bash --version)")
-        # Returns False (no decision emitted) — falls through to CC prompt
-        assert result is False, "Blessed value-capture must fall through (return False)"
-        output_text = buf.getvalue().strip()
-        assert output_text == "", f"No output expected for fall-through, got: {output_text!r}"
-
-    # --- Single command → no output ---
-
-    def test_single_git_status_falls_through(self):
-        """git status is NOT multi-statement → function returns False immediately."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("git status")
-        assert result is False
-        assert buf.getvalue().strip() == ""
-
-    def test_single_wc_falls_through(self):
-        """wc -l file is NOT multi-statement → function returns False immediately."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("wc -l file")
-        assert result is False
-        assert buf.getvalue().strip() == ""
-
-    # --- Gated-git compound → deny path does NOT fire ---
-
-    def test_gated_git_compound_skipped(self):
-        """cd /repo && git commit -m 'feat: x' → _has_gated_git_op True → returns False."""
-        fn = self._fn()
-        import io
-        import contextlib
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = fn("cd /repo && git commit -m 'feat: x'")
-        assert result is False, "Gated-git compound must return False (deny path does not fire)"
-        output_text = buf.getvalue().strip()
-        # Non-vacuous: confirm NO "One command per Bash call" block from the deny path
-        assert "One command per Bash call" not in output_text
-
-    # --- Exception safety ---
-
-    def test_never_raises_on_garbage(self):
-        """Self-guard: any exception returns False (fall through, never block-closed)."""
-        fn = self._fn()
-        for cmd in ["", "$(", "`", ";;;", "&& ||"]:
-            result = fn(cmd)
-            assert isinstance(result, bool), f"Expected bool for {cmd!r}, got {type(result)}"
-
-    # --- Integration tests via run_hook (pass after §4 wiring) ---
-
-    def test_pipe_blocked_via_hook(self, run_hook, make_event):
-        """Integration: ls | wc -l → hook emits block after §4 is wired."""
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="ls | wc -l"))
-        assert result.returncode == 0
-        assert result.parsed is not None, f"Expected block JSON, got: {result.stdout!r}"
-        assert result.parsed.get("decision") == "block"
-        assert "One command per Bash call" in result.parsed.get("reason", "")
-
-    def test_and_and_blocked_via_hook(self, run_hook, make_event):
-        """Integration: a && b → hook emits block after §4 is wired."""
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="a && b"))
-        assert result.returncode == 0
-        assert result.parsed is not None, f"Expected block JSON, got: {result.stdout!r}"
-        assert result.parsed.get("decision") == "block"
-        assert "One command per Bash call" in result.parsed.get("reason", "")
-
-    def test_for_loop_blocked_via_hook(self, run_hook, make_event):
-        """Integration: for f in *; do x; done → hook emits block after §4 is wired."""
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="for f in *; do x; done"))
-        assert result.returncode == 0
-        assert result.parsed is not None, f"Expected block JSON, got: {result.stdout!r}"
-        assert result.parsed.get("decision") == "block"
-        assert "One command per Bash call" in result.parsed.get("reason", "")
-
-    def test_blessed_capture_falls_through_via_hook(self, run_hook, make_event):
-        """Integration: REPO=$(git rev-parse --show-toplevel) → no decision (falls through to prompt)."""
-        result = run_hook(
-            "git-safety-guard.py",
-            make_event("Bash", command="REPO=$(git rev-parse --show-toplevel)"),
-        )
-        assert result.returncode == 0
-        # No block, no auto-allow — silent fall-through to CC permission prompt
-        assert result.stdout.strip() == "", (
-            f"Blessed value-capture must produce no output (prompt, not auto-allow), "
-            f"got: {result.stdout!r}"
-        )
-
-    def test_unlisted_blessed_capture_no_block_no_allow_via_hook(self, run_hook, make_event):
-        """Integration: X=$(zzznotarealtool) → neither block nor allow after §4 is wired."""
-        result = run_hook(
-            "git-safety-guard.py",
-            make_event("Bash", command="X=$(zzznotarealtool123456)"),
-        )
-        assert result.returncode == 0
-        # Non-vacuous: assert BOTH absent — no block and no allow decision
-        if result.parsed is not None:
-            assert result.parsed.get("decision") != "block", (
-                f"Fall-through must not produce a block, got: {result.parsed!r}"
-            )
-            hso = result.parsed.get("hookSpecificOutput", {})
-            assert hso.get("permissionDecision") != "allow", (
-                f"Fall-through must not produce an allow, got: {result.parsed!r}"
-            )
-
-    def test_bash_capture_falls_through_via_hook(self, run_hook, make_event):
-        """Integration: X=$(bash --version) → falls through (blessed shape, no compound inner).
-
-        X=$(bash --version) is a blessed value-capture (single-statement inner).
-        The hook produces no output — it falls through to the CC permission prompt.
-        Neither a block nor an auto-allow is emitted.
-        """
-        result = run_hook(
-            "git-safety-guard.py",
-            make_event("Bash", command="X=$(bash --version)"),
-        )
-        assert result.returncode == 0
-        # No block, no auto-allow — falls through to CC prompt
-        assert result.stdout.strip() == "", (
-            f"Blessed value-capture must produce no output (prompt), got: {result.stdout!r}"
-        )
-
-    def test_single_command_no_output_via_hook(self, run_hook, make_event):
-        """Integration: git status → no output (single command, not multi-statement)."""
-        result = run_hook("git-safety-guard.py", make_event("Bash", command="git status"))
-        assert result.returncode == 0
-        assert result.stdout.strip() == ""
-
-    def test_gated_git_compound_no_deny_path_block_via_hook(self, run_hook, make_event, tmp_path):
-        """Integration: cd /repo && git commit → deny path does NOT fire; no 'One command per Bash call'."""
-        # Use a feature-branch repo so the branch guard does not block
+    def test_safe_add_inside_compound_on_feature_branch_is_silent(self, make_event, tmp_path):
+        # Arrange
         repo = tmp_path / "repo"
         repo.mkdir()
-        _make_repo_on_branch(repo, branch="feature/test-deny-path")
-        old_cwd = os.getcwd()
-        os.chdir(str(repo))
-        try:
-            cmd = f"cd {repo} && git commit -m 'feat: x'"
-            result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-            assert result.returncode == 0
-            # The deny path must NOT emit the "One command per Bash call" block
-            assert "One command per Bash call" not in result.stdout, (
-                f"Deny path fired on gated-git compound: {result.stdout!r}"
-            )
-        finally:
-            os.chdir(old_cwd)
+        _make_repo_on_branch(repo, branch="feature-x")
+        (repo / "safe.py").write_text("x = 1\n")
+        event = make_event("Bash", command=f"cd {repo} && git add safe.py && echo done")
+        # Act
+        result = _run_guard_in_bare_env(event, repo)
+        # Assert
+        assert result.returncode == 0, f"hook crashed: {result.stderr!r}"
+        assert result.stdout == "", f"a safe add must not be blocked: {result.stdout!r}"
+
+    @pytest.mark.parametrize("command", ["$(", "`", ";;;", "&& ||", "echo a && ", "()", "><"])
+    def test_malformed_compound_does_not_crash_the_hook(self, command, make_event, tmp_path):
+        # Arrange
+        event = make_event("Bash", command=command)
+        # Act
+        result = _run_guard_in_bare_env(event, tmp_path)
+        # Assert
+        assert result.returncode == 0, f"crashed on {command!r}: {result.stderr!r}"
+        assert "HOOK CRASH" not in result.stdout
 
 
 @contextlib.contextmanager
@@ -2961,168 +3366,6 @@ def _env_override(key: str, value: str | None):
             os.environ.pop(key, None)
         else:
             os.environ[key] = old
-
-
-class TestCompoundAllowOverride:
-    """GIT_SAFETY_ALLOW_COMPOUND disables the compound block UNCONDITIONALLY.
-
-    Every multi-statement compound falls through to CC's normal permission
-    handling when the flag is set — including a command that references a literal
-    "git" token anywhere (e.g. inside a quoted free-text argument, or a plain
-    `git status ... | head`). The git-op guards (secret/branch/verify/format) that
-    run earlier in main() are untouched and still gate add/commit/push/merge
-    regardless of this flag.
-    """
-
-    def _fn(self):
-        return _load_hook_module()._deny_compound_unless_blessed
-
-    def test_flag_set_lets_nongit_compound_fall_through(self):
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()("ls | head")
-        assert result is False, "non-git compound must fall through when flag set"
-        assert buf.getvalue().strip() == "", (
-            f"no output expected when override active, got: {buf.getvalue()!r}"
-        )
-
-    def test_flag_set_nongit_compound_falls_through_subprocess(self, run_hook, make_event):
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            result = run_hook("git-safety-guard.py", make_event("Bash", command="ls | head"))
-        assert result.returncode == 0, f"hook must exit 0, got {result.returncode}; stderr={result.stderr!r}"
-        assert result.stdout.strip() == "", f"fall-through must emit no output, got: {result.stdout!r}"
-        assert result.parsed is None, (
-            f"non-git compound must fall through in subprocess with flag set, "
-            f"got block: {result.stdout!r}"
-        )
-
-    def test_flag_set_codex_exec_quoted_git_mention_falls_through(self):
-        """REGRESSION: a `codex exec` prompt with a quoted 'git' mention must not
-        re-block when the override is set. This is the exact shape that defeated
-        the operator's opt-out: a git token inside a quoted free-text argument."""
-        cmd = (
-            'codex exec -C /some/path "Review the plan; check git history; '
-            'Focus on: 1. correctness (handles X)"'
-        )
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()(cmd)
-        assert result is False, "quoted git mention must not re-trigger the deny path"
-        assert buf.getvalue().strip() == "", (
-            f"no block output expected when override active, got: {buf.getvalue()!r}"
-        )
-
-    def test_flag_set_git_status_pipe_falls_through(self):
-        """REGRESSION: `git status --short --branch | head -5` with the override set
-        must fall through — the exact command shape that failed for the operator
-        (a real git token plus a non-gated pipe)."""
-        cmd = "git status --short --branch | head -5"
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()(cmd)
-        assert result is False, (
-            "git-mentioning non-gated compound must fall through when override is set"
-        )
-        assert buf.getvalue().strip() == "", (
-            f"no block output expected when override active, got: {buf.getvalue()!r}"
-        )
-
-    def test_flag_set_git_status_pipe_falls_through_subprocess(self, run_hook, make_event):
-        """Integration: same as above, via the real subprocess hook invocation."""
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            result = run_hook(
-                "git-safety-guard.py",
-                make_event("Bash", command="git status --short --branch | head -5"),
-            )
-        assert result.returncode == 0, f"hook must exit 0, got {result.returncode}; stderr={result.stderr!r}"
-        assert result.stdout.strip() == "", f"fall-through must emit no output, got: {result.stdout!r}"
-        assert result.parsed is None, (
-            f"git-mentioning compound must fall through in subprocess with flag set, "
-            f"got block: {result.stdout!r}"
-        )
-
-    @pytest.mark.parametrize("cmd", [
-        "git -C /repo add .env && echo done",
-        "GIT -C /repo add .env && echo done",
-    ])
-    def test_parsermiss_git_compound_falls_through_when_flag_set(self, cmd):
-        """FLIPPED: the override is now unconditional — a git token (even one the
-        gated-op regex misses, e.g. `git -C /repo add`) no longer re-triggers the
-        deny path. Real protection for this parser-miss shape is a documented,
-        accepted gap (see COMPOUND_ALLOW_OVERRIDE_ENV docstring), not this hook."""
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()(cmd)
-        assert result is False, f"override is unconditional; must fall through: {cmd!r}"
-        assert buf.getvalue().strip() == "", (
-            f"no block output expected when override active, got: {buf.getvalue()!r}"
-        )
-
-    @pytest.mark.parametrize("flag", ["1", None])
-    def test_gated_git_op_compound_is_flag_independent(
-        self, run_hook, make_event, tmp_path, flag
-    ):
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        _make_repo_on_branch(repo, branch="feature-x")
-        (repo / "safe.py").write_text("x = 1\n")
-        cmd = f'cd {repo} && git add safe.py && echo done'
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", flag):
-            result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-        assert result.returncode == 0, f"hook must exit 0, got {result.returncode}; stderr={result.stderr!r}"
-        assert result.parsed is None, (
-            f"safe gated-git-op compound on a feature branch must fall through "
-            f"(no hook block) regardless of flag ({flag!r}), got block: {result.stdout!r}"
-        )
-
-    def test_flag_unset_still_blocks_nongit_compound(self):
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", None):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()("ls | head")
-        assert result is True, "flag unset must still block compounds"
-        parsed = json.loads(buf.getvalue())
-        assert parsed["decision"] == "block"
-        assert "One command per Bash call" in parsed["reason"]
-
-    def test_git_op_compound_still_gated_when_flag_set(self, run_hook, make_event, tmp_path):
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        _make_repo_on_branch(repo, branch="main")
-        (repo / "new_file.py").write_text("x = 1\n")
-        old_cwd = os.getcwd()
-        os.chdir(str(repo))
-        try:
-            cmd = f'cd {repo} && git add new_file.py && git commit -m "feat: add x"'
-            with _env_override("GIT_SAFETY_ALLOW_COMPOUND", "1"):
-                result = run_hook("git-safety-guard.py", make_event("Bash", command=cmd))
-            assert result.parsed is not None, (
-                f"expected BLOCK for git-op compound on main, got: {result.stdout!r}"
-            )
-            assert result.parsed["decision"] == "block"
-            assert "feature branch" in result.parsed["reason"].lower(), (
-                f"git-op compound must route to branch guard, got: {result.parsed['reason']!r}"
-            )
-        finally:
-            os.chdir(old_cwd)
-
-    @pytest.mark.parametrize("value,blocks", [
-        ("1", False), ("true", False), ("yes", False), ("on", False),
-        ("TRUE", False), (" 1 ", False),
-        ("0", True), ("no", True), ("off", True), ("", True),
-    ])
-    def test_flag_value_parsing_nongit(self, value, blocks):
-        buf = io.StringIO()
-        with _env_override("GIT_SAFETY_ALLOW_COMPOUND", value):
-            with contextlib.redirect_stdout(buf):
-                result = self._fn()("ls | head")
-        assert result is blocks, (
-            f"value {value!r}: expected block={blocks}, got {result}"
-        )
 
 
 class TestNvmBootstrapGuard:
@@ -3337,6 +3580,33 @@ class TestGitGlobalOptionsReachGates:
             run_hook, make_event, repo, f'git -C {repo} push origin main'
         )
 
+    # --- `--attr-source <tree-ish>`: the value is not the subcommand ---
+
+    @pytest.mark.parametrize("command,rule", [
+        ('git --attr-source HEAD commit -m "fix: x"', "Create a feature branch first"),
+        ("git --attr-source HEAD push origin main", "Create a feature branch first"),
+        ("git --attr-source HEAD add -A", "adds ALL files"),
+        ('git --attr-source=HEAD commit -m "fix: x"', "Create a feature branch first"),
+    ])
+    def test_attr_source_value_does_not_hide_the_subcommand(
+        self, command, rule, make_event, clone_on_main
+    ):
+        # Act
+        with_option = _guard_reason(command, clone_on_main, make_event)
+        without_option = _guard_reason(
+            command.replace(" --attr-source HEAD", "").replace(" --attr-source=HEAD", ""),
+            clone_on_main, make_event,
+        )
+        # Assert
+        assert rule in with_option, f"{command!r} reached no gate: {with_option!r}"
+        assert with_option == without_option
+
+    def test_attr_source_in_front_of_a_read_only_command_is_silent(self, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason("git --attr-source HEAD log -1", clone_on_main, make_event)
+        # Assert
+        assert reason == ""
+
     # --- Over-blocking guard: read-only -C commands stay allowed (TRK-048) ---
 
     @pytest.mark.parametrize("subcommand", ["log --oneline", "status", "diff"])
@@ -3446,8 +3716,7 @@ class TestHeadAnchoredMentionsAllowed:
     ])
     def test_mention_is_silently_allowed(self, command, run_hook, make_event):
         result = run_hook("git-safety-guard.py", make_event("Bash", command=command))
-        # A mention must not produce a git-safety block. (A non-git compound may
-        # hit compound hygiene, but none of these are multi-statement.)
+        # A mention must not produce a git-safety block.
         if result.parsed is not None and result.parsed.get("decision") == "block":
             reason = result.parsed["reason"].lower()
             assert "feature branch" not in reason
@@ -3457,39 +3726,17 @@ class TestHeadAnchoredMentionsAllowed:
 
 
 class TestMakeCheckSatisfiesChecklist:
-    """Defect 1 (TRK-176): `make check` IS recorded by VERIFICATION_PATTERNS,
-    but the checklist's has_tests/has_lint regexes never matched the literal
-    string 'make check' (it contains neither 'test' nor a lint token), so a repo
-    whose canonical verification is `make check` was falsely blocked. The fix adds
-    `make` as a SUBSTRING token (like the existing pytest/ruff tokens) and excludes
-    commit/push from being recorded, so a commit's own message cannot self-satisfy
-    its checklist."""
+    """Defect 1 (TRK-176): a repo whose verification is a `make` target.
 
-    def test_make_check_satisfies_checklist(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """(a) A genuine recorded `make check` run satisfies BOTH has_tests and
-        has_lint -> the commit is silently ALLOWED."""
-        session_hash = hashlib.sha256(tmp_state_dir.encode()).hexdigest()[:12]
-        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
-        now = time.time()
-        state_file.write_text(json.dumps({
-            "verifications": [
-                {"command": "make check", "time": now, "exit_code": None},
-            ],
-            "last_updated": now,
-        }))
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.returncode == 0, f"hook must exit 0; stderr={result.stderr!r}"
-            assert result.stdout.strip() == "", (
-                "make check should satisfy BOTH has_tests and has_lint -> silent allow; "
-                f"got: {result.stdout!r}"
-            )
-        finally:
-            os.chdir(old_cwd)
+    The guard classifies the recorded command itself: `make check` counts as
+    both a test run and a lint run, `make test` as a test run only, `make lint`
+    as a lint run only. A commit or push is never recorded as a run, so a
+    commit's own message cannot satisfy its checklist. That `make check` alone
+    allows the commit is covered by
+    TestCommitGateNeedsPassingRuns.test_make_check_alone_allows.
+
+    The `gate` fixture these tests take is defined further down this module.
+    """
 
     def test_commit_message_make_check_does_not_self_satisfy(self, run_hook, make_event, tmp_state_dir, tmp_path):
         """(d) SCOPE-REGRESSION GUARD (GREEN before AND after the fix, like (c)):
@@ -3517,52 +3764,31 @@ class TestMakeCheckSatisfiesChecklist:
         finally:
             os.chdir(old_cwd)
 
-    def test_make_test_alone_still_blocks_on_missing_lint(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """`make test` satisfies has_tests but NOT has_lint -> commit still BLOCKS
-        on missing lint. Pins the asymmetric make-token behavior so a regex
-        regression that collapsed (?:check|test) or widened make\\s+test to satisfy
-        lint would be caught."""
-        session_hash = hashlib.sha256(tmp_state_dir.encode()).hexdigest()[:12]
-        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
-        now = time.time()
-        state_file.write_text(json.dumps({
-            "verifications": [{"command": "make test", "time": now, "exit_code": None}],
-            "last_updated": now,
-        }))
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.parsed is not None, f"expected block JSON, got: {result.stdout!r}"
-            assert result.parsed["decision"] == "block"
-            # blocks specifically on lint (tests are satisfied by `make test`)
-            assert "lint" in result.parsed["reason"].lower()
-        finally:
-            os.chdir(old_cwd)
+    def test_make_test_alone_still_blocks_on_missing_lint(self, gate):
+        """A passed `make test`, recorded by the guard itself, is a test run and
+        not a lint run: the commit still blocks, on lint only."""
+        # Arrange
+        run_id = gate.ok("make test")
+        # Act
+        reason = gate.commit()
+        # Assert
+        (entry,) = gate.entries()
+        assert entry["tool_use_id"] == run_id
+        assert entry["kinds"] == ["test"]
+        _assert_checklist_missing(reason, tests=False, lint=True)
 
-    def test_make_lint_alone_still_blocks_on_missing_tests(self, run_hook, make_event, tmp_state_dir, tmp_path):
-        """`make lint` satisfies has_lint but NOT has_tests -> commit still BLOCKS
-        on missing tests."""
-        session_hash = hashlib.sha256(tmp_state_dir.encode()).hexdigest()[:12]
-        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
-        now = time.time()
-        state_file.write_text(json.dumps({
-            "verifications": [{"command": "make lint", "time": now, "exit_code": None}],
-            "last_updated": now,
-        }))
-        _init_feature_repo(tmp_path)
-        old_cwd = os.getcwd()
-        os.chdir(tmp_path)
-        try:
-            event = make_event("Bash", command='git commit -m "feat: add feature"')
-            result = run_hook("git-safety-guard.py", event)
-            assert result.parsed is not None, f"expected block JSON, got: {result.stdout!r}"
-            assert result.parsed["decision"] == "block"
-            assert "test" in result.parsed["reason"].lower()
-        finally:
-            os.chdir(old_cwd)
+    def test_make_lint_alone_still_blocks_on_missing_tests(self, gate):
+        """A passed `make lint`, recorded by the guard itself, is a lint run and
+        not a test run: the commit still blocks, on tests only."""
+        # Arrange
+        run_id = gate.ok("make lint")
+        # Act
+        reason = gate.commit()
+        # Assert
+        (entry,) = gate.entries()
+        assert entry["tool_use_id"] == run_id
+        assert entry["kinds"] == ["lint"]
+        _assert_checklist_missing(reason, tests=True, lint=False)
 
 
 class TestRecencyWindowNotEvictedByChurn:
@@ -3581,12 +3807,19 @@ class TestRecencyWindowNotEvictedByChurn:
         try:
             # 1) record a real pytest pass through the hook's OWN write path
             #    (seeding state directly would not exercise the write-time cap).
-            run_hook("git-safety-guard.py", make_event("Bash", command="pytest tests/"))
-            # 2) 25 DISTINCT lint runs -- distinct so the 5s already_tracked dedup
-            #    does not collapse them; identical commands would record only once.
+            clean_response = {"stdout": "", "stderr": "", "interrupted": False}
+
+            def passing_run(command: str, tool_use_id: str) -> None:
+                for event_name, extra in (("PreToolUse", {}), ("PostToolUse", {"tool_response": clean_response})):
+                    run_hook("git-safety-guard.py", {
+                        **make_event("Bash", command=command, hook_event_name=event_name, **extra),
+                        "tool_use_id": tool_use_id,
+                    })
+
+            passing_run("pytest tests/", "toolu_tests")
+            # 2) 25 lint runs, each an entry of its own.
             for i in range(25):
-                run_hook("git-safety-guard.py",
-                         make_event("Bash", command=f"ruff check mod{i}.py"))
+                passing_run(f"ruff check mod{i}.py", f"toolu_lint_{i}")
             # 3) commit: pytest is now >20 entries back. Old [-20:] cap evicted it
             #    (only ruff remains -> has_tests False -> BLOCK). Window prune keeps
             #    all 26 in-window entries -> pytest survives -> ALLOW.
@@ -3628,13 +3861,9 @@ class TestRecencyWindowNotEvictedByChurn:
         window) as the ONLY entry -> commit still BLOCKS. Pins the age boundary /
         the < RECENCY_WINDOW_SECONDS comparator against a constant or comparator
         mutation."""
-        session_hash = hashlib.sha256(tmp_state_dir.encode()).hexdigest()[:12]
-        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
-        now = time.time()
-        state_file.write_text(json.dumps({
-            "verifications": [{"command": "make check", "time": now - 1801, "exit_code": None}],
-            "last_updated": now,
-        }))
+        _write_verification_state(
+            tmp_state_dir, [_verification_entry("make check", ["lint", "test"], age_seconds=1801)],
+        )
         _init_feature_repo(tmp_path)
         old_cwd = os.getcwd()
         os.chdir(tmp_path)
@@ -3646,3 +3875,2470 @@ class TestRecencyWindowNotEvictedByChurn:
             assert "NOT run" in result.parsed["reason"] or "MUST run" in result.parsed["reason"]
         finally:
             os.chdir(old_cwd)
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 15: pull/rebase on main, a checkout chained in front of a gated
+# operation, and a push whose destination is main
+# ---------------------------------------------------------------------------
+
+_ON_MAIN_RULE = "Create a feature branch first"
+_AMBIGUOUS_DIR_RULE = "Ambiguous working directory"
+_PULL_ON_MAIN_RULE = "`git pull` on main is blocked"
+_REBASE_ON_MAIN_RULE = "`git rebase` on main is blocked"
+_CHAINED_CHECKOUT_RULE = "This command switches to main (or to a branch the guard cannot read)"
+_PUSH_TO_MAIN_RULE = "Direct push to main/master is not allowed from any branch. Open a PR."
+_PUSH_UNREADABLE_RULE = (
+    "Cannot confirm this push does not target main/master. Name the remote and "
+    "branch literally, for example `git push -u origin HEAD`."
+)
+_BRANCH_AND_PUSH_RULES = (
+    _ON_MAIN_RULE, _AMBIGUOUS_DIR_RULE, _PULL_ON_MAIN_RULE, _REBASE_ON_MAIN_RULE,
+    _CHAINED_CHECKOUT_RULE, _PUSH_TO_MAIN_RULE, _PUSH_UNREADABLE_RULE,
+)
+
+
+def _make_clone_with_origin(root: Path) -> Path:
+    """Build a bare `origin.git` and a clone on `main` with `main` pushed; return the clone.
+
+    The clone has no build markers, so the verification checklist does not
+    apply and any block the guard prints comes from a staging, branch or push rule.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    origin = root / "origin.git"
+    _git(["init", "--bare", "-b", "main", str(origin)], cwd=root)
+    clone = root / "clone"
+    clone.mkdir()
+    _make_repo_on_branch(clone, branch="main")
+    _git(["remote", "add", "origin", str(origin)], cwd=clone)
+    _git(["push", "-u", "origin", "main"], cwd=clone)
+    return clone
+
+
+def _start_branch(clone: Path, branch: str, upstream: str | None = None) -> None:
+    """Create and check out *branch* in *clone*.
+
+    *upstream* is None (no upstream), "own" (pushed, tracking `origin/<branch>`)
+    or "main" (tracking `origin/main`).
+    """
+    _git(["checkout", "-b", branch], cwd=clone)
+    if upstream == "own":
+        _git(["push", "-u", "origin", branch], cwd=clone)
+    elif upstream == "main":
+        _git(["branch", "--set-upstream-to=origin/main"], cwd=clone)
+
+
+@pytest.fixture(scope="module")
+def clone_on_main(tmp_path_factory):
+    """A clone sitting on `main`, which tracks `origin/main`. Never modified by a test."""
+    return _make_clone_with_origin(tmp_path_factory.mktemp("on-main"))
+
+
+@pytest.fixture(scope="module")
+def clone_on_feature(tmp_path_factory):
+    """A clone sitting on `feature`, which tracks `origin/feature`. Never modified by a test."""
+    clone = _make_clone_with_origin(tmp_path_factory.mktemp("on-feature"))
+    _start_branch(clone, "feature", upstream="own")
+    return clone
+
+
+@pytest.fixture
+def fresh_clone(tmp_path):
+    """A clone on `main` of its own, for a test that changes branches or config."""
+    return _make_clone_with_origin(tmp_path / "fresh")
+
+
+class TestPullOnMain:
+    @pytest.mark.parametrize("command", ["git pull", "git pull --rebase", "git pull origin main"])
+    def test_plain_pull_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_PULL_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git pull --ff-only origin main",
+        "git pull --ff-only",
+        "git fetch origin main:main",
+    ])
+    def test_fast_forward_update_on_main_is_silent(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", ["git pull", "git pull --rebase", "git fetch origin main:main"])
+    def test_pull_on_a_feature_branch_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_ff_only_followed_by_rebase_flag_is_not_a_fast_forward(self, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason("git pull --ff-only --rebase", clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_PULL_ON_MAIN_RULE), reason
+
+
+class TestRebaseOnMain:
+    @pytest.mark.parametrize("command", [
+        "git rebase origin/main",
+        "git rebase -i HEAD~2",
+        "git status && git rebase feature",
+        "git rebase --continue",
+    ])
+    def test_rebase_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_REBASE_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git rebase main",
+        "git rebase origin/main",
+        # The word is inside the commit message: this is a commit, not a rebase.
+        'git commit -m "docs: explain rebase"',
+    ])
+    def test_rebase_on_a_feature_branch_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestCheckoutChainedInFrontOfAGatedOperation:
+    """The branch is read before the command runs, so a checkout inside it must be counted."""
+
+    @pytest.mark.parametrize("command", [
+        "git checkout main && git merge feature",
+        'git switch main && git commit -m "fix: x"',
+        "git checkout main && git rebase feature",
+        "git checkout main && git pull",
+        "git checkout -B main origin/main && git push",
+        "git checkout main\ngit merge feature",
+        "git switch -C main origin/main && git push origin feature",
+        "git checkout master && git merge feature",
+        # `git checkout main --` is still a switch: nothing follows the `--`.
+        "git checkout main -- && git merge feature",
+        "git checkout --track origin/main && git merge feature",
+        # An unreadable target may be main.
+        "git checkout - && git merge feature",
+        'git checkout "$BASE" && git pull',
+        "git checkout @{-1} && git merge feature",
+        "git checkout `cat base.txt` && git merge feature",
+    ])
+    def test_switch_to_main_then_gated_operation_is_blocked(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_CHAINED_CHECKOUT_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git checkout main",
+        "git switch main",
+        "git checkout main && git pull --ff-only",
+        "git fetch origin main:main && git checkout main && git branch -d feature",
+        # A new branch started from main: the target is feature2.
+        'git checkout -b feature2 main && git commit -m "fix: x"',
+        'git switch -c feature2 main && git commit -m "fix: x"',
+        # A file restore, not a switch.
+        'git checkout main -- README.md && git commit -m "fix: x" README.md',
+        "git checkout --detach main",
+        'git checkout feature && git commit -m "fix: x"',
+        # An unreadable target with nothing gated after it.
+        'git checkout "$BASE"',
+        "git checkout -",
+        'git checkout "$BASE" && git pull --ff-only',
+        # skills/release/SKILL.md:132-134, exactly as written.
+        'git fetch origin "$BASE":"$BASE"   # fast-forward LOCAL base to the merged origin/base via a FETCH\n'
+        'git checkout "$BASE"\n'
+        'git branch -d "$FEATURE"           # only if the local feature branch still exists',
+        # skills/release/pointer-amend-recipe.md step 2.
+        "git -C skills/coding-team checkout main\ngit -C skills/coding-team pull --ff-only",
+    ])
+    def test_switch_without_a_gated_operation_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestPushWithAnExplicitRefspec:
+    @pytest.mark.parametrize("command", [
+        "git push origin HEAD:main",
+        "git push origin feature:refs/heads/main",
+        "git push origin HEAD:heads/main",
+        "git push origin +main",
+        "git push origin main",
+        "git push origin :main",
+        "git push origin --delete main",
+        "git push origin -d main",
+        "git push -d origin main",
+        "git push origin feature main",
+        "git push --mirror",
+        "git push --all",
+        "git push --branches origin",
+        "git push -o ci.skip origin HEAD:main",
+        "git push --force-with-lease=main origin main",
+        "git push origin HEAD:master",
+        "git push -fd origin main",
+        "git push origin :main 2>&1",
+        "git push -- origin HEAD:main",
+        "(git push origin HEAD:main)",
+        "git push origin feature\ngit push origin HEAD:main",
+    ])
+    def test_push_to_main_from_a_feature_branch_is_blocked(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git push origin feature",
+        "git push -u origin HEAD",
+        "git push origin --delete old-feature",
+        "git push origin -d old-feature",
+        "git push origin :old-feature",
+        "git push origin :old-feature 2>&1",
+        "git push --force-with-lease origin feature",
+        "git push --force-with-lease=feature origin feature",
+        "git push origin v1.2.3",
+        "git push -o ci.skip origin feature",
+        "git push origin feature:refs/heads/feature",
+        "git push origin HEAD:refs/tags/v1",
+        # A name that merely starts with "main".
+        "git push origin maintenance",
+        "git push origin main-fix:main-fix",
+    ])
+    def test_push_elsewhere_from_a_feature_branch_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_delete_of_another_branch_while_on_main_is_silent(self, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason("git push origin :old-feature 2>&1", clone_on_main, make_event)
+        # Assert
+        assert reason == "", reason
+
+    def test_delete_only_push_does_not_exempt_a_commit_chained_after_it(
+        self, make_event, clone_on_main
+    ):
+        # Arrange
+        command = 'git push origin -d old-feature && git commit -m "fix: x"'
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_ON_MAIN_RULE), reason
+
+    def test_delete_only_push_does_not_exempt_a_second_push(self, make_event, clone_on_main):
+        # Arrange
+        command = "git push origin -d old-feature && git push origin feature"
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_ON_MAIN_RULE), reason
+
+
+class TestPushWithNoRefspec:
+    @pytest.mark.parametrize("command", ["git push", "git push origin", "git push -u"])
+    def test_branch_tracking_origin_main_is_blocked(self, command, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-a", upstream="main")
+        # Act
+        reason = _guard_reason(command, fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    def test_branch_tracking_origin_main_with_push_default_upstream_is_blocked(
+        self, make_event, fresh_clone
+    ):
+        # Arrange
+        _start_branch(fresh_clone, "feature-a", upstream="main")
+        _git(["config", "push.default", "upstream"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason
+
+    def test_branch_tracking_origin_main_named_with_dash_c_is_blocked(
+        self, make_event, fresh_clone, tmp_path
+    ):
+        """The lookup runs in the repository the command names, not where the hook starts."""
+        # Arrange
+        _start_branch(fresh_clone, "feature-a", upstream="main")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        _make_repo_on_branch(elsewhere, branch="feat/elsewhere")
+        # Act
+        reason = _guard_reason(f"git -C {fresh_clone} push", elsewhere, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason
+
+    @pytest.mark.parametrize("command", ["git push", "git push origin"])
+    def test_branch_tracking_its_own_remote_branch_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_branch_with_no_upstream_is_silent(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-b")
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason == "", reason
+
+    def test_push_default_matching_is_blocked_as_unreadable(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-c", upstream="own")
+        _git(["config", "push.default", "matching"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), reason
+        assert "push.default=matching" in reason
+
+    def test_configured_remote_push_refspec_is_blocked_as_unreadable(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-c", upstream="own")
+        _git(["config", "remote.origin.push", "refs/heads/*:refs/heads/*"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), reason
+        assert "remote.origin.push" in reason
+
+    def test_explicit_refspec_is_not_affected_by_push_default_matching(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-c", upstream="own")
+        _git(["config", "push.default", "matching"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push origin feature-c", fresh_clone, make_event)
+        # Assert
+        assert reason == "", reason
+
+
+class TestPushTheGuardCannotRead:
+    @pytest.mark.parametrize("command", [
+        "git push origin HEAD:refs/for/main",
+        "git push origin 'refs/heads/*:refs/heads/*'",
+        'git push origin "$BRANCH"',
+        "git push origin $(git branch --show-current)",
+        'git push origin "feature',
+        "git push origin --delete=main",
+        "git push --repo=origin feature",
+        "git push --repo origin feature",
+        "git push origin feature:",
+        'git push "$REMOTE" feature',
+        "git push origin `git branch --show-current`",
+        "git push origin --mirror=fetch",
+    ])
+    def test_unreadable_push_is_blocked(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command,unreadable", [
+        # The shell expands the braces to `:main :master` / `main master`.
+        ("git push origin :ma{in,ster}", ":ma{in,ster"),
+        ("git push origin --delete ma{in,ster}", "ma{in,ster"),
+        ("git push origin -d ma{in,ster}", "ma{in,ster"),
+        ("git push origin :ma[i]n", ":ma[i]n"),
+        ("git push origin --delete 'ma?n'", "ma?n"),
+    ])
+    @pytest.mark.parametrize("branch_fixture", ["clone_on_main", "clone_on_feature"])
+    def test_delete_of_a_brace_or_glob_name_is_blocked_everywhere(
+        self, command, unreadable, branch_fixture, make_event, request
+    ):
+        # Arrange: a delete-only push is not a gated operation, so only the
+        # push classifier stands between this command and the remote's main.
+        repo = request.getfixturevalue(branch_fixture)
+        # Act
+        reason = _guard_reason(command, repo, make_event)
+        # Assert
+        assert reason == f"{_PUSH_UNREADABLE_RULE}\nUnreadable: {unreadable}", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command,unreadable", [
+        ("git push origin ma{in,ster}", "ma{in,ster"),
+        ("git push origin HEAD:ma?n", "HEAD:ma?n"),
+        ("git push origin {main,feature}", "{main,feature"),
+    ])
+    def test_push_of_a_brace_or_glob_name_is_blocked(
+        self, command, unreadable, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == f"{_PUSH_UNREADABLE_RULE}\nUnreadable: {unreadable}", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        # A literal dollar in single quotes is a name, not an expansion.
+        "git push origin 'fix-$5-bug'",
+        "git push --signed=if-asked --recurse-submodules=check origin feature",
+        "git push --recurse-submodules check --receive-pack git-receive-pack origin feature",
+    ])
+    def test_readable_push_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestMultiLineBlocksWithAPush:
+    """A second line after `git push` is a separate command, never a refspec."""
+
+    @pytest.mark.parametrize("command", [
+        # phases/ci-fix-protocol.md:70-73
+        'git push\ngh pr checks "$PR_NUM" --watch --fail-fast',
+        # skills/release/SKILL.md:101-104, with a backtick and `*` in the body
+        'git push -u origin HEAD\ngh pr create --title "t" --body "uses `code` and *bold*"',
+    ])
+    def test_skill_block_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestGlobalTargetTheGuardCannotRead:
+    """`git -C "$(pwd)" commit`: the branch gate cannot tell which repository that is."""
+
+    @pytest.mark.parametrize("command", [
+        'git -C "$(pwd)" commit -m "fix: x"',
+        'git -C "${PWD}" merge feature',
+        'git -C "$PWD" rebase feature',
+        'git -C "$PWD" pull',
+        'git --git-dir "$PWD/.git" commit -m "fix: x"',
+        'git --work-tree="$PWD" commit -m "fix: x"',
+        'git -C "`pwd`" merge feature',
+        # The readable commit is judged through the same first target.
+        'git -C "$PWD" status && git commit -m "fix: x"',
+    ])
+    def test_gated_operation_with_a_live_target_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_AMBIGUOUS_DIR_RULE), f"{command!r}: {reason!r}"
+
+    def test_push_with_a_live_target_is_blocked(self, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason('git -C "$PWD" push origin feature', clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_AMBIGUOUS_DIR_RULE), reason
+
+    def test_gated_operation_with_a_live_target_is_blocked_on_a_feature_branch_too(
+        self, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason('git -C "$PWD" commit -m "fix: x"', clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_AMBIGUOUS_DIR_RULE), reason
+
+    @pytest.mark.parametrize("command", [
+        'git -C "$(pwd)" status',
+        'git -C "$PWD" log --oneline -3',
+        'git -C "${PWD}" diff',
+        'git -C "$PWD" add README.md',
+        'git -C "$PWD" pull --ff-only',
+        # A literal dollar in single quotes is a directory name like any other.
+        "git -C '$PWD' status",
+    ])
+    def test_read_only_command_with_a_live_target_is_silent(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        '(git commit -m "feat: x")',
+        "(git merge feature)",
+        "out=$(git push origin main)",
+        "(git rebase feature)",
+        "(git pull)",
+    ])
+    def test_grouped_gated_operation_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert [rule for rule in _BRANCH_AND_PUSH_RULES if rule in reason], (
+            f"{command!r} was not blocked by a branch or push rule: {reason!r}"
+        )
+
+
+class TestAllowedFlowsStayAllowed:
+    @pytest.mark.parametrize("command", [
+        "git checkout main",
+        "git branch -d old-feature",
+        "git branch -D old-feature",
+        "git push",
+        "git push -u origin HEAD",
+        "git push origin -d old-feature",
+        "git fetch origin main:main",
+        "git status",
+        "git log --oneline -5",
+        "git stash",
+        "git merge main",
+        "git merge origin/main",
+    ])
+    def test_everyday_command_on_a_feature_branch_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git pull --ff-only",
+        "git fetch origin main:main",
+        "git branch -d old-feature",
+        "git checkout -b feature-next",
+        "git status",
+        "git log --oneline -5",
+        "git stash",
+        "git push origin -d old-feature",
+    ])
+    def test_everyday_command_on_main_is_silent(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command,rule", [
+        ('git commit -m "fix: x"', _ON_MAIN_RULE),
+        ("git merge feature", _ON_MAIN_RULE),
+        ("git push", _ON_MAIN_RULE),
+        ("git push origin feature", _ON_MAIN_RULE),
+        ("git push -u origin HEAD", _ON_MAIN_RULE),
+    ])
+    def test_commit_merge_and_push_on_main_are_still_blocked(
+        self, command, rule, make_event, clone_on_main
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(rule), f"{command!r}: {reason!r}"
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 15, audit round 1
+# ---------------------------------------------------------------------------
+
+_CHECKLIST_RULE = "PRE-COMPLETION CHECKLIST FAILED"
+
+
+class TestCheckoutWithAnAttachedBranchName:
+    """`-Bmain` is `-B main`: a short option's value may be glued to it."""
+
+    @pytest.mark.parametrize("command", [
+        "git checkout -Bmain && git commit -m 'fix: x'",
+        "git switch -Cmain && git merge feature",
+        "git checkout -qBmain && git commit -m 'fix: x'",
+        "git checkout -Bmain origin/main && git push",
+        "git checkout -qB main && git commit -m 'fix: x'",
+    ])
+    def test_attached_main_then_gated_operation_is_blocked(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_CHAINED_CHECKOUT_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git checkout -qb x main && git commit -m 'fix: x'",
+        "git checkout -bfix main && git commit -m 'fix: x'",
+        "git switch -qcfix main && git commit -m 'fix: x'",
+    ])
+    def test_new_branch_started_from_main_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestDetachCancelledByNoDetach:
+    def test_no_detach_after_detach_is_a_switch(self, make_event, clone_on_feature):
+        # Arrange
+        command = "git checkout --detach --no-detach main && git merge feature"
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_CHAINED_CHECKOUT_RULE), reason
+
+    @pytest.mark.parametrize("command", [
+        "git checkout --detach main && git merge feature",
+        "git checkout --no-detach --detach main && git merge feature",
+        "git switch -qd main && git merge feature",
+    ])
+    def test_detached_checkout_is_not_a_switch_to_main(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestPullFfOnlyWithAMergeStrategy:
+    @pytest.mark.parametrize("command", [
+        "git pull --ff-only -s ours",
+        "git pull --ff-only --strategy=ours",
+        "git pull --ff-only --strategy ours . feature",
+        "git pull --ff-only -X theirs",
+        "git pull --ff-only --strategy-option=theirs",
+    ])
+    def test_strategy_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_PULL_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git pull --ff-only",
+        "git pull --ff-only origin main",
+        "git pull --ff-only --no-rebase",
+        "git pull --ff-only --stat",
+        'git pull --ff-only origin "$BASE"',
+    ])
+    def test_plain_ff_only_on_main_is_silent(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestPushWhoseConfigTheSameCommandSupplies:
+    """A push with no refspec goes where the config says, and this command changes the config."""
+
+    @pytest.mark.parametrize("command", [
+        "git -c remote.origin.push=refs/heads/feature:refs/heads/main push",
+        "git -c push.default=matching push",
+        "git config push.default matching && git push",
+        "git config remote.origin.push HEAD:main && git push",
+        "git branch -u origin/main && git config push.default upstream && git push",
+        "git branch --set-upstream-to=origin/main && git push",
+        "git remote set-url --push origin ../elsewhere.git && git push",
+        "git --config-env=push.default=MODE push",
+    ])
+    def test_no_refspec_push_is_blocked_as_unreadable(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git -c core.pager=cat log",
+        "git config user.name x",
+        # An explicit refspec is judged by the refspec.
+        "git -c x.y=z push -u origin HEAD",
+        "git config user.name x && git push origin feature",
+        "git push",
+        # The config change comes after the push.
+        "git push && git config user.name x",
+    ])
+    def test_config_without_an_implicit_push_after_it_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_explicit_refspec_to_main_with_dash_c_is_still_a_push_to_main(
+        self, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason("git -c x.y=z push origin HEAD:main", clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason
+
+
+class TestImplicitPushDestinationReadExactly:
+    def test_local_branch_named_like_the_tracking_ref_does_not_hide_main(self, make_event, fresh_clone):
+        # Arrange
+        _start_branch(fresh_clone, "feature-a", upstream="main")
+        _git(["config", "push.default", "upstream"], cwd=fresh_clone)
+        _git(["branch", "origin/main"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason
+
+    def test_branch_tracking_local_main_with_push_default_upstream_is_blocked(
+        self, make_event, fresh_clone
+    ):
+        # Arrange
+        _git(["checkout", "-b", "feature-l"], cwd=fresh_clone)
+        _git(["branch", "--set-upstream-to=main"], cwd=fresh_clone)
+        _git(["config", "push.default", "upstream"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason
+
+    def test_branch_tracking_another_local_branch_is_silent(self, make_event, fresh_clone):
+        # Arrange
+        _git(["branch", "base-work"], cwd=fresh_clone)
+        _git(["checkout", "-b", "feature-l"], cwd=fresh_clone)
+        _git(["branch", "--set-upstream-to=base-work"], cwd=fresh_clone)
+        _git(["config", "push.default", "upstream"], cwd=fresh_clone)
+        # Act
+        reason = _guard_reason("git push", fresh_clone, make_event)
+        # Assert
+        assert reason == "", reason
+
+
+_NOT_DELETE_ONLY_PUSHES = [
+    "git push origin HEAD --delete --no-delete",
+    "git push --delete --no-delete origin HEAD",
+    "git push -d --no-delete -u origin HEAD",
+    # `-d` is the value of the option in front of it.
+    "git push origin HEAD -o -d",
+    "git push --push-option -d origin HEAD",
+]
+
+_DELETE_ONLY_PUSHES = [
+    "git push origin --delete old-feature",
+    "git push origin -d old-feature",
+    "git push origin :old-feature",
+    "git push origin :old-feature 2>&1",
+    "git push -fd origin old-feature",
+    "(git push origin :old-feature)",
+]
+
+
+class TestDeleteOnlyPushIsReadByThePushGrammar:
+    @pytest.mark.parametrize("command", _NOT_DELETE_ONLY_PUSHES)
+    def test_push_that_only_looks_like_a_delete_is_blocked_on_main(
+        self, command, make_event, clone_on_main
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", _NOT_DELETE_ONLY_PUSHES)
+    def test_push_that_only_looks_like_a_delete_gets_the_checklist_on_a_feature_branch(
+        self, command, make_event, tmp_path, tmp_state_dir
+    ):
+        # Arrange: a repo with project files and no test or lint run on record.
+        repo = tmp_path / "project"
+        repo.mkdir()
+        _make_repo_on_branch(repo, branch="feature")
+        (repo / "Makefile").touch()
+        # Act
+        reason = _guard_reason(command, repo, make_event)
+        # Assert
+        assert reason.startswith(_CHECKLIST_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", _DELETE_ONLY_PUSHES)
+    def test_real_delete_skips_the_checklist_on_a_feature_branch(
+        self, command, make_event, tmp_path, tmp_state_dir
+    ):
+        # Arrange
+        repo = tmp_path / "project"
+        repo.mkdir()
+        _make_repo_on_branch(repo, branch="feature")
+        (repo / "Makefile").touch()
+        # Act
+        reason = _guard_reason(command, repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", _DELETE_ONLY_PUSHES)
+    def test_real_delete_is_silent_on_main(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git push origin :main",
+        "git push origin --delete main",
+        "git push origin -d main",
+        "git push -fd origin main",
+        "(git push origin :main)",
+    ])
+    @pytest.mark.parametrize("branch_fixture", ["clone_on_main", "clone_on_feature"])
+    def test_delete_of_main_is_blocked_everywhere(self, command, branch_fixture, make_event, request):
+        # Arrange
+        repo = request.getfixturevalue(branch_fixture)
+        # Act
+        reason = _guard_reason(command, repo, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), f"{command!r}: {reason!r}"
+
+
+class TestChainedCheckoutCountsOnlyBeforeAGatedOperation:
+    @pytest.mark.parametrize("command", [
+        "git push -u origin HEAD && git checkout main",
+        'git commit -m "fix: x" && git checkout main',
+        "git pull && git checkout main",
+        "git merge other; git checkout main",
+        'git commit -m "fix: x" && git checkout main && git pull --ff-only',
+        'git commit -m "fix: x" && git checkout main && git push origin -d old-feature',
+    ])
+    def test_switch_after_the_gated_operation_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git checkout main && git merge feature",
+        "git commit -m x && git checkout main && git push",
+        "git merge other; git checkout main; git merge feature",
+        # The switch runs inside a substitution: its place in the order is not known.
+        'git merge other && echo "$(git checkout main)"',
+    ])
+    def test_gated_operation_after_the_switch_is_blocked(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_CHAINED_CHECKOUT_RULE), f"{command!r}: {reason!r}"
+
+
+class TestShellKeywordsDoNotHideGit:
+    @pytest.mark.parametrize("command,rule", [
+        ('if git commit -m "fix: x"; then echo ok; fi', _ON_MAIN_RULE),
+        ("if git merge feature; then echo ok; fi", _ON_MAIN_RULE),
+        ("until git pull; do sleep 1; done", _PULL_ON_MAIN_RULE),
+        ("if git rebase feature; then :; fi", _REBASE_ON_MAIN_RULE),
+        ("while git merge feature; do :; done", _ON_MAIN_RULE),
+        ("if false; then :; elif git merge feature; then :; fi", _ON_MAIN_RULE),
+        ("case x in x) git commit -m 'fix: x';; esac", _AMBIGUOUS_DIR_RULE),
+    ])
+    def test_gated_operation_behind_a_keyword_is_blocked_on_main(
+        self, command, rule, make_event, clone_on_main
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(rule), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command,rule", [
+        ("if git push origin main; then :; fi", _PUSH_TO_MAIN_RULE),
+        ("while git push origin main; do :; done", _PUSH_TO_MAIN_RULE),
+        ("if git checkout main; then git merge feature; fi", _CHAINED_CHECKOUT_RULE),
+        ("git checkout main && if git merge feature; then :; fi", _CHAINED_CHECKOUT_RULE),
+        ("case x in x) git push origin main;; esac", _PUSH_TO_MAIN_RULE),
+    ])
+    def test_push_or_switch_behind_a_keyword_is_blocked_on_a_feature_branch(
+        self, command, rule, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(rule), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command,rule", [
+        ("if git add -A; then :; fi", _BROAD_ADD_RULE),
+        ("if git add .env; then :; fi", _SECRET_FILE_RULE),
+        ("case x in x) git add -A;; esac", _BROAD_ADD_RULE),
+    ])
+    def test_staging_behind_a_keyword_is_gated(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "if git status; then echo ok; fi",
+        "if [ -f x ]; then git add app.py; fi",
+        # A word in argument position, not a keyword.
+        "echo if git push origin main",
+        "echo while git commit -m x",
+        'case "$x" in a) echo hi;; esac',
+    ])
+    def test_harmless_command_with_a_keyword_is_silent_on_main(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestPrefixCommandsDoNotHideGit:
+    def test_rtk_push_to_main_from_a_feature_branch_is_blocked(self, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason("rtk git push origin main", clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason
+
+    @pytest.mark.parametrize("command", [
+        "rtk git commit -m 'fix: x'",
+        "noglob git commit -m 'fix: x'",
+        "nocorrect git commit -m 'fix: x'",
+        "rtk git push",
+    ])
+    def test_prefixed_gated_operation_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("command", ["rtk git status", "rtk git diff", "noglob git log --oneline -3"])
+    def test_prefixed_read_only_command_is_silent_on_main(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestAmbiguousDirectoryMessageNamesWhatItFiresFor:
+    @pytest.mark.parametrize("command", ["(git pull)", "(git rebase feature)", 'git -C "$PWD" pull'])
+    def test_message_names_every_gated_operation(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_AMBIGUOUS_DIR_RULE), reason
+        assert "commit, merge, rebase, pull or push" in reason, reason
+        assert "commit/push/merge in a compound" not in reason, reason
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 15, audit round 2: narrow three rules that blocked harmless commands
+# ---------------------------------------------------------------------------
+
+class TestOnlyDestinationChangingConfigMakesAPushUnreadable:
+    @pytest.mark.parametrize("command", [
+        "git config --get x && git push",
+        'git config user.email a@b.c && git commit -m "fix: x" && git push',
+        "git config --global --get user.name; git push",
+        "git config core.hooksPath .githooks && git push",
+        "git remote -v && git push",
+        "git remote && git push",
+        "git remote get-url origin && git push",
+        "git remote show origin && git push",
+        "git config --list && git push",
+        "git config -l && git push",
+        "git config get push.default && git push",
+        "git config set user.name x && git push",
+        "git config --type bool core.bare false && git push",
+    ])
+    def test_harmless_config_or_remote_before_a_push_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git config push.default matching && git push",
+        "git config remote.origin.push HEAD:main && git push",
+        "git branch -u origin/main && git config push.default upstream && git push",
+        "git branch -u origin/feature && git push",
+        "git remote set-url origin x && git push",
+        "git remote add other ../x.git && git push",
+        'git config "$KEY" v && git push',
+        "git config --file other.cfg user.name x && git push",
+        "git config -e && git push",
+        "git config --unset-all && git push",
+        "git config Branch.feature.merge refs/heads/main && git push",
+        "git config --global url.x.insteadOf y && git push",
+        "git config includeIf.gitdir:x.path p && git push",
+        "git config set push.default matching && git push",
+        "git config unset branch.feature.merge && git push",
+        "git config --unset branch.feature.merge && git push",
+        "git config edit && git push",
+    ])
+    def test_destination_changing_config_before_a_push_is_blocked(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), f"{command!r}: {reason!r}"
+
+
+class TestOnlyDestinationKeysOnThePushItselfMakeItUnreadable:
+    @pytest.mark.parametrize("command", [
+        "git -c core.pager=cat push",
+        "git -c http.extraHeader=x push",
+        "git -c credential.helper= push",
+        'git -c core.sshCommand="ssh -i k" push',
+        'git -c core.sshCommand="ssh -i $KEYFILE" push',
+    ])
+    def test_unrelated_key_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git -c remote.origin.push=refs/heads/feature:refs/heads/main push",
+        "git -c push.default=matching push",
+        "git -c push.default=upstream push",
+        "git -c branch.feature.merge=refs/heads/main -c push.default=upstream push",
+        "git -c core.pager=cat -c push.default=upstream push",
+        "git -c remote.pushDefault=x push",
+        "git -c PUSH.default=matching push",
+        "git --config-env=a.b=X push",
+        "git --config-env a.b=X push",
+        'git -c "$X" push',
+    ])
+    def test_destination_key_or_unreadable_key_is_blocked(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), f"{command!r}: {reason!r}"
+
+
+class TestProxyWrappersRunOnlyTheirFirstWord:
+    @pytest.mark.parametrize("command", ["rtk grep git commit f", "rtk rg -n git merge docs/"])
+    def test_git_as_an_argument_is_silent_on_main(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "noglob echo git push origin main",
+        "rtk echo git add -A",
+        "rtk grep -c git add .",
+        "rtk wc -l git push origin main",
+        "echo rtk git push origin main",
+    ])
+    def test_git_as_an_argument_is_silent_on_a_feature_branch(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "rtk git push origin main",
+        "noglob git push origin main",
+        "nocorrect git push origin main",
+        "rtk proxy git push origin main",
+        "if rtk git push origin main; then :; fi",
+        "sudo rtk git push origin main",
+    ])
+    def test_wrapped_push_to_main_is_blocked(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    def test_wrapped_broad_add_is_blocked(self, make_event, staging_repo):
+        # Act
+        reason = _guard_reason("rtk git add -A", staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, reason
+
+    @pytest.mark.parametrize("command", [
+        "rtk git commit -m 'fix: x'",
+        "rtk git push",
+        # The older wrappers still run a git that follows their own options.
+        "sudo -u bob git commit -m 'fix: x'",
+        "env -i git commit -m 'fix: x'",
+    ])
+    def test_wrapped_gated_operation_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+
+class TestBackgroundOperatorMakesTheOrderUnknown:
+    def test_switch_after_a_backgrounded_commit_is_blocked(self, make_event, clone_on_feature):
+        # Arrange
+        command = "sleep 2 && git commit -m 'fix: x' & git checkout main; wait"
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_CHAINED_CHECKOUT_RULE), reason
+
+    @pytest.mark.parametrize("command", [
+        "git push -u origin HEAD && git checkout main",
+        'git commit -m "fix: x" 2>&1 && git checkout main',
+        'git commit -m "fix: x" &>/dev/null && git checkout main',
+        'git commit -m "a & b" && git checkout main',
+    ])
+    def test_switch_after_a_foreground_operation_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 16: one verification classifier, anchored at the command head
+# ---------------------------------------------------------------------------
+
+_TEST, _LINT, _BOTH, _NEITHER = {"test"}, {"lint"}, {"test", "lint"}, set()
+
+# One row per accepted form of the grammar in `classify`'s docstring.
+_CLASSIFIED_FORMS = [
+    ("pytest -q", _TEST),
+    (".venv/bin/pytest -q", _TEST),
+    ("py.test", _TEST),
+    ("python -m pytest", _TEST),
+    ("python3 -m pytest", _TEST),
+    ("python3 -m pytest -q hooks/tests/test_lib.py", _TEST),
+    ("python3.11 -m pytest", _TEST),
+    (".venv/bin/python -m pytest", _TEST),
+    ("python3 -m unittest discover", _TEST),
+    ("rtk pytest -q", _TEST),
+    ("FOO=1 BAR=2 pytest", _TEST),
+    ("! pytest -q", _TEST),
+    ("env FOO=1 pytest", _TEST),
+    ("env -u FOO pytest", _TEST),
+    ("env -i FOO=1 -- pytest", _TEST),
+    ("/usr/bin/env pytest", _TEST),
+    ("time pytest", _TEST),
+    ("time -p pytest", _TEST),
+    ("timeout 600 pytest -q", _TEST),
+    ("timeout -k 5 600 pytest", _TEST),
+    ("timeout --preserve-status -s TERM 600 python3 -m pytest", _TEST),
+    ("uv run pytest", _TEST),
+    ("uv run --frozen --with x pytest", _TEST),
+    ("poetry run pytest", _TEST),
+    ("pipenv run pytest", _TEST),
+    ("npx jest", _TEST),
+    ("npx -y vitest run", _TEST),
+    ("npx --package jest jest", _TEST),
+    ("pnpm exec vitest", _TEST),
+    ("bun test", _TEST),
+    ("cargo test", _TEST),
+    ("cargo +nightly test", _TEST),
+    ("go test ./...", _TEST),
+    ("npm test", _TEST),
+    ("npm run test:unit", _TEST),
+    ("pnpm test", _TEST),
+    ("pnpm run test", _TEST),
+    ("pnpm test:unit", _TEST),
+    ("yarn test", _TEST),
+    ("yarn run test", _TEST),
+    ("bun run test", _TEST),
+    ("make test", _TEST),
+    ("make -C sub -j4 test", _TEST),
+    ("make -f Other.mk -s -k -j test", _TEST),
+    ("rtk timeout 600 uv run pytest", _TEST),
+    ("ruff check .", _LINT),
+    ("rtk ruff check .", _LINT),
+    ("ruff check /abs/repo/hooks/tests/test_x.py", _LINT),
+    ("uv run ruff check", _LINT),
+    ("python3 -m mypy src", _LINT),
+    ("python3 -m ruff check .", _LINT),
+    ("npx tsc --noEmit", _LINT),
+    ("npx eslint .", _LINT),
+    ("./node_modules/.bin/eslint .", _LINT),
+    ("pyright", _LINT),
+    ("pylint src", _LINT),
+    ("flake8", _LINT),
+    ("mypy src", _LINT),
+    ("shellcheck a.sh", _LINT),
+    ("cargo clippy", _LINT),
+    ("go vet ./...", _LINT),
+    ("golangci-lint run", _LINT),
+    ("npm run lint", _LINT),
+    ("npm run typecheck", _LINT),
+    ("yarn lint", _LINT),
+    ("pnpm lint", _LINT),
+    ("make lint", _LINT),
+    ("bash -n a.sh", _LINT),
+    ("pytest hooks/tests/test_lint_warning_enforcer.py", _TEST),
+    ("make check", _BOTH),
+    ("npm run check", _BOTH),
+    ("ruff check . && pytest -q", _BOTH),
+    ("cd /repo && echo hi && cargo test --workspace && cargo clippy --workspace", _BOTH),
+    ("ruff check .&&pytest -q", _BOTH),
+    ("pytest -q 2>&1", _TEST),
+    # flags that disqualify one runner mean something else to another
+    ("pytest -q -c pytest.ini -n 4 -i", _TEST),
+    ("go test -count=1 ./...", _TEST),
+    ("make -k test", _TEST),
+    ("ruff check -q .", _LINT),
+    ("bash -n a.sh b.sh", _LINT),
+    ("pytest -q -o log_cli=true", _TEST),
+    ("OTHER_ADDOPTS=x pytest -q", _TEST),
+    # a script runner told which directory to run in (whole-branch QA)
+    ("npm --prefix /abs test", _TEST),
+    ("npm --prefix=/abs run lint", _LINT),
+    ("npm --prefix /abs run test:unit", _TEST),
+    ("pnpm -C /abs test", _TEST),
+    ("pnpm --dir /abs run lint", _LINT),
+    ("pnpm --dir=/abs test", _TEST),
+    ("yarn --cwd /abs test", _TEST),
+    ("yarn --cwd=/abs lint", _LINT),
+    ("bun --cwd /abs test", _TEST),
+    ("bun --cwd=/abs run lint", _LINT),
+    ("npm run type-check", _LINT),
+]
+
+_UNCLASSIFIED_FORMS = [
+    # a mention is not a run
+    "pytester",
+    "cat pytest.ini",
+    "grep -c pytest Makefile",
+    'git commit -m "run pytest"',
+    "echo pytest",
+    "echo 'ruff check . && pytest -q'",
+    "ls hooks/tests/test_lib.py",
+    "",
+    # a wrapper followed by a flag that is not in its row
+    "python3 -X dev -m pytest",
+    "uv run --unknown-flag pytest",
+    "rtk -v pytest",
+    "timeout --kill-after=5 600 pytest",
+    "npx --quiet jest",
+    "env -S pytest",
+    "time -v pytest",
+    # a wrapper with nothing behind it
+    "timeout 600",
+    "uv run",
+    "python3 -m",
+    "env",
+    # runners outside the grammar
+    "tox",
+    "nox",
+    "hatch run test",
+    "./scripts/run-tests.sh",
+    "bazel test //...",
+    "dotnet test",
+    # the right tool, the wrong subcommand
+    "ruff format .",
+    "ruff",
+    "cargo build",
+    "go build ./...",
+    "bun install",
+    "npm install",
+    "npm --prefix /abs install",
+    "npm --prefix",
+    "npm --prefix test",
+    "npm --prefix= test",
+    "npm --prefix /abs --prefix /other test",
+    "npm --prefix /abs test --if-present",
+    "pnpm -C=/abs test",
+    "yarn --prefix /abs test",
+    "npm run build",
+    "make build",
+    "make",
+    "make -j 4 test",
+    "make --unknown test",
+    "bash a.sh",
+    "unittest",
+    "uv pytest",
+    # flags that make the tool exit 0 without verifying
+    "pytest --collect-only",
+    "pytest --co -q",
+    "pytest --setup-plan",
+    "pytest --fixtures",
+    "pytest --help",
+    "pytest -h",
+    "pytest --version",
+    "ruff check --exit-zero",
+    "ruff check --show-files",
+    "ruff check -V",
+    "cargo test --no-run",
+    "npm run test --if-present",
+    "npx jest --passWithNoTests",
+    "npx jest --listTests",
+    "go test -h",
+    # more of the same (plan Task 17, from the Task 16 audit)
+    "pytest --collectonly",
+    "pytest --fixtures-per-test",
+    "pytest --funcargs",
+    "ruff check -e .",
+    "make -n test",
+    "make test -n",
+    "make test --just-print",
+    "make --recon test",
+    "make test --recon",
+    "make -q test",
+    "make test -q",
+    "make test --question",
+    "make -i test",
+    "make check -i",
+    "go test -list .",
+    "go test -list=. ./...",
+    "go test -c",
+    "go test ./... -c",
+    "npx eslint --print-config x.js",
+    "npx eslint --env-info",
+    "npx eslint --init",
+    "npx tsc --showConfig",
+    "npx tsc --init",
+    "npx tsc --listFilesOnly",
+    "npx jest --showConfig",
+    "mypy --install-types",
+    "bash -n",
+    "bash -n -c 'echo hi'",
+    "bash -n a.sh -c",
+    "bash -n < a.sh",
+    # options handed to pytest from outside its own command line
+    "PYTEST_ADDOPTS=--collect-only pytest -q",
+    "FOO=1 PYTEST_ADDOPTS=--co pytest -q",
+    "env PYTEST_ADDOPTS=--co pytest -q",
+    "rtk env -i PYTEST_ADDOPTS=--co python3 -m pytest -q",
+    "pytest -o addopts=--co",
+    "pytest -q --override-ini addopts=--co",
+    "pytest --override-ini=addopts=--co",
+    "python3 -m pytest -o addopts=--co",
+    # the runner is not the head of an `&&` segment
+    "echo hi; pytest -q",
+    "true || pytest -q",
+    "echo $(pytest -q)",
+    "x=$(pytest -q)",
+    "( pytest -q )",
+    "if pytest -q; then echo ok; fi",
+    # tokenisation failed
+    "pytest -q 'unbalanced",
+]
+
+
+@pytest.fixture(scope="module")
+def guard_module():
+    return _load_hook_module()
+
+
+class TestClassifyVerificationCommand:
+    @pytest.mark.parametrize("command,expected", _CLASSIFIED_FORMS)
+    def test_accepted_form(self, guard_module, command, expected):
+        assert guard_module.classify(command) == expected
+
+    @pytest.mark.parametrize("command", _UNCLASSIFIED_FORMS)
+    def test_form_that_is_not_a_verification(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+    @pytest.mark.parametrize("command", [None, 7, ["pytest"]])
+    def test_non_string_command_is_not_a_verification(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+    @pytest.mark.parametrize("command,expected", [
+        ("pytest -q", True),
+        ("ruff check .", True),
+        ("grep -c pytest Makefile", False),
+        ("ruff format .", False),
+    ])
+    def test_is_verification_follows_classify(self, guard_module, command, expected):
+        assert guard_module.is_verification(command) is expected
+
+    def test_one_runner_in_an_and_chain_is_enough(self, guard_module):
+        assert guard_module.classify("pytest --collect-only && ruff check .") == _LINT
+
+
+_PREFIX_TIME_BUDGET_SECONDS = 1.0
+_HOOK_TIME_BUDGET_SECONDS = 5.0
+
+
+class TestPrefixStrippingIsLinearAndCapped:
+    @pytest.mark.parametrize("prefix,count", [
+        ("! ", 50000),
+        ("rtk ", 50000),
+        ("A=1 ", 50000),
+        ("env ", 50000),
+        ("uv run ", 30000),
+        ("timeout 5 ", 30000),
+        ("time -p ", 30000),
+    ])
+    def test_a_long_run_of_prefixes_is_fast_and_not_classified(self, guard_module, prefix, count):
+        # Arrange
+        command = prefix * count + "pytest -q"
+        # Act
+        started = time.perf_counter()
+        kinds = guard_module.classify(command)
+        elapsed = time.perf_counter() - started
+        # Assert
+        assert kinds == _NEITHER
+        assert elapsed < _PREFIX_TIME_BUDGET_SECONDS, f"{elapsed:.2f}s for {len(command)} bytes"
+
+    @pytest.mark.parametrize("flags", [
+        "--with x " * 30000,
+        "--frozen " * 50000,
+    ])
+    def test_a_long_run_of_wrapper_flags_is_fast(self, guard_module, flags):
+        # Arrange
+        command = f"uv run {flags}pytest -q"
+        # Act
+        started = time.perf_counter()
+        kinds = guard_module.classify(command)
+        elapsed = time.perf_counter() - started
+        # Assert
+        assert kinds == _TEST
+        assert elapsed < _PREFIX_TIME_BUDGET_SECONDS, f"{elapsed:.2f}s for {len(command)} bytes"
+
+    @pytest.mark.parametrize("command", [
+        "! ! pytest -q",
+        "FOO=1 BAR=2 rtk env X=1 pytest -q",
+        "! " * 16 + "pytest -q",
+        "rtk " * 16 + "pytest -q",
+        "A=1 " * 15 + "python3 -m pytest -q",
+        "! " * 14 + "uv run timeout 60 pytest -q",
+    ])
+    def test_up_to_sixteen_prefixes_still_classify(self, guard_module, command):
+        assert guard_module.classify(command) == _TEST
+
+    @pytest.mark.parametrize("command", [
+        "! " * 17 + "pytest -q",
+        "rtk " * 17 + "pytest -q",
+        "A=1 " * 17 + "pytest -q",
+        "! " * 15 + "uv run timeout 60 pytest -q",
+    ])
+    def test_a_seventeenth_prefix_leaves_the_segment_unclassified(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+    def test_the_cap_is_per_segment(self, guard_module):
+        command = "! " * 17 + "pytest -q && " + "! " * 16 + "ruff check ."
+        assert guard_module.classify(command) == _LINT
+
+    def test_a_300_kb_prefix_does_not_silence_the_push_rule(self, make_event, clone_on_feature):
+        # Arrange
+        command = "! " * 150_000 + "git push origin main"
+        assert len(command) > 300_000
+        # Act
+        started = time.perf_counter()
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        elapsed = time.perf_counter() - started
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), reason[:200]
+        assert elapsed < _HOOK_TIME_BUDGET_SECONDS, f"{elapsed:.2f}s"
+
+
+class TestOnlyRealAndOperatorsSplit:
+    @pytest.mark.parametrize("command", [
+        "echo '&&' pytest -q",
+        'echo "&&" pytest',
+        "echo \\&\\& pytest",
+        "grep -rn '&&' pytest",
+        "echo 'x' '&&' ruff check .",
+    ])
+    def test_a_quoted_or_escaped_and_is_an_argument(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+    @pytest.mark.parametrize("command,expected", [
+        ("ruff check . && pytest -q", _BOTH),
+        ("cd /repo && pytest -q", _TEST),
+        ("grep -rn '&&' src && pytest -q", _TEST),
+    ])
+    def test_a_real_and_still_splits(self, guard_module, command, expected):
+        assert guard_module.classify(command) == expected
+
+
+class TestRunnersInsideShellConstructs:
+    @pytest.mark.parametrize("command,expected", [
+        ("(cd sub && pytest)", _TEST),
+        ("(cd sub && ruff check . && pytest -q)", _BOTH),
+        ("{ cd sub && pytest; }", _TEST),
+        ("[ -f Makefile ] && make check", _BOTH),
+    ])
+    def test_a_runner_after_and_inside_a_group_is_a_real_run(self, guard_module, command, expected):
+        assert guard_module.classify(command) == expected
+
+    @pytest.mark.parametrize("command", [
+        # inside a substitution
+        "echo $(true && pytest -q)",
+        'echo "$(true && pytest -q)"',
+        "echo `true && pytest -q`",
+        "x=$(cd sub && pytest -q)",
+        # inside [[ ... ]]
+        "[[ -f x && pytest ]]",
+        # inside a function definition
+        "f() { true && pytest; }",
+        "f () { true && pytest; }",
+        "function f { true && pytest; }",
+        # inside a loop or conditional body
+        "while false; do x && pytest; done",
+        "until true; do x && pytest; done",
+        "if true; then true && pytest -q; fi",
+        "if false; then :; else true && pytest -q; fi",
+        "if false; then :; elif true && pytest -q; then :; fi",
+        "for f in a b; do true && pytest -q; done",
+        "case x in x) true && pytest -q;; esac",
+        # one such construct anywhere leaves the whole command unclassified
+        "pytest -q && if true; then echo ok; fi",
+        "ruff check . && for f in a b; do echo $f; done",
+    ])
+    def test_a_runner_inside_a_construct_is_not_counted(self, guard_module, command):
+        assert guard_module.classify(command) == _NEITHER
+
+
+class TestOnlyRunnerCommandsAreRecorded:
+    """What the PreToolUse recorder writes to the state file."""
+
+    def _recorded(self, session_id: str) -> list[str]:
+        session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
+        state_file = Path(f"/tmp/claude-verification-{session_hash}.json")
+        if not state_file.exists():
+            return []
+        return [entry["command"] for entry in json.loads(state_file.read_text())["verifications"]]
+
+    @pytest.mark.parametrize("command", [
+        "grep -c pytest Makefile",
+        "cat pytest.ini",
+        "ruff format .",
+        "pytest --collect-only",
+    ])
+    def test_a_mention_of_a_runner_writes_no_entry(self, command, run_hook, make_event, tmp_state_dir):
+        # Act
+        result = run_hook("git-safety-guard.py", make_event("Bash", command=command))
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert self._recorded(tmp_state_dir) == []
+
+    @pytest.mark.parametrize("command", ["rtk pytest -q", "pytest -q", "ruff check ."])
+    def test_a_real_runner_writes_one_entry(self, command, run_hook, make_event, tmp_state_dir):
+        # Act
+        result = run_hook("git-safety-guard.py", make_event("Bash", command=command))
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert self._recorded(tmp_state_dir) == [command]
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 17: the commit gate requires the latest test run and the latest
+# lint run to have been SEEN to pass
+# ---------------------------------------------------------------------------
+
+_TEST_RUN = "pytest -q"
+_LINT_RUN = "ruff check ."
+# What a real PostToolUse event of a finished foreground Bash call carries
+# (docs/reports/2026-12-30-hook-contract-probe.md).
+_CLEAN_TOOL_RESPONSE = {
+    "stdout": "", "stderr": "", "interrupted": False, "isImage": False, "noOutputExpected": False,
+}
+_ABSENT = object()
+_RUNS_THAT_COUNT = (
+    "Runs that count — tests: pytest, python -m pytest/unittest, jest, vitest, bun test, "
+    "cargo test, go test, npm/pnpm/yarn test, `npm run test*`, `make test`, `make check`. "
+    "Lint: ruff check, eslint, tsc, mypy, pyright, pylint, flake8, shellcheck, cargo clippy, "
+    "go vet, golangci-lint, `npm run lint*`/`typecheck*`/`type-check*`, `make lint`, `make check`, `bash -n`. "
+    "Wrappers understood: rtk, env, time, timeout, uv run, poetry run, pipenv run, pnpm exec, "
+    "npx, python -m. The run must be its own command: no pipe, no `;`, not backgrounded, "
+    "not timed out."
+)
+
+
+class _GateSession:
+    """The hook events of one session, sent to the real guard from a temp repo
+    the checklist applies to. No command is ever executed."""
+
+    def __init__(self, repo: Path, session_id: str) -> None:
+        self.repo = repo
+        self.state_file = _verification_state_file(session_id)
+        self._runs = 0
+
+    def send(self, event: dict) -> subprocess.CompletedProcess:
+        result = _run_guard_in_bare_env(event, self.repo)
+        assert result.returncode == 0, result.stderr
+        assert "HOOK CRASH" not in result.stdout, result.stdout
+        return result
+
+    def pre_event(self, command: str, tool_use_id=_ABSENT) -> dict:
+        event = {
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": command},
+        }
+        if tool_use_id is not _ABSENT:
+            event["tool_use_id"] = tool_use_id
+        return event
+
+    def post_event(self, command: str, tool_use_id=_ABSENT, *, tool_response=_ABSENT,
+                   **tool_response_extra) -> dict:
+        if tool_response is _ABSENT:
+            tool_response = {**_CLEAN_TOOL_RESPONSE, **tool_response_extra}
+        event = {
+            "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": {"command": command}, "tool_response": tool_response,
+        }
+        if tool_use_id is not _ABSENT:
+            event["tool_use_id"] = tool_use_id
+        return event
+
+    def send_silently(self, event: dict) -> None:
+        """Send an event the guard must answer with nothing at all."""
+        assert self.send(event).stdout == ""
+
+    def run_pre(self, command: str, tool_use_id=_ABSENT) -> None:
+        self.send_silently(self.pre_event(command, tool_use_id))
+
+    def run_post(self, command: str, tool_use_id=_ABSENT, **options) -> None:
+        self.send_silently(self.post_event(command, tool_use_id, **options))
+
+    def new_id(self) -> str:
+        self._runs += 1
+        return f"toolu_{self._runs:04d}"
+
+    def ok(self, command: str) -> str:
+        """PreToolUse and a clean PostToolUse for one run of *command*; returns its id."""
+        tool_use_id = self.new_id()
+        self.run_pre(command, tool_use_id)
+        self.run_post(command, tool_use_id)
+        return tool_use_id
+
+    def commit(self) -> str:
+        """The guard's block reason for a commit of the staged file, or '' when it allows it."""
+        command = f'git -C {self.repo} commit -m "fix: gate"'
+        result = self.send(self.pre_event(command, "toolu_commit"))
+        if result.stdout.strip() == "":
+            return ""
+        parsed = json.loads(result.stdout)
+        assert parsed["decision"] == "block", result.stdout
+        return parsed["reason"]
+
+    def entries(self) -> list[dict]:
+        if not self.state_file.exists():
+            return []
+        return json.loads(self.state_file.read_text())["verifications"]
+
+    def status_of(self, tool_use_id: str) -> str:
+        (entry,) = [entry for entry in self.entries() if entry["tool_use_id"] == tool_use_id]
+        return entry["status"]
+
+
+@pytest.fixture
+def gate(tmp_path, tmp_state_dir):
+    """A repo with project infrastructure and one staged Python file."""
+    repo = tmp_path / "gate-repo"
+    repo.mkdir()
+    _git(["init", "-b", "feat/gate", str(repo)], cwd=tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "gate"\nversion = "0"\n')
+    (repo / "mod.py").write_text("VALUE = 1\n")
+    _git(["add", "-f", "mod.py"], cwd=repo)
+    return _GateSession(repo, tmp_state_dir)
+
+
+def _assert_not_confirmed(reason: str, kind: str, command: str) -> None:
+    assert reason.startswith(_NOT_CONFIRMED_RULE), reason
+    assert f"Most recent {kind} run: `{command}`" in reason, reason
+
+
+def _assert_checklist_missing(reason: str, *, tests: bool, lint: bool) -> None:
+    assert reason.startswith(_CHECKLIST_FAILED_RULE), reason
+    assert (_MISSING_TESTS_LINE in reason) is tests, reason
+    assert (_MISSING_LINT_LINE in reason) is lint, reason
+
+
+class TestCommitGateNeedsPassingRuns:
+    """Plan Task 17, cases 1-3, 8, 12-15 and 18."""
+
+    def test_test_run_with_no_post_event_blocks(self, gate):
+        # Arrange (case 1)
+        gate.run_pre(_TEST_RUN, gate.new_id())
+        gate.ok(_LINT_RUN)
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_not_confirmed(reason, "tests", _TEST_RUN)
+        assert "Most recent lint run" not in reason
+
+    def test_lint_run_with_no_post_event_blocks(self, gate):
+        # Arrange
+        gate.ok(_TEST_RUN)
+        gate.run_pre(_LINT_RUN, gate.new_id())
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_not_confirmed(reason, "lint", _LINT_RUN)
+        assert "Most recent tests run" not in reason
+
+    def test_not_confirmed_block_says_what_to_do(self, gate):
+        # Arrange
+        gate.run_pre(_TEST_RUN, gate.new_id())
+        gate.ok(_LINT_RUN)
+        # Act
+        reason = gate.commit()
+        # Assert
+        assert reason == (
+            "VERIFICATION NOT CONFIRMED PASSING\n\n"
+            "Most recent tests run: `pytest -q`\n"
+            "It did not finish with exit status 0, or its exit status could not be observed "
+            "(piped, `;`-chained, backgrounded, timed out or interrupted).\n"
+            "Re-run it on its own as a plain command, with a timeout long enough for it to "
+            "finish (the Bash result already contains the output and the exit code), and "
+            "commit after it passes.\n\n"
+            "The run named above may have been started by another agent in this session; "
+            "the record is shared by the whole session.\n"
+            "A failure that was already there before your change still blocks. Fix it or "
+            'report it to the user; "pre-existing" is not a reason to commit.'
+        )
+
+    def test_both_runs_seen_passing_allows(self, gate):
+        # Arrange (case 2)
+        test_id = gate.ok(_TEST_RUN)
+        lint_id = gate.ok(_LINT_RUN)
+        # Act
+        reason = gate.commit()
+        # Assert
+        assert reason == ""
+        assert gate.status_of(test_id) == "passed"
+        assert gate.status_of(lint_id) == "passed"
+
+    def test_entry_has_the_documented_shape(self, gate):
+        # Act
+        test_id = gate.ok("ruff check . && pytest -q")
+        # Assert
+        (entry,) = gate.entries()
+        assert set(entry) == {"command", "time", "tool_use_id", "kinds", "status"}
+        assert entry["command"] == "ruff check . && pytest -q"
+        assert entry["tool_use_id"] == test_id
+        assert entry["kinds"] == ["lint", "test"]
+        assert entry["status"] == "passed"
+
+    def test_later_unconfirmed_run_relocks(self, gate):
+        # Arrange (case 3)
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        assert gate.commit() == ""
+        gate.run_pre(_TEST_RUN, gate.new_id())
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_not_confirmed(reason, "tests", _TEST_RUN)
+
+    def test_one_command_that_runs_both_is_enough(self, gate):
+        # Arrange (case 8)
+        gate.ok("ruff check . && pytest -q")
+        # Act / Assert
+        assert gate.commit() == ""
+
+    def test_nothing_run_gets_the_checklist_block_with_the_runs_that_count(self, gate):
+        # Act (case 12)
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=True)
+        assert reason.endswith("\n\n" + _RUNS_THAT_COUNT), reason
+
+    def test_lint_of_a_test_file_does_not_stand_in_for_the_test_run(self, gate):
+        # Arrange (case 13, reviewer case A)
+        gate.run_pre(_TEST_RUN, gate.new_id())
+        gate.ok("ruff check hooks/tests/test_x.py")
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_not_confirmed(reason, "tests", _TEST_RUN)
+
+    def test_test_run_of_a_lint_named_file_is_not_a_lint_run(self, gate):
+        # Arrange (case 14, reviewer case B)
+        gate.ok("pytest hooks/tests/test_lint_warning_enforcer.py")
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=False, lint=True)
+
+    def test_mention_of_a_runner_is_not_a_test_run(self, gate):
+        # Arrange (case 15, reviewer case C)
+        gate.ok("grep -c pytest Makefile")
+        gate.ok(_LINT_RUN)
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=False)
+
+    def test_make_check_alone_allows(self, gate):
+        # Arrange (case 18)
+        gate.ok("make check")
+        # Act / Assert
+        assert gate.commit() == ""
+
+    def test_bash_n_cannot_stand_in_for_an_unconfirmed_test_run(self, gate):
+        # Arrange (case 18)
+        gate.run_pre(_TEST_RUN, gate.new_id())
+        gate.ok("bash -n x.sh")
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_not_confirmed(reason, "tests", _TEST_RUN)
+
+    def test_bash_n_alone_is_lint_only(self, gate):
+        # Arrange (case 18)
+        gate.ok("bash -n x.sh")
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=False)
+
+    def test_a_pass_older_than_the_window_does_not_count(self, gate):
+        # Arrange
+        gate.state_file.write_text(json.dumps({"verifications": [
+            _verification_entry(_TEST_RUN, ["test"], age_seconds=1801),
+            _verification_entry(_LINT_RUN, ["lint"]),
+        ], "last_updated": time.time()}))
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=False)
+
+
+# ---------------------------------------------------------------------------
+# The docs-only and pointer-only exemptions read the index BEFORE the command
+# runs, so they may only excuse a commit that records that index and nothing
+# else.
+# ---------------------------------------------------------------------------
+
+_MESSAGE_FORMAT_RULE = "COMMIT MESSAGE FORMAT ERROR"
+_MESSAGE_UNPARSEABLE_RULE = "COMMIT MESSAGE UNPARSEABLE"
+
+# Each of these puts `mod.py` into the commit although the index the guard
+# reads beforehand holds only a docs file (or only a submodule pointer).
+_COMMITS_OF_MORE_THAN_THE_INDEX = [
+    'git add mod.py && git commit -m "fix: y"',
+    'git stage mod.py && git commit -m "fix: y"',
+    'git add mod.py; git commit -m "fix: y"',
+    'git add mod.py\ngit commit -m "fix: y"',
+    'git commit -m "fix: y" mod.py',
+    'git commit -m "fix: y" -- mod.py',
+    'git commit -o -m "fix: y" mod.py',
+    'git commit -i -m "fix: y" mod.py',
+    'git commit --only -m "fix: y" mod.py',
+    'git commit --include -m "fix: y" mod.py',
+    'git commit --inc -m "fix: y" mod.py',
+    'git commit -m "docs: a" && git add mod.py && git commit -m "fix: b"',
+]
+
+_COMMITS_OF_THE_INDEX_ALONE = [
+    'git commit -m "{prefix} x"',
+    'git -C {repo} commit -m "{prefix} x"',
+    'cd {repo} && git commit -m "{prefix} x"',
+    # (`-qm` and `--message` are left out: the message check, which an exempt
+    # commit now meets like any other, reads only `-m "..."` and `-F`.)
+    'git commit -q -m "{prefix} x"',
+    'git commit -m "{prefix} x" --no-verify',
+    'git commit -m "{prefix} x" && git push -u origin HEAD',
+]
+
+
+def _new_project_repo(repo: Path) -> None:
+    """A repo the checklist applies to, with `mod.py` committed and then changed
+    in the working tree without being staged."""
+    repo.mkdir()
+    _git(["init", "-b", "feat/exempt", str(repo)], cwd=repo.parent)
+    (repo / "pyproject.toml").write_text('[project]\nname = "exempt"\nversion = "0"\n')
+    (repo / "mod.py").write_text("VALUE = 1\n")
+    _git(["add", "-f", "pyproject.toml", "mod.py"], cwd=repo)
+    _git(["commit", "-m", "chore: initial"], cwd=repo)
+    (repo / "mod.py").write_text("VALUE = 2\n")
+
+
+def _staged_names(repo: Path) -> list[str]:
+    return _git(["diff", "--cached", "--name-only"], cwd=repo).stdout.split()
+
+
+@pytest.fixture
+def docs_staged(tmp_path, tmp_state_dir):
+    """A session in a project repo whose index holds one docs file and nothing else."""
+    repo = tmp_path / "docs-staged"
+    _new_project_repo(repo)
+    (repo / "NOTES.md").write_text("# notes\n")
+    _git(["add", "-f", "NOTES.md"], cwd=repo)
+    assert _staged_names(repo) == ["NOTES.md"]
+    return _GateSession(repo, tmp_state_dir)
+
+
+@pytest.fixture
+def pointer_staged(tmp_path, tmp_state_dir):
+    """A session in a project repo whose index holds one submodule pointer and nothing else."""
+    repo = tmp_path / "pointer-staged"
+    _new_project_repo(repo)
+    inner = repo / "sub"
+    inner.mkdir()
+    _make_repo_with_commit(inner)
+    _stage_gitlink(repo, inner)
+    assert _verify_gitlink_staged(repo, inner)
+    assert _staged_names(repo) == ["sub"]
+    return _GateSession(repo, tmp_state_dir)
+
+
+def _block_reason(session: _GateSession, command: str) -> str:
+    """The guard's block reason for *command* sent from the session's repo, or ''."""
+    result = session.send(session.pre_event(command, "toolu_commit"))
+    if result.stdout.strip() == "":
+        return ""
+    parsed = json.loads(result.stdout)
+    assert parsed["decision"] == "block", result.stdout
+    return parsed["reason"]
+
+
+class TestIndexExemptionsCoverOnlyTheIndex:
+    @pytest.mark.parametrize("command", _COMMITS_OF_MORE_THAN_THE_INDEX)
+    @pytest.mark.parametrize("session_fixture", ["docs_staged", "pointer_staged"])
+    def test_commit_of_more_than_the_index_meets_the_gate(self, command, session_fixture, request):
+        # Arrange: no test run and no lint run on record.
+        session = request.getfixturevalue(session_fixture)
+        # Act
+        reason = _block_reason(session, command)
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=True)
+
+    @pytest.mark.parametrize("command", _COMMITS_OF_MORE_THAN_THE_INDEX)
+    def test_commit_of_more_than_the_index_passes_once_both_runs_passed(self, command, docs_staged):
+        # Arrange
+        docs_staged.ok(_TEST_RUN)
+        docs_staged.ok(_LINT_RUN)
+        # Act
+        reason = _block_reason(docs_staged, command)
+        # Assert
+        assert reason == "", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("template", _COMMITS_OF_THE_INDEX_ALONE)
+    def test_commit_of_staged_docs_alone_is_exempt(self, template, docs_staged):
+        # Arrange: no test run and no lint run on record.
+        command = template.format(repo=docs_staged.repo, prefix="docs:")
+        # Act
+        reason = _block_reason(docs_staged, command)
+        # Assert
+        assert reason == "", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("template", _COMMITS_OF_THE_INDEX_ALONE)
+    def test_commit_of_a_staged_pointer_alone_is_exempt(self, template, pointer_staged):
+        # Arrange: no test run and no lint run on record.
+        command = template.format(repo=pointer_staged.repo, prefix="chore:")
+        # Act
+        reason = _block_reason(pointer_staged, command)
+        # Assert
+        assert reason == "", f"{command!r}: {reason!r}"
+
+    @pytest.mark.parametrize("session_fixture", ["docs_staged", "pointer_staged"])
+    def test_exempt_commit_still_needs_a_message_prefix(self, session_fixture, request):
+        # Arrange
+        session = request.getfixturevalue(session_fixture)
+        # Act
+        reason = _block_reason(session, 'git commit -m "update the notes"')
+        # Assert
+        assert reason.startswith(_MESSAGE_FORMAT_RULE), reason
+        assert "Got: 'update'" in reason
+
+    def test_exempt_commit_still_needs_a_readable_message(self, docs_staged):
+        # Act
+        reason = _block_reason(docs_staged, "git commit")
+        # Assert
+        assert reason.startswith(_MESSAGE_UNPARSEABLE_RULE), reason
+
+    def test_exempt_amend_without_a_new_message_is_silent(self, docs_staged):
+        # Act
+        reason = _block_reason(docs_staged, "git commit --amend --no-edit")
+        # Assert
+        assert reason == ""
+
+    def test_commit_of_staged_code_is_not_exempt(self, gate):
+        # Act: the index holds a Python file; same command as the exempt one.
+        reason = _block_reason(gate, 'git commit -m "docs: x"')
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=True)
+
+
+class TestExitStatusMustBeObservable:
+    """Plan Task 17, cases 4, 5, 16 and 17: a clean PostToolUse event is only a
+    pass when the command's exit status is the runner's exit status."""
+
+    @pytest.mark.parametrize("command", [
+        "pytest -q | tail -5",
+        "pytest -q; echo done",
+        "pytest -q &",
+        "! pytest -q",
+        "pytest -q || true",
+        "pytest -q |& tee out.txt",
+        "pytest -q\necho done",
+        "pytest -q $(echo -x)",
+        "pytest -q `echo -x`",
+        "pytest -q & wait",
+        "cd sub && ! pytest -q",
+        # a `!` behind a wrapper negates just the same
+        "time ! pytest -q",
+        "true && time ! pytest -q",
+        "time -p ! pytest -q",
+    ])
+    def test_test_run_whose_status_is_hidden_blocks(self, gate, command):
+        # Arrange
+        gate.ok(_LINT_RUN)
+        test_id = gate.ok(command)
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_not_confirmed(reason, "tests", command)
+        assert gate.status_of(test_id) == "pending"
+
+    @pytest.mark.parametrize("command", [
+        "ruff check . | tail -5",
+        "ruff check .; true",
+        "ruff check . &",
+    ])
+    def test_lint_run_whose_status_is_hidden_blocks(self, gate, command):
+        # Arrange
+        gate.ok(_TEST_RUN)
+        gate.ok(command)
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_not_confirmed(reason, "lint", command)
+
+    @pytest.mark.parametrize("test_command,lint_command", [
+        ("pytest -q > out.txt 2>&1", "ruff check . &> lint.txt"),
+        ("pytest -q 2>&1", "ruff check . >/dev/null"),
+        ("cd sub && pytest -q", "cd sub && ruff check ."),
+        ("pytest -q -k 'a|b; c & d'", 'ruff check "a;b"'),
+        ("rtk timeout 600 python3 -m pytest -q", "uv run ruff check ."),
+        ("time pytest -q", "ruff check ."),
+        ("timeout 600 pytest -q", "ruff check ."),
+        ("FOO=1 pytest -q", "ruff check ."),
+    ])
+    def test_redirections_and_chains_and_quoted_operators_are_observable(self, gate, test_command, lint_command):
+        # Arrange (case 16)
+        gate.ok(test_command)
+        gate.ok(lint_command)
+        # Act / Assert
+        assert gate.commit() == ""
+
+    @pytest.mark.parametrize("command", [
+        'echo "$(pytest -q)"',
+        "bash -c 'pytest; true'",
+        "pytest --collect-only",
+        "pytest --setup-plan",
+        "cargo test --no-run",
+        "npm test --if-present",
+    ])
+    def test_zero_exit_shape_is_not_a_test_run(self, gate, command):
+        # Arrange (case 17)
+        gate.ok(_LINT_RUN)
+        gate.ok(command)
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=False)
+
+    @pytest.mark.parametrize("command", ["pytest -q\n", "pytest -q\r\n", "  pytest -q  "])
+    def test_whitespace_around_a_passing_run_does_not_relock(self, gate, command):
+        # Arrange
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        # Act
+        test_id = gate.ok(command)
+        # Assert
+        assert gate.status_of(test_id) == "passed"
+        assert gate.commit() == ""
+
+    @pytest.mark.parametrize("command", ["ruff check --exit-zero .", "ruff check --show-files"])
+    def test_zero_exit_shape_is_not_a_lint_run(self, gate, command):
+        # Arrange (case 17)
+        gate.ok(_TEST_RUN)
+        gate.ok(command)
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=False, lint=True)
+
+    @pytest.mark.parametrize("command,expected", [
+        ("pytest -q", True),
+        ("ruff check . && pytest -q", True),
+        ("pytest -q > out.txt 2>&1", True),
+        ("ruff check . &> lint.txt", True),
+        ("pytest -q 2>&1 >/dev/null <&0", True),
+        ("(cd sub && pytest -q)", True),
+        ("pytest -q -k 'a|b'", True),
+        ("pytest -q\n", True),
+        ("pytest -q\r\n", True),
+        ("  pytest -q  ", True),
+        ("time pytest -q", True),
+        ("time ! pytest -q", False),
+        ("FOO=1 rtk ! pytest -q", False),
+        ("pytest -q | tail", False),
+        ("pytest -q || true", False),
+        ("pytest -q; true", False),
+        ("pytest -q\ntrue", False),
+        ("pytest -q &", False),
+        ("pytest -q $(true)", False),
+        ("pytest -q `true`", False),
+        ("! pytest -q", False),
+        ("ruff check . && ! pytest -q", False),
+        ("pytest -q 'unbalanced", False),
+        ("", False),
+        (None, False),
+        (7, False),
+    ])
+    def test_exit_status_observable_truth_table(self, guard_module, command, expected):
+        assert guard_module._exit_status_observable(command) is expected
+
+
+class TestPostEventMustShowACleanFinish:
+    """Plan Task 17, cases 6, 7 and 7b."""
+
+    def _blocked_after(self, gate, post_event: dict) -> None:
+        gate.ok(_LINT_RUN)
+        gate.run_pre(_TEST_RUN, post_event["tool_use_id"])
+        gate.send_silently(post_event)
+        _assert_not_confirmed(gate.commit(), "tests", _TEST_RUN)
+        assert gate.status_of(post_event["tool_use_id"]) == "pending"
+
+    def test_run_in_background_is_not_a_pass(self, gate):
+        # Arrange (case 6)
+        event = gate.post_event(_TEST_RUN, "toolu_bg")
+        event["tool_input"]["run_in_background"] = True
+        # Act / Assert
+        self._blocked_after(gate, event)
+
+    @pytest.mark.parametrize("marker", [
+        {"backgroundTaskId": "b1"},
+        {"backgroundOutputPath": "/tmp/x.out"},
+        {"interrupted": True},
+        {"timedOutAfterMs": 120000},
+        {"timedOutAfterMs": 120000, "backgroundTaskId": "b1", "backgroundOutputPath": "/tmp/x"},
+        {"someFutureBackgroundKey": None},
+        {"timeoutMs": 0},
+        # failure markers (case 7b)
+        {"is_error": True},
+        {"isError": True},
+        {"error": "boom"},
+        {"exit_code": 1},
+        {"exitCode": 2},
+        {"returncode": "1"},
+        {"returncode": None},
+        {"exit_code": True},
+        {"exit_code": 0.0},
+        # any spelling of the key, and the wider family (audit round 1)
+        {"IsError": True},
+        {"ISERROR": 1},
+        {"Error": "boom"},
+        {"ExitCode": 1},
+        {"ReturnCode": 1},
+        {"exit_status": 1},
+        {"exitStatus": 2},
+        {"killed": True},
+        {"signal": "SIGKILL"},
+        {"timed_out": True},
+        {"success": False},
+    ])
+    def test_marker_in_the_tool_response_is_not_a_pass(self, gate, marker):
+        self._blocked_after(gate, gate.post_event(_TEST_RUN, "toolu_marked", **marker))
+
+    @pytest.mark.parametrize("marker", [
+        {"error": "Exit code 1"},
+        {"is_error": True},
+        {"isError": 1},
+        {"exit_code": 1},
+        {"exitCode": "0"},
+        {"returncode": 3},
+        {"IsError": True},
+        {"exit_status": 1},
+        {"exitStatus": 2},
+        {"killed": True},
+        {"signal": 9},
+        {"timed_out": True},
+        {"timedOut": True},
+        {"success": False},
+        {"interrupted": True},
+        {"backgroundTaskId": "b1"},
+        {"ranInBackground": False},
+    ])
+    def test_failure_marker_at_the_top_level_is_not_a_pass(self, gate, marker):
+        self._blocked_after(gate, {**gate.post_event(_TEST_RUN, "toolu_top"), **marker})
+
+    @pytest.mark.parametrize("marker", [
+        {"success": True},
+        {"exitCode": 0},
+        {"signal": None},
+        {"killed": False},
+        {"interrupted": False},
+        {"success": None},
+    ])
+    def test_top_level_marker_that_says_success_is_a_pass(self, gate, marker):
+        # Arrange
+        gate.ok(_LINT_RUN)
+        gate.run_pre(_TEST_RUN, "toolu_fine")
+        gate.send_silently({**gate.post_event(_TEST_RUN, "toolu_fine"), **marker})
+        # Act / Assert
+        assert gate.commit() == ""
+
+    @pytest.mark.parametrize("marker", [
+        {"exit_code": 0},
+        {"exitCode": 0},
+        {"returncode": 0},
+        {"error": ""},
+        {"is_error": False},
+        {"isError": False},
+        {"success": True},
+        {"signal": None},
+        {"killed": False},
+    ])
+    def test_marker_that_says_success_is_a_pass(self, gate, marker):
+        # Arrange (case 7b counter-tests)
+        gate.ok(_LINT_RUN)
+        gate.run_pre(_TEST_RUN, "toolu_fine")
+        gate.run_post(_TEST_RUN, "toolu_fine", **marker)
+        # Act / Assert
+        assert gate.commit() == ""
+
+
+class TestPostEventFindsItsEntry:
+    """Plan Task 17, cases 9 and 10: which entry a PostToolUse event settles."""
+
+    def test_the_id_decides_not_the_rewritten_command(self, gate):
+        # Arrange (case 9)
+        gate.ok(_LINT_RUN)
+        gate.run_pre("python3 -m pytest -q", "toolu_A")
+        # Act
+        gate.run_post("rtk pytest -q", "toolu_A")
+        # Assert
+        assert gate.status_of("toolu_A") == "passed"
+        assert len(gate.entries()) == 2
+        assert gate.commit() == ""
+
+    def test_the_post_text_is_not_consulted_when_the_id_matches(self, gate):
+        # Arrange (case 9)
+        gate.ok(_LINT_RUN)
+        gate.run_pre("python3 -m pytest -q", "toolu_B")
+        # Act
+        gate.run_post("echo unrelated", "toolu_B")
+        # Assert
+        assert gate.status_of("toolu_B") == "passed"
+        assert gate.commit() == ""
+
+    def test_the_observability_of_the_pre_command_decides(self, gate):
+        # Arrange: what was run is the PreToolUse command, whatever the post one says
+        gate.ok(_LINT_RUN)
+        gate.run_pre("pytest -q | tail -5", "toolu_piped")
+        # Act
+        gate.run_post("pytest -q", "toolu_piped")
+        # Assert
+        assert gate.status_of("toolu_piped") == "pending"
+        _assert_not_confirmed(gate.commit(), "tests", "pytest -q | tail -5")
+
+    @pytest.mark.parametrize("malformed", [
+        {"tool_response": "ok"},
+        {"tool_response": None},
+        {"tool_response": ["x"]},
+        {"tool_response": {"interrupted": "yes"}},
+        {"tool_use_id": {"a": 1}},
+        {"tool_use_id": ["toolu_C"]},
+        {"tool_use_id": 7},
+        {"tool_use_id": ""},
+        {"tool_use_id": None},
+    ])
+    def test_malformed_post_event_leaves_the_entry_pending(self, gate, malformed):
+        # Arrange (case 10)
+        gate.ok(_LINT_RUN)
+        gate.run_pre(_TEST_RUN, "toolu_C")
+        entries_before = gate.entries()
+        # Act
+        gate.send_silently({**gate.post_event(_TEST_RUN, "toolu_C"), **malformed})
+        # Assert
+        assert gate.status_of("toolu_C") == "pending"
+        if "tool_use_id" in malformed:
+            assert gate.entries() == entries_before
+        _assert_not_confirmed(gate.commit(), "tests", _TEST_RUN)
+
+    def test_post_event_over_a_malformed_state_file_is_silent(self, gate):
+        # Arrange (case 10)
+        gate.state_file.write_text('{"verifications": "oops"}')
+        # Act
+        gate.run_post(_TEST_RUN, "toolu_C")
+        # Assert
+        assert isinstance(json.loads(gate.state_file.read_text())["verifications"], list)
+
+    @pytest.mark.parametrize("tool_input", ["pytest -q", None, ["pytest -q"]])
+    def test_post_event_with_a_non_dict_tool_input_settles_nothing(self, gate, tool_input):
+        # Arrange
+        gate.run_pre(_TEST_RUN, "toolu_C")
+        event = {**gate.post_event(_TEST_RUN, "toolu_C"), "tool_input": tool_input}
+        # Act
+        gate.send_silently(event)
+        # Assert: such an event cannot say whether the call was backgrounded
+        assert gate.status_of("toolu_C") == "pending"
+
+    def test_post_event_with_no_id_settles_the_pending_run_of_that_command(self, gate):
+        # Arrange
+        gate.ok(_LINT_RUN)
+        gate.run_pre(_TEST_RUN)
+        # Act
+        gate.run_post(_TEST_RUN)
+        # Assert
+        assert [(entry["command"], entry["status"]) for entry in gate.entries()] == [
+            (_LINT_RUN, "passed"), (_TEST_RUN, "passed"),
+        ]
+        assert gate.commit() == ""
+
+    def test_post_event_with_an_unknown_id_and_a_runner_is_a_new_entry(self, gate):
+        # Arrange: the PreToolUse record of this run was lost
+        gate.ok(_LINT_RUN)
+        # Act
+        gate.run_post("rtk pytest -q", "toolu_unseen")
+        # Assert
+        assert gate.status_of("toolu_unseen") == "passed"
+        assert gate.entries()[-1]["command"] == "rtk pytest -q"
+        assert gate.entries()[-1]["kinds"] == ["test"]
+        assert gate.commit() == ""
+
+    def test_post_event_with_an_unknown_id_and_a_failure_marker_is_a_pending_entry(self, gate):
+        # Arrange
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        # Act
+        gate.run_post(_TEST_RUN, "toolu_unseen", interrupted=True)
+        # Assert
+        assert gate.status_of("toolu_unseen") == "pending"
+        _assert_not_confirmed(gate.commit(), "tests", _TEST_RUN)
+
+    @pytest.mark.parametrize("command", ["echo unrelated", "grep -c pytest Makefile", ""])
+    def test_post_event_with_an_unknown_id_and_no_runner_writes_nothing(self, gate, command):
+        # Arrange
+        gate.run_pre(_TEST_RUN, "toolu_C")
+        entries_before = gate.entries()
+        # Act
+        gate.run_post(command, "toolu_other")
+        # Assert
+        assert gate.entries() == entries_before
+
+    def test_a_second_post_event_does_not_unsettle_a_pass(self, gate):
+        # Arrange
+        test_id = gate.ok(_TEST_RUN)
+        # Act
+        gate.run_post(_TEST_RUN, test_id, interrupted=True)
+        # Assert
+        assert gate.status_of(test_id) == "passed"
+
+
+class TestVerificationStateWrites:
+    """Plan Task 17, cases 19 and 20: every write goes through the lock."""
+
+    def test_twenty_concurrent_recorders_all_land(self, gate):
+        # Arrange (case 19)
+        env = {key: os.environ[key] for key in _BARE_ENV_KEYS if key in os.environ}
+        events = [gate.pre_event(_TEST_RUN, f"toolu_concurrent_{number}") for number in range(20)]
+        # Act
+        recorders = [
+            subprocess.Popen(
+                [sys.executable, str(_HOOKS_DIR / "git-safety-guard.py")],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, cwd=str(gate.repo), env=env,
+            )
+            for _ in events
+        ]
+        for recorder, event in zip(recorders, events):
+            recorder.stdin.write(json.dumps(event))
+            recorder.stdin.close()
+        outputs = [(recorder.wait(timeout=60), recorder.stdout.read()) for recorder in recorders]
+        for recorder in recorders:
+            recorder.stdout.close()
+            recorder.stderr.close()
+        # Assert
+        assert outputs == [(0, "")] * 20
+        assert sorted(entry["tool_use_id"] for entry in gate.entries()) == sorted(
+            event["tool_use_id"] for event in events
+        )
+
+    def test_a_lost_recording_blocks_until_tests_and_lint_are_run_again(self, gate):
+        import fcntl
+
+        # Arrange (case 20)
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        assert gate.commit() == ""
+        bytes_before = gate.state_file.read_bytes()
+        lock_path = gate.state_file.with_name(gate.state_file.name + ".lock")
+        failed_path = gate.state_file.with_name(gate.state_file.name + ".write-failed")
+        assert not failed_path.exists()
+        # Act: a recorder that cannot take the lock
+        with lock_path.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            gate.run_pre(_TEST_RUN, "toolu_lost")
+            fcntl.flock(held, fcntl.LOCK_UN)
+        # Assert
+        assert gate.state_file.read_bytes() == bytes_before
+        assert len(failed_path.read_text().splitlines()) == 1
+        reason = gate.commit()
+        assert reason == (
+            "VERIFICATION STATE WRITE FAILED\n\n"
+            "A test or lint result could not be recorded (state file locked or unwritable), "
+            "so the recorded results may be out of date.\n"
+            "Re-run the tests and the linter, each as its own command, then commit."
+        )
+        # Act: only the tests are run again
+        gate.ok(_TEST_RUN)
+        # Assert: the lint result is still older than the lost recording
+        assert gate.commit().startswith(_STATE_WRITE_FAILED_RULE)
+        # Act: and the linter
+        gate.ok(_LINT_RUN)
+        # Assert
+        assert gate.commit() == ""
+        assert len(failed_path.read_text().splitlines()) == 1
+
+    def test_a_post_recorder_that_cannot_take_the_lock_is_silent(self, gate):
+        import fcntl
+
+        # Arrange
+        gate.ok(_LINT_RUN)
+        gate.run_pre(_TEST_RUN, "toolu_lost")
+        lock_path = gate.state_file.with_name(gate.state_file.name + ".lock")
+        # Act
+        with lock_path.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            gate.run_post(_TEST_RUN, "toolu_lost")
+            fcntl.flock(held, fcntl.LOCK_UN)
+        # Assert
+        assert gate.status_of("toolu_lost") == "pending"
+        _assert_not_confirmed(gate.commit(), "tests", _TEST_RUN)
+
+    @pytest.mark.parametrize("content", ["", "not a number\n", "\n\n", "1e999\n", "nan\n"])
+    def test_a_failure_file_with_no_readable_time_blocks_nothing(self, gate, content):
+        # Arrange
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        gate.state_file.with_name(gate.state_file.name + ".write-failed").write_text(content)
+        # Act / Assert
+        assert gate.commit() == ""
+
+    def test_a_failure_older_than_both_runs_blocks_nothing(self, gate):
+        # Arrange
+        failed_path = gate.state_file.with_name(gate.state_file.name + ".write-failed")
+        failed_path.write_text(f"{time.time() - 5}\n")
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        # Act / Assert
+        assert gate.commit() == ""
+
+    def test_the_newest_failure_line_is_the_one_that_counts(self, gate):
+        # Arrange
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        failed_path = gate.state_file.with_name(gate.state_file.name + ".write-failed")
+        failed_path.write_text(f"{time.time() - 600}\n{time.time() + 1}\n")
+        # Act / Assert
+        assert gate.commit().startswith(_STATE_WRITE_FAILED_RULE)
+
+    def test_a_deeply_nested_state_file_is_nothing_run_and_is_repaired(self, gate):
+        # Arrange: JSON too deep for the parser
+        gate.state_file.write_text("[" * 100000)
+        # Act
+        reason = gate.commit()
+        # Assert
+        _assert_checklist_missing(reason, tests=True, lint=True)
+        # Act: the recorders replace the file
+        gate.ok(_TEST_RUN)
+        gate.ok(_LINT_RUN)
+        # Assert
+        assert [entry["status"] for entry in gate.entries()] == ["passed", "passed"]
+        assert gate.commit() == ""
+
+    def test_stale_state_is_reset_by_the_recorder(self, gate):
+        # Arrange: nothing was written for more than two hours
+        gate.state_file.write_text(json.dumps({
+            "verifications": [_verification_entry(_LINT_RUN, ["lint"], age_seconds=60)],
+            "last_updated": time.time() - 7201,
+        }))
+        # Act
+        gate.run_pre(_TEST_RUN, "toolu_fresh")
+        # Assert
+        assert [entry["tool_use_id"] for entry in gate.entries()] == ["toolu_fresh"]
+
+    def test_entries_the_recorder_cannot_read_are_dropped_not_fatal(self, gate):
+        # Arrange
+        gate.state_file.write_text(json.dumps({
+            "verifications": ["junk", {"command": _LINT_RUN, "time": "soon"}, None],
+            "last_updated": time.time(),
+        }))
+        # Act
+        gate.run_pre(_TEST_RUN, "toolu_fresh")
+        # Assert
+        assert [entry["tool_use_id"] for entry in gate.entries()] == ["toolu_fresh"]
+        assert not gate.state_file.with_name(gate.state_file.name + ".write-failed").exists()

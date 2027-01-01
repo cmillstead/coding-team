@@ -30,8 +30,9 @@ Routing:
                   in this branch; emits a PreToolUse additionalContext envelope or
                   nothing, never a block)
   - Edit|Write → clean-tree-gate.py (blocking — fires only on the plan
-                  in-progress→complete transition, else silent; runs FIRST so a
-                  write-guard ALLOW advisory can't pass through ahead of it),
+                  in-progress→complete transition, else silent; runs FIRST so
+                  write-guard's non-blocking context (no allow decision) can't
+                  pass through ahead of it),
                   then write-guard.py (blocking guard — verbatim passthrough),
                   then engram-pretool-inject.py (non-blocking injector — runs LAST,
                   only if both guards above stayed silent)
@@ -220,13 +221,10 @@ def main() -> None:
         # SILENT except on a confirmed dirty-completion transition, so running
         # it before write-guard is safe: if silent, write-guard runs normally
         # next; if it blocks, the edit is blocked anyway. It MUST precede
-        # write-guard because write-guard can emit a NON-blocking ALLOW advisory
-        # (e.g. graduated Codex-learning C1 path-trust) on a plan status-flip
-        # edit — and the dispatcher's first-response-wins passthrough would then
-        # exit on that advisory's stdout before clean-tree ever ran, leaking a
-        # dirty completion. (Confirmed against write-guard.py: check_c1_path_trust
-        # is language-agnostic with no file-extension gate, and a Write flip
-        # carries the full plan body, which is full of path tokens.)
+        # write-guard because write-guard can emit non-blocking context — and
+        # the dispatcher's first-response-wins passthrough would then exit on
+        # that context's stdout before clean-tree ever ran, leaking a dirty
+        # completion.
         if not _is_skipped(CLEAN_TREE_GATE, skip):
             stdout, stderr, rc = _run_handler([sys.executable, CLEAN_TREE_GATE], payload)
             if stdout.strip() or rc != 0:
@@ -241,8 +239,8 @@ def main() -> None:
         # Engram delivery injector (NON-blocking) — runs LAST, only if both blocking
         # guards above stayed silent. Emitting the additionalContext envelope is stdout
         # output, so under first-response-wins it MUST be last or it would pre-empt a
-        # guard. (If write-guard emitted a non-blocking ALLOW advisory, its _passthrough
-        # already exited above and the injector is correctly skipped for that call.)
+        # guard. (If write-guard emitted non-blocking context — no allow decision — its
+        # _passthrough already exited above and the injector is skipped for that call.)
         # Same swallow-crash contract as the Read branch: a nonzero injector exit must
         # NOT become the dispatcher's exit code (it would fail every Edit/Write).
         if not _is_skipped(ENGRAM_INJECT, skip):

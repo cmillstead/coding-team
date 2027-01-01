@@ -51,7 +51,7 @@ The planning worker combines disk-loaded criteria with any new criteria generate
 
 ## Step 0.75: Code Intelligence (before writing tasks)
 
-Read `phases/planning-reference.md` and use its Code Intelligence tool table (the `mcp__codesight__query` operations plus the `gh search` and `mcp__context-keep__search_memories` queries) to understand the codebase before decomposing tasks. Do NOT skip codebase analysis — use whichever tools are available.
+Read `phases/planning-reference.md` and use its Code Intelligence tool table (the `mcp__codesight__query` operations plus the `gh search` queries) to understand the codebase before decomposing tasks. Do NOT skip codebase analysis — use whichever tools are available.
 
 ## Pre-Flight: Count Inputs (MANDATORY before dispatching planning worker)
 

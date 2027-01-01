@@ -22,108 +22,17 @@ class CheckResult:
 
     Attributes:
         reason: Human-readable explanation to surface to the author.
-        mode:   "advisory" emits allow+reason; "block" emits block+reason.
+        mode:   "advisory" is delivered to the model as PreToolUse context and
+                makes no permission decision; "block" emits block+reason.
     """
     reason: str
     mode: Literal["advisory", "block"]
 
 
-# ---------------------------------------------------------------------------
-# C1 — single-gate path trust boundary (graduated 2026-06-21)
-# ---------------------------------------------------------------------------
-
-# Verbatim design default from c01-single-gate-path-trust.md line 7.
-_C1_DESIGN_DEFAULT = (
-    "When a task spec introduces a path-shaped field, classify it as "
-    "identifier / filesystem-path / repo-relative and state the validation "
-    "tier for each — never a lone contains('/') check."
-)
-_C1_REASON = f"Graduated Codex learning C1 — {_C1_DESIGN_DEFAULT}"
-
-# Signal 1: path-shaped field / identifier name.
-#
-# Case-SENSITIVE (no re.IGNORECASE) so that path tokens match only as whole
-# words or camelCase/snake components — not as mid-word substrings.
-# re.IGNORECASE would fire on profile, report, repository, directory, redirect,
-# destination, destroy, prefixed, rootkit, turning the reminder into noise.
-#
-# Lowercase branch uses (?<![A-Za-z]) instead of \b because _ is a word char:
-#   \b fails to anchor a token that follows _ (e.g. storage_path — "path" is
-#   preceded by _ so \b sees no word-boundary there). (?<![A-Za-z]) excludes
-#   only letter predecessors, so _path matches but "profile" (p followed by
-#   "rofile") is excluded by (?![a-z]) on the right.
-#
-# (?![a-z]) on both branches rules out mid-word suffixes (report→"eport",
-# directory→"irectory", destination→"estination" are all lowercase continuations).
-_FIELD_NAME_RE = re.compile(
-    # lowercase whole-word OR snake-case component (path, file_path, storage_path, output_path)
-    r"(?<![A-Za-z])(?:path|dir|file|repo|root|prefix|dest|src)(?![a-z])"
-    # capitalized camelCase component (filePath, repoPath, storagePath, pathPrefix)
-    r"|(?:Path|Dir|File|Repo|Root|Prefix|Dest|Src)(?![a-z])"
-)
-
-# Signal 2: path API call tokens. Regex metacharacters (especially the literal
-# "(" in "open(" and "Path(") must be escaped — do not paste them raw into
-# a regex alternation.
-_PATH_CALL_TOKENS = [
-    "path.resolve",
-    "open(",
-    "fs::",
-    "include_str!",
-    "Path(",
-    "join(",
-]
-
-# Signal 3: single-gate contains check in either quote style.
-_SINGLE_GATE_RE = re.compile(
-    r'\.contains\s*\(\s*(?:"/"|\'/\')\s*\)',
-)
-
-
-# Responsibility: C1 — classify path-shaped FIELDS by trust tier; distinct from C17's
-# path-equality comparison (see check_path_safety).
-def check_c1_path_trust(tool_name: str, tool_input: dict) -> CheckResult | None:
-    """Advisory when content contains path-trust C1 signals.
-
-    Fires on ANY of:
-    1. A path-shaped field / identifier name (repoPath, filePath, storagePath, …)
-    2. A path API call (path.resolve, open(, fs::, include_str!, Path(, join()
-    3. A lone .contains("/") or .contains('/') check
-
-    Language-agnostic — no file-extension gate. Broad match is intentional
-    (advisory only; false-positives are acceptable reminders).
-
-    Content source:
-    - Write tool → tool_input["content"]
-    - Edit tool  → tool_input["new_string"]
-    - Any other tool → returns None (nothing to inspect)
-    """
-    if tool_name == "Write":
-        content = tool_input.get("content", "")
-    elif tool_name == "Edit":
-        content = tool_input.get("new_string", "")
-    else:
-        return None
-
-    if not content:
-        return None
-
-    # Signal 1: path-shaped field name
-    if _FIELD_NAME_RE.search(content):
-        return CheckResult(reason=_C1_REASON, mode="advisory")
-
-    # Signal 2: path call tokens (plain substring checks — avoids regex-escaping
-    # issues with literal parentheses and colons)
-    for token in _PATH_CALL_TOKENS:
-        if token in content:
-            return CheckResult(reason=_C1_REASON, mode="advisory")
-
-    # Signal 3: single-gate contains check
-    if _SINGLE_GATE_RE.search(content):
-        return CheckResult(reason=_C1_REASON, mode="advisory")
-
-    return None
-
+# C1 (single-gate path trust) had a check here from 2026-06-21 to 2026-12-30.
+# It matched any content naming a path, file, dir or root in any file type, so
+# delivering it would have put a reminder on most edits. It was removed and C1
+# went back to the live Codex-review set (codex-learnings.d/c01-...md).
 
 # ---------------------------------------------------------------------------
 # C5 — test-hermeticity Python ADVISORY (2026-06-22)
@@ -145,7 +54,7 @@ _C5_REASON = (
 
 
 # Responsibility: C5 (Python + Rust) — author-time advisory; extension-gated FIRST
-# (precision-first, unlike C1's broad all-content match).
+# (precision-first: test files only, never an all-content match).
 def check_c5_test_hermeticity(tool_name: str, tool_input: dict) -> CheckResult | None:
     """C5 (test-hermeticity) ADVISORY — Python and Rust, knowingly non-blocking.
 
@@ -198,7 +107,6 @@ def check_c5_test_hermeticity(tool_name: str, tool_input: dict) -> CheckResult |
 CheckCallable = Callable[[str, dict], "CheckResult | None"]
 
 GRADUATED_CHECKS: list[CheckCallable] = [
-    check_c1_path_trust,
     check_c5_test_hermeticity,   # APPEND — dispatch() is already all-hit
 ]
 

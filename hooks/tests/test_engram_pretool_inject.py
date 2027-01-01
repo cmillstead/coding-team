@@ -2,15 +2,13 @@
 
 No mocks: every engram success/failure is a REAL fake `engram` executable on a
 temp PATH (real subprocess, real stdout/stderr, real JSON parse). One smoke test
-calls the REAL binary if present.
+calls a REAL binary, and only when ENGRAM_PRETOOL_BIN names one.
 
 # mock-ok: the word 'mock' here documents the NO-mock policy; fakes are real scripts
 """
-import hashlib
 import importlib.util
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -19,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import SESSION_STATE_DIR, session_state_key
+
 HOOKS_DIR = Path(__file__).resolve().parent.parent
 INJECTOR = HOOKS_DIR / "engram-pretool-inject.py"
 
@@ -26,13 +26,9 @@ _spec = importlib.util.spec_from_file_location("engram_pretool_inject", INJECTOR
 epi = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(epi)
 
-
-def _real_engram_available() -> bool:
-    """True if the real `engram` binary is resolvable (gates the smoke test below).
-
-    Lives here, not in the shipping hook: it was only ever called by this skip-gate,
-    never in production. Kept adjacent to its sole caller."""
-    return shutil.which("engram") is not None
+# The injector's own seam for the binary it runs. The default suite never sets
+# it, so no test here reaches the real engram or the live knowledge store.
+ENGRAM_BIN_FOR_THE_SMOKE_TEST = os.environ.get("ENGRAM_PRETOOL_BIN", "")
 
 
 def _fake_engram(tmp_path: Path, name: str, body: str) -> Path:
@@ -46,8 +42,7 @@ def _fake_engram(tmp_path: Path, name: str, body: str) -> Path:
 def _dedup_file_for(session_id: str) -> Path:
     """Mirror _lib.state.get_state_file's naming so a test can clean up a subprocess's
     GLOBAL /tmp dedup file (the subprocess hashes ITS env session id, not this process's)."""
-    h = hashlib.sha256(session_id.encode()).hexdigest()[:12]
-    return Path(f"/tmp/{epi.DEDUP_PREFIX}-{h}.json")
+    return SESSION_STATE_DIR / f"{epi.DEDUP_PREFIX}-{session_state_key(session_id)}.json"
 
 
 # ---- _filter_items: score floor + cap -------------------------------------
@@ -196,12 +191,18 @@ def test_run_engram_json_missing_binary_returns_none():
                                 timeout=2.0) is None
 
 
-@pytest.mark.skipif(not _real_engram_available(),
-                    reason="real engram binary not on PATH")
+@pytest.mark.skipif(not ENGRAM_BIN_FOR_THE_SMOKE_TEST,
+                    reason="opt-in: set ENGRAM_PRETOOL_BIN to a real engram binary to run it")
 def test_smoke_real_engram_returns_dict_or_none():
     # Real binary, real call — must never raise; returns a dict or None.
-    out = epi._run_engram_json(["engram", "pretool-context", str(INJECTOR), "--json"], timeout=3.0)
+    out = epi._run_engram_json(
+        [ENGRAM_BIN_FOR_THE_SMOKE_TEST, "pretool-context", str(INJECTOR), "--json"], timeout=3.0)
     assert out is None or isinstance(out, dict)
+
+
+# Injector tunables a live session may export (settings.json `env`); scrubbed from every
+# subprocess env so the tests never inherit the operator's tuning.
+_AMBIENT_TUNABLES = ("ENGRAM_PRETOOL_SCORE_FLOOR", "ENGRAM_PRETOOL_MAX_ITEMS")
 
 
 def _event_json(tool: str, file_path: str) -> str:
@@ -222,6 +223,13 @@ def _run_injector(tmp_path, fake_body, event_json, session_id=None,
     fake = _fake_engram(tmp_path, "engram", fake_body)
     log = tmp_path / "delivery.jsonl"
     env = {**os.environ, "ENGRAM_PRETOOL_BIN": str(fake), "ENGRAM_DELIVERY_LOG": str(log)}
+    # The fixtures (0.48 hit / 0.416 noise) are written against the SHIPPED defaults
+    # (floor 0.45, cap 5). A live session can export its own tuning — e.g. settings.json
+    # `env.ENGRAM_PRETOOL_SCORE_FLOOR=0.60` — which would silently turn every 0.48 "hit"
+    # into a below-floor suppression. Scrub the ambient tunables so the injector under
+    # test always runs on its defaults; a test that wants a value passes it via extra_env.
+    for var in _AMBIENT_TUNABLES:
+        env.pop(var, None)
     # The fake engram is a Python one-liner; its cold-start can exceed the production
     # 2.0s inner timeout under full-suite load, spuriously yielding "engram-error".
     # Raise the injector's inner engram-call timeout for the test harness only. Set
@@ -229,12 +237,19 @@ def _run_injector(tmp_path, fake_body, event_json, session_id=None,
     env["ENGRAM_PRETOOL_INJECT_TIMEOUT_S"] = "10"
     for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "SESSION_ID"):
         env.pop(var, None)
+    made_here = None  # an id nobody else knows: its dedup file is ours to remove
     if not unset_session:
-        env["CLAUDE_CODE_SESSION_ID"] = session_id or f"t-{uuid.uuid4().hex[:12]}"
+        if session_id is None:
+            made_here = session_id = f"t-{uuid.uuid4().hex[:12]}"
+        env["CLAUDE_CODE_SESSION_ID"] = session_id
     if extra_env:
         env.update(extra_env)
-    proc = subprocess.run([sys.executable, str(INJECTOR)], input=event_json,
-                          capture_output=True, text=True, timeout=20, env=env)
+    try:
+        proc = subprocess.run([sys.executable, str(INJECTOR)], input=event_json,
+                              capture_output=True, text=True, timeout=20, env=env)
+    finally:
+        if made_here is not None:
+            _dedup_file_for(made_here).unlink(missing_ok=True)
     return proc, log
 
 
@@ -261,6 +276,17 @@ def test_below_floor_suppresses_and_logs(tmp_path):
     assert proc.returncode == 0
     assert proc.stdout.strip() == ""            # nothing injected
     assert '"reason": "below-floor"' in log.read_text()
+
+
+def test_run_with_a_default_session_id_leaves_no_dedup_file(tmp_path):
+    """`_run_injector` removes the dedup file of the session id it made up itself."""
+    proc, log = _run_injector(tmp_path, _LOW, _event_json("Read", "/f.py"))
+    assert proc.returncode == 0
+    record = json.loads(log.read_text().splitlines()[-1])
+    assert record["reason"] == "below-floor"      # a path that marks the file checked
+    assert record["session_id"].startswith("t-")
+    dedup_file = _dedup_file_for(record["session_id"])
+    assert not dedup_file.exists(), f"left behind: {dedup_file}"
 
 
 def test_dedup_second_identical_call_same_session_emits_nothing(tmp_path):

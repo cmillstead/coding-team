@@ -36,7 +36,6 @@ if str(HOOKS_DIR) not in sys.path:
     sys.path.insert(0, str(HOOKS_DIR))
 
 from _lib.active_plan import _CACHE_ENTRY_VERSION, _compute_signature  # noqa: E402
-from _lib.graduated_checks import check_c1_path_trust  # noqa: E402
 
 
 def _load_write_guard():
@@ -148,6 +147,35 @@ def repo(tmp_path: Path) -> Path:
     """Fresh git repo under tmp_path; tests cd into this for the subprocess."""
     _init_repo(tmp_path)
     return tmp_path
+
+
+def _make_plain_repo_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """New empty numbered dir under pytest's basetemp whose path is not test-like.
+
+    The assertion is the contract. If it fails, the basetemp itself looks like
+    a test path on this machine; fix the basetemp, do not weaken it.
+    """
+    path = tmp_path_factory.mktemp("ctmig")
+    probe_path = path / "migrations" / "001_init.sql"
+    assert not _WRITE_GUARD.is_test_file(str(probe_path)), (
+        f"plain_repo_dir path looks like a test path, so the migration gate "
+        f"would be skipped: {probe_path}"
+    )
+    return path
+
+
+@pytest.fixture
+def plain_repo_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Empty dir, unique to this test, whose path does NOT look like a test path.
+
+    For the migration-gate tests. `tmp_path` is named after the test
+    (`test_blocks_edit0/...`), which matches `is_test_file()`, and
+    `check_migration()` exempts test files, so the gate would never run and the
+    test would pass for nothing. `mktemp("ctmig")` gives a numbered dir under
+    pytest's basetemp instead: no two tests and no two concurrent runs share it
+    (a fixed `/tmp/ct_*` path let one run delete another's repo mid-test).
+    """
+    return _make_plain_repo_dir(tmp_path_factory)
 
 
 # ---------------------------------------------------------------------------
@@ -1161,12 +1189,12 @@ class TestPhase5OverrideEscapeHatch:
 
 
 def _assert_allowed(parsed, stdout, stderr, rc, what: str) -> None:
-    """Assert the hook ALLOWED — silently, or with an advisory allow.
+    """Assert the hook ALLOWED — silently, or with decision-free context.
 
     Closes the vacuous-positive trap (an import-time crash also yields
     `parsed is None`) WITHOUT asserting a silence the hook never promised:
-    check_identity_framing emits an advisory allow on agents/*.md and
-    SKILL.md edits that lack identity framing.
+    a Write of an agents/*.md or SKILL.md file that lacks identity framing is
+    answered with PreToolUse context, which carries no decision at all.
     """
     assert rc == 0, f"{what}: hook exited {rc}, stderr={stderr!r}"
     assert "Traceback" not in stderr, f"{what}: hook crashed — {stderr!r}"
@@ -1175,8 +1203,11 @@ def _assert_allowed(parsed, stdout, stderr, rc, what: str) -> None:
             f"{what}: no JSON decision but stdout was not empty — {stdout!r}"
         )
     else:
-        assert parsed.get("decision") == "allow", (
-            f"{what}: expected an allow decision, got {stdout!r}"
+        assert set(parsed) == {"hookSpecificOutput"}, (
+            f"{what}: expected silence or decision-free context, got {stdout!r}"
+        )
+        assert set(parsed["hookSpecificOutput"]) == {"hookEventName", "additionalContext"}, (
+            f"{what}: context must carry no permissionDecision, got {stdout!r}"
         )
 
 
@@ -1705,20 +1736,33 @@ class TestTargetScopedRootResolution:
 # ---------------------------------------------------------------------------
 
 
+class TestPlainRepoDir:
+    """`plain_repo_dir` hands every test its own repo dir with a non-test-like path."""
+
+    def test_plain_repo_dir_is_unique_and_not_test_like(
+        self, plain_repo_dir: Path, tmp_path_factory: pytest.TempPathFactory
+    ):
+        """The fixture's dir and a second dir from the same helper differ and are usable."""
+        second_dir = _make_plain_repo_dir(tmp_path_factory)
+
+        assert plain_repo_dir != second_dir
+        for repo_dir in (plain_repo_dir, second_dir):
+            assert repo_dir.is_dir()
+            assert list(repo_dir.iterdir()) == []
+            migration = repo_dir / "migrations" / "001_init.sql"
+            assert not _WRITE_GUARD.is_test_file(str(migration))
+
+
 class TestMigrationGuard:
-    def test_blocks_edit_to_existing_tracked_migration(self):
+    def test_blocks_edit_to_existing_tracked_migration(self, plain_repo_dir: Path):
         """Tracked migration file -> blocked even with no active plan.
 
-        Uses a fixed non-test-like path under /tmp/ct_migration_repo so the
-        path does not match is_test_file() patterns (pytest tmp_path generates
-        paths like test_blocks_edit0/... which do match, and the new test-file
-        exemption in check_migration() would then correctly allow them).
+        Uses `plain_repo_dir` so the path does not match is_test_file()
+        patterns (pytest tmp_path generates paths like test_blocks_edit0/...
+        which do match, and the test-file exemption in check_migration() would
+        then correctly allow them).
         """
-        import shutil
-        repo = Path("/tmp/ct_migration_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             migration_dir = repo / "migrations"
@@ -1801,16 +1845,12 @@ class TestMigrationGuard:
                 f"got {stdout!r}"
             )
 
-    def test_migration_blocked_without_override(self):
+    def test_migration_blocked_without_override(self, plain_repo_dir: Path):
         """Tracked migration file is BLOCKED when WRITE_GUARD_ALLOW_MIGRATION_EDIT is unset.
 
         Confirms the default deny behavior (regression guard for the escape hatch).
         """
-        import shutil
-        repo = Path("/tmp/ct_migration_override_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             migration_dir = repo / "migrations"
@@ -1851,17 +1891,13 @@ class TestMigrationGuard:
         finally:
             shutil.rmtree(repo, ignore_errors=True)
 
-    def test_migration_allowed_with_override_env(self):
+    def test_migration_allowed_with_override_env(self, plain_repo_dir: Path):
         """WRITE_GUARD_ALLOW_MIGRATION_EDIT=1 allows editing a tracked migration.
 
         This is the sanctioned escape hatch for user-approved migration edits
         (e.g. adding idempotency guards), mirroring WRITE_GUARD_ALLOW_INSTRUCTION_EDIT.
         """
-        import shutil
-        repo = Path("/tmp/ct_migration_override_allow_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             migration_dir = repo / "migrations"
@@ -1902,17 +1938,13 @@ class TestMigrationGuard:
         finally:
             shutil.rmtree(repo, ignore_errors=True)
 
-    def test_block_message_names_migration_override_env(self):
+    def test_block_message_names_migration_override_env(self, plain_repo_dir: Path):
         """Block message on a migration edit must mention WRITE_GUARD_ALLOW_MIGRATION_EDIT.
 
         The sanctioned path must be visible in the block output so the operator
         knows how to proceed for a legitimate user-approved edit.
         """
-        import shutil
-        repo = Path("/tmp/ct_migration_msg_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             migration_dir = repo / "migrations"
@@ -1964,7 +1996,7 @@ class TestMigrationCommitHistory:
     file with no commit history is not yet deployed and stays editable.
 
     Direct-unit rows call `_has_commit_history()`; the end-to-end rows drive
-    the whole hook and deliberately use fixed non-test-like /tmp repo paths so
+    the whole hook and deliberately use the `plain_repo_dir` fixture so
     the migration path does not match `is_test_file()` (pytest tmp_path dirs
     contain `test_` segments, which would trigger the test-file exemption and
     make the migration gate never run — a vacuous pass). No active plan is
@@ -2053,12 +2085,9 @@ class TestMigrationCommitHistory:
             os.environ["PATH"] = saved_path
 
     # --- end-to-end rows --------------------------------------------------
-    def test_staged_migration_allowed(self):
+    def test_staged_migration_allowed(self, plain_repo_dir: Path):
         """Staged-but-never-committed migration -> ALLOW (the TRK-091 fix)."""
-        repo = Path("/tmp/ct_migration_staged_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             readme = repo / "README.md"
@@ -2081,12 +2110,9 @@ class TestMigrationCommitHistory:
         finally:
             shutil.rmtree(repo, ignore_errors=True)
 
-    def test_committed_migration_blocked(self):
+    def test_committed_migration_blocked(self, plain_repo_dir: Path):
         """Committed migration -> BLOCK (both-direction pair for staged-ALLOW)."""
-        repo = Path("/tmp/ct_migration_committed_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             migration = repo / "migrations" / "011_new.py"
@@ -2106,12 +2132,9 @@ class TestMigrationCommitHistory:
         finally:
             shutil.rmtree(repo, ignore_errors=True)
 
-    def test_untracked_migration_allowed(self):
+    def test_untracked_migration_allowed(self, plain_repo_dir: Path):
         """Untracked (never-added) migration -> ALLOW."""
-        repo = Path("/tmp/ct_migration_untracked_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             readme = repo / "README.md"
@@ -2133,12 +2156,9 @@ class TestMigrationCommitHistory:
         finally:
             shutil.rmtree(repo, ignore_errors=True)
 
-    def test_non_migration_staged_allowed(self):
+    def test_non_migration_staged_allowed(self, plain_repo_dir: Path):
         """A staged NON-migration file -> ALLOW (migration guard never fires)."""
-        repo = Path("/tmp/ct_nonmigration_staged_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             src = repo / "src" / "app.py"
@@ -2157,12 +2177,9 @@ class TestMigrationCommitHistory:
         finally:
             shutil.rmtree(repo, ignore_errors=True)
 
-    def test_committed_migration_allowed_with_override(self):
+    def test_committed_migration_allowed_with_override(self, plain_repo_dir: Path):
         """Committed migration + WRITE_GUARD_ALLOW_MIGRATION_EDIT=1 -> ALLOW."""
-        repo = Path("/tmp/ct_migration_override091_repo")
-        if repo.exists():
-            shutil.rmtree(repo)
-        repo.mkdir(parents=True)
+        repo = plain_repo_dir
         try:
             _init_repo(repo)
             migration = repo / "migrations" / "013_new.py"
@@ -2221,26 +2238,92 @@ class TestNoMocksGuard:
 # ---------------------------------------------------------------------------
 
 
-class TestIdentityFramingAdvisory:
-    def test_advisory_for_agent_file_without_identity(self):
-        """Agent file lacking identity framing produces an advisory, not a block.
+def _pretooluse_event(tool_name: str, tool_input: dict, cwd: Path) -> dict:
+    """A PreToolUse event with the fields Claude Code sends alongside the tool call."""
+    return {
+        "session_id": "write-guard-test",
+        "hook_event_name": "PreToolUse",
+        "cwd": str(cwd),
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+    }
 
-        Run outside any git repo so the Phase 5 guard is dormant — this isolates
-        the identity-framing check.
+
+def _assert_delivered_context(parsed, stdout: str, stderr: str, rc: int, needle: str) -> str:
+    """Assert the hook answered with ONE context object and no decision; return its text.
+
+    The shape is the one Claude Code delivers to the model:
+    {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": ...}}.
+    """
+    assert rc == 0, f"hook exited {rc}, stderr={stderr!r}"
+    lines = [line for line in stdout.strip().splitlines() if line.strip()]
+    assert len(lines) == 1, f"expected exactly 1 JSON line, got {len(lines)}: {stdout!r}"
+    assert parsed is not None, f"stdout is not JSON: {stdout!r}"
+    assert set(parsed) == {"hookSpecificOutput"}, (
+        f"context must carry no top-level decision/reason, got {stdout!r}"
+    )
+    specific = parsed["hookSpecificOutput"]
+    assert set(specific) == {"hookEventName", "additionalContext"}, (
+        f"context must carry no permissionDecision, got {stdout!r}"
+    )
+    assert specific["hookEventName"] == "PreToolUse"
+    text = specific["additionalContext"]
+    assert needle in text, f"{needle!r} missing from delivered context: {text!r}"
+    return text
+
+
+def _assert_silent(stdout: str, stderr: str, rc: int) -> None:
+    """Assert the hook ran to the end and said nothing (not a crash, not a block)."""
+    assert rc == 0, f"hook exited {rc}, stderr={stderr!r}"
+    assert "Traceback" not in stderr, f"hook crashed: {stderr!r}"
+    assert stdout == "", f"expected no stdout, got {stdout!r}"
+
+
+class TestIdentityFramingAdvisory:
+    """Identity framing is judged on a whole file (Write), never on an Edit fragment."""
+
+    def test_write_of_agent_file_without_identity_delivers_context(self, repo: Path):
+        """Write of agents/x.md whose body does not open with "You are" reaches the model.
+
+        No in-progress plan in `repo`, so the Phase 5 guard is dormant and the
+        identity check is the only thing that can answer.
         """
-        import os
-        event = {
-            "tool_name": "Write",
-            "tool_input": {
-                "file_path": os.path.expanduser("~/.claude/agents/ct-foo.md"),
-                "content": "# Agent\nDo some stuff.",
+        agent = repo / "agents" / "x.md"
+        event = _pretooluse_event(
+            "Write",
+            {"file_path": str(agent), "content": "# Agent\n\nDo some stuff.\n"},
+            repo,
+        )
+        parsed, stdout, stderr, rc = _run(event, cwd=repo)
+        _assert_delivered_context(parsed, stdout, stderr, rc, "Identity framing missing")
+
+    def test_write_of_agent_file_with_identity_is_silent(self, repo: Path):
+        """The same Write with a framed body says nothing — the check is not always-on."""
+        agent = repo / "agents" / "x.md"
+        event = _pretooluse_event(
+            "Write",
+            {"file_path": str(agent), "content": "# Agent\n\nYou are the reviewer.\n"},
+            repo,
+        )
+        _parsed, stdout, stderr, rc = _run(event, cwd=repo)
+        _assert_silent(stdout, stderr, rc)
+
+    def test_edit_of_agent_file_mid_file_is_silent(self, repo: Path):
+        """An Edit shows only `new_string`, which cannot say how the file opens."""
+        agent = repo / "agents" / "x.md"
+        agent.parent.mkdir(parents=True)
+        agent.write_text("# Agent\n\nYou are the reviewer.\n\n## Steps\n\n1. Look.\n")
+        event = _pretooluse_event(
+            "Edit",
+            {
+                "file_path": str(agent),
+                "old_string": "1. Look.",
+                "new_string": "1. Look twice.",
             },
-        }
-        parsed, _stdout, _stderr, _rc = _run(event, cwd=Path("/tmp"))
-        if parsed:
-            assert parsed.get("decision") != "block"
-            if "reason" in parsed:
-                assert "identity" in parsed["reason"].lower()
+            repo,
+        )
+        _parsed, stdout, stderr, rc = _run(event, cwd=repo)
+        _assert_silent(stdout, stderr, rc)
 
 
 # ---------------------------------------------------------------------------
@@ -2270,114 +2353,81 @@ class TestNormalFileAllowed:
 
 
 # ---------------------------------------------------------------------------
-# Graduated C1 check integration — single-emission, aggregated advisory
+# Delivered context — path safety (C17), C5, and their single aggregated emission
 # ---------------------------------------------------------------------------
 
 
-class TestGraduatedC1Advisory:
-    """C1 graduated check wired into write-guard.py produces exactly ONE JSON object."""
+class TestDeliveredContext:
+    """write-guard's reminders reach the model as ONE PreToolUse context object."""
 
-    def test_c1_signal_edit_produces_single_json_object(self):
-        """An Edit with a C1 signal produces exactly one JSON object: allow + reason."""
-        event = {
-            "tool_name": "Edit",
-            "tool_input": {
-                "file_path": "/tmp/src/config.ts",
-                "new_string": "interface Options { repoPath: string; }\n",
-            },
-        }
-        parsed, stdout, _stderr, _rc = _run(event)
-        # Exactly one JSON object (not two, not zero)
-        lines = [line for line in stdout.strip().splitlines() if line.strip()]
-        assert len(lines) == 1, f"Expected exactly 1 JSON line, got {len(lines)}: {stdout!r}"
-        assert parsed is not None
-        assert parsed["decision"] == "allow"
-        assert "C1" in parsed.get("reason", "") or "Codex" in parsed.get("reason", "")
-
-    def test_path_safety_and_c1_cofiring_produces_single_json_object(self, repo: Path):
-        """A .py Edit matching both path-safety AND C1 emits exactly ONE JSON object.
-
-        path.startswith( triggers the path-safety advisory (string op on path).
-        repoPath triggers the C1 advisory.
-        Single-emission rule: both reasons must be in the one JSON reason string.
-        """
+    def test_write_of_py_with_startswith_on_path_delivers_path_safety(self, repo: Path):
+        """A .py Write that compares a path with .startswith() gets the C17 reminder."""
         src = repo / "src" / "guard.py"
-        src.parent.mkdir(parents=True)
-        src.write_text("x = 1\n")
-
-        # Combine: path-safety signal (startswith on a path string) + C1 signal (repoPath)
-        new_content = "def check(repoPath: str) -> bool:\n    return repoPath.startswith('/home')\n"
-
-        event = {
-            "tool_name": "Edit",
-            "tool_input": {
-                "file_path": str(src),
-                "new_string": new_content,
-            },
-        }
-        parsed, stdout, _stderr, _rc = _run(event, cwd=repo)
-        lines = [line for line in stdout.strip().splitlines() if line.strip()]
-        assert len(lines) == 1, (
-            f"Expected exactly 1 JSON line (single-emission), got {len(lines)}: {stdout!r}"
+        content = (
+            "def inside(repo_path, root):\n"
+            "    if repo_path.startswith(root):\n"
+            "        return True\n"
+            "    return False\n"
         )
-        assert parsed is not None
-        assert parsed["decision"] == "allow"
-        reason = parsed.get("reason", "")
-        # Both advisories must appear in the single aggregated reason
-        assert "startswith" in reason or "path" in reason.lower(), (
-            f"Path-safety text missing from reason: {reason!r}"
-        )
-        assert "C1" in reason or "Codex" in reason or "contains" in reason, (
-            f"C1 text missing from reason: {reason!r}"
-        )
+        event = _pretooluse_event("Write", {"file_path": str(src), "content": content}, repo)
+        parsed, stdout, stderr, rc = _run(event, cwd=repo)
+        _assert_delivered_context(parsed, stdout, stderr, rc, "Path safety advisory")
 
-    def test_c1_and_c5_cofiring_on_py_test_edit_single_json(self, repo: Path):
-        """An Edit to a tests/test_x.py triggering BOTH C1 and C5 -> exactly ONE JSON line.
+    def test_write_of_test_file_opening_real_db_delivers_c5(self, repo: Path):
+        """A tests/test_x.py Write that opens a persistent DB path gets the C5 reminder.
 
-        C1 fires on open( (a path-call token).
-        C5 fires on ungated sqlite3.connect("/var/...") in a test file.
-        Single-emission contract: both reasons must appear in the ONE aggregated JSON.
-        This locks that appending C5 to GRADUATED_CHECKS did not break single-emission
-        aggregation through write-guard's dispatch.
+        Same positive input as test_c5_detect.py::test_persistent_sqlite_path_fires.
         """
-        tests_dir = repo / "tests"
-        tests_dir.mkdir(parents=True)
-        test_file = tests_dir / "test_x.py"
-        test_file.write_text("x = 1\n")
-
-        # new_string triggers BOTH:
-        #   C1 — open( is a path-call token (Signal 2)
-        #   C5 — ungated sqlite3.connect("/var/lib/app/data.db") in a test file
-        new_content = (
-            'def test_real():\n'
+        test_file = repo / "tests" / "test_x.py"
+        content = (
+            "def test_db():\n"
             '    conn = sqlite3.connect("/var/lib/app/data.db")\n'
-            '    with open("/var/lib/app/cfg.json") as f:\n'
-            '        data = f.read()\n'
-            '    conn.close()\n'
         )
+        event = _pretooluse_event(
+            "Write", {"file_path": str(test_file), "content": content}, repo
+        )
+        parsed, stdout, stderr, rc = _run(event, cwd=repo)
+        _assert_delivered_context(parsed, stdout, stderr, rc, "C5")
 
-        event = {
-            "tool_name": "Edit",
-            "tool_input": {
-                "file_path": str(test_file),
-                "new_string": new_content,
-            },
-        }
-        parsed, stdout, _stderr, _rc = _run(event, cwd=repo)
-        lines = [line for line in stdout.strip().splitlines() if line.strip()]
-        assert len(lines) == 1, (
-            f"Expected exactly 1 JSON line (single-emission), got {len(lines)}: {stdout!r}"
+    def test_write_of_markdown_naming_a_file_path_is_silent(self, repo: Path):
+        """Prose that merely mentions paths gets no reminder — the C1 check is gone.
+
+        This content hit every C1 signal: the words `file` and `path`, `open(`,
+        `join(` and a lone `.contains("/")`.
+        """
+        notes = repo / "notes.md"
+        content = (
+            "# Notes\n\n"
+            "Give the file path to open(), then join( the dir and the root.\n"
+            'A lone value.contains("/") check is not enough.\n'
         )
-        assert parsed is not None
-        assert parsed["decision"] == "allow"
-        reason = parsed.get("reason", "")
-        # Both C1 and C5 advisories must appear in the single aggregated reason
-        assert "C1" in reason or "Codex" in reason or "open(" in reason, (
-            f"C1 text missing from aggregated reason: {reason!r}"
+        event = _pretooluse_event("Write", {"file_path": str(notes), "content": content}, repo)
+        _parsed, stdout, stderr, rc = _run(event, cwd=repo)
+        _assert_silent(stdout, stderr, rc)
+
+    def test_path_safety_and_c5_cofiring_is_one_context_object(self, repo: Path):
+        """An Edit that trips BOTH path safety and C5 emits ONE object carrying both.
+
+        Two JSON objects on stdout are not a valid hook answer, so the reasons
+        are joined into a single emission.
+        """
+        test_file = repo / "tests" / "test_x.py"
+        test_file.parent.mkdir(parents=True)
+        test_file.write_text("x = 1\n")
+        new_content = (
+            "def test_real(db_path):\n"
+            '    assert db_path.startswith("/var")\n'
+            '    conn = sqlite3.connect("/var/lib/app/data.db")\n'
+            "    conn.close()\n"
         )
-        assert "C5" in reason or "hermeticity" in reason or "test-hermeticity" in reason, (
-            f"C5 text missing from aggregated reason: {reason!r}"
+        event = _pretooluse_event(
+            "Edit",
+            {"file_path": str(test_file), "old_string": "x = 1\n", "new_string": new_content},
+            repo,
         )
+        parsed, stdout, stderr, rc = _run(event, cwd=repo)
+        text = _assert_delivered_context(parsed, stdout, stderr, rc, "Path safety advisory")
+        assert "C5" in text, f"C5 text missing from the aggregated context: {text!r}"
 
     def test_blocking_guard_still_emits_single_block(self, repo: Path):
         """A phase5-blocked file emits a single block — no advisory leaked alongside.
@@ -2395,7 +2445,6 @@ class TestGraduatedC1Advisory:
         # _run merges this over os.environ, so "0" wins even if the session has "1".
         env = {"WRITE_GUARD_ALLOW_INSTRUCTION_EDIT": "0"}
 
-        # Includes a C1 signal — but block takes precedence
         event = {
             "tool_name": "Edit",
             "tool_input": {
@@ -2457,14 +2506,14 @@ class TestConftestEnvScrub:
             "tool_name": "Edit",
             "tool_input": {"file_path": str(skill_md), "new_string": "altered"},
         }
-        parsed, stdout, _stderr, _rc = _run(
+        parsed, stdout, stderr, rc = _run(
             event, cwd=repo, env={"WRITE_GUARD_ALLOW_INSTRUCTION_EDIT": "1"}
         )
-        assert parsed is not None, f"hook produced no parseable JSON: {stdout!r}"
-        if parsed is not None:
-            assert parsed.get("decision") != "block", (
-                f"explicit WRITE_GUARD_ALLOW_INSTRUCTION_EDIT=1 must allow edit, got {stdout!r}"
-            )
+        # The same Edit without the flag is blocked
+        # (test_scrub_flows_into_subprocess_no_env_override), so a clean silent
+        # exit here is the flag being honored, not a hook that never ran.
+        _assert_allowed(parsed, stdout, stderr, rc,
+                        "explicit WRITE_GUARD_ALLOW_INSTRUCTION_EDIT=1 must allow the edit")
 
     def test_scrub_flows_into_subprocess_no_env_override(self, repo: Path):
         """PROCESS-LEVEL proof: scrubbed os.environ propagates into hook subprocess.
@@ -2501,104 +2550,41 @@ class TestConftestEnvScrub:
 
 
 # ---------------------------------------------------------------------------
-# C17 / C1 cross-tests — direct-call verification of non-overlapping triggers
+# C17 path safety — direct-call verification of its trigger surface
 # ---------------------------------------------------------------------------
 
 
-class TestC17C1CrossResponsibility:
-    """Cross-tests verifying that check_path_safety (C17) and check_c1_path_trust (C1)
-    have distinct and non-overlapping trigger surfaces on key inputs.
+class TestPathSafetyTriggerSurface:
+    """check_path_safety (C17) fires on a string op on a path, not on a path-shaped name."""
 
-    These call both functions directly and assert their ACTUAL observed returns —
-    no assumed isolation. The integration (single-emission) contract is separately
-    locked by test_path_safety_and_c1_cofiring_produces_single_json_object.
-    """
+    def test_path_shaped_name_without_string_op_does_not_fire(self):
+        """A plain assignment to a path-shaped name is not a string op on a path."""
+        tool_input = {"file_path": "/tmp/example.py", "new_string": "repoPath = compute()\n"}
 
-    def test_c1_only_path_shaped_field_no_string_op(self):
-        """C1-only trigger: a path-shaped field name with no string ops on it.
-
-        repoPath triggers C1's _FIELD_NAME_RE (camelCase 'Path' component).
-        check_path_safety finds no PATH_SAFETY_PATTERNS match (no .startswith,
-        no string-in-path literal, no f-string path join) so returns None.
-
-        Arrange: content is a plain assignment — path-shaped name, pure assignment.
-        Act: call both functions directly with a .py file.
-        Assert: C1 fires (non-None), path_safety does not (None).
-        """
-        # Arrange
-        content = "repoPath = compute()\n"
-        tool_input = {"file_path": "/tmp/example.py", "new_string": content}
-
-        # Act
-        c1_result = check_c1_path_trust("Edit", tool_input)
         ps_result = _WRITE_GUARD.check_path_safety("Edit", tool_input)
 
-        # Assert
-        assert c1_result is not None, (
-            "C1 must fire on 'repoPath = compute()' — got None"
-        )
         assert ps_result is None, (
             f"check_path_safety must not fire on a plain assignment with no string op — got: {ps_result!r}"
         )
 
-    def test_path_safety_fires_embedded_token_c1_does_not(self):
-        """path-safety trigger: embedded token where C1's component-boundary regex misses.
-
-        'filepath.startswith(\"/etc\")' — 'path' is preceded by 'file' (not a boundary
-        per _FIELD_NAME_RE's (?<![A-Za-z]) lookbehind), so C1 returns None.
-        check_path_safety matches the .startswith() pattern regardless of the token.
-
-        Empirically observed: C1 returns None, path_safety returns non-None.
-
-        Arrange: content uses filepath.startswith (embedded token, no C1 boundary).
-        Act: call both functions directly.
-        Assert: path_safety fires, C1 returns None (empirically confirmed).
-        """
-        # Arrange
+    def test_startswith_on_embedded_path_token_fires(self):
+        """`filepath.startswith(` fires even though `path` is not its own word."""
         content = 'if filepath.startswith("/etc"):\n    pass\n'
         tool_input = {"file_path": "/tmp/example.py", "new_string": content}
 
-        # Act
         ps_result = _WRITE_GUARD.check_path_safety("Edit", tool_input)
-        c1_result = check_c1_path_trust("Edit", tool_input)
 
-        # Assert
         assert ps_result is not None, (
             "check_path_safety must fire on filepath.startswith — got None"
         )
-        # C1 returns None: 'filepath' has 'file' immediately before 'path' (no boundary).
-        # This is the observed behavior — do not assume clean exclusion; record it here.
-        assert c1_result is None, (
-            f"C1 observed to return None for 'filepath' (no component boundary) — got: {c1_result!r}"
-        )
 
-    def test_cofiring_direct_call_both_checks_fire(self):
-        """Co-firing: a .py file with both a C1 field trigger AND a path string op.
-
-        repoPath (C1 camelCase signal) + repoPath.startswith('/home') (path-safety signal).
-        Both functions must return non-None when called directly.
-
-        This complements test_path_safety_and_c1_cofiring_produces_single_json_object
-        which verifies the single-emission integration contract via subprocess.
-        That test locks the aggregation behaviour; this test locks the direct-call
-        both-fire result that makes the aggregation meaningful.
-
-        Arrange: content triggers both C1 (repoPath field name) and path_safety (.startswith).
-        Act: call both functions directly.
-        Assert: both return non-None.
-        """
-        # Arrange
+    def test_startswith_on_camel_case_path_name_fires(self):
+        """`repoPath.startswith(` fires: the pattern is case-insensitive."""
         content = "def check(repoPath: str) -> bool:\n    return repoPath.startswith('/home')\n"
         tool_input = {"file_path": "/tmp/guard.py", "new_string": content}
 
-        # Act
-        c1_result = check_c1_path_trust("Edit", tool_input)
         ps_result = _WRITE_GUARD.check_path_safety("Edit", tool_input)
 
-        # Assert: both fire (direct-call confirmation of co-firing)
-        assert c1_result is not None, (
-            "C1 must fire on 'repoPath' — got None"
-        )
         assert ps_result is not None, (
             "check_path_safety must fire on 'repoPath.startswith' — got None"
         )
@@ -2817,13 +2803,41 @@ class TestPaulPhaseGateNonPaulPaths:
 class TestPaulPhaseGateOverride:
     """WRITE_GUARD_ALLOW_PHASE_SKIP env var overrides the gate."""
 
-    def test_override_allows_blocked_discovery_write(self, tmp_path: Path):
+    @pytest.fixture(autouse=True)
+    def temp_home(self, tmp_path: Path):
+        """Point HOME at a temp dir so an override never logs to the real audit log.
+
+        Every override that would have blocked appends one line to
+        `$HOME/.claude/security/phase-gate-overrides.log`. HOME is a real seam
+        (the hook resolves the path when it logs), so no test in this class may
+        run against the real HOME.
+        """
+        home = tmp_path / "home"
+        home.mkdir()
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            yield home
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+    @staticmethod
+    def _override_log_lines(home: Path) -> list[str]:
+        """Lines of the override log under `home` (empty when it was never written)."""
+        override_log = home / ".claude" / "security" / "phase-gate-overrides.log"
+        return override_log.read_text().splitlines() if override_log.exists() else []
+
+    def test_override_allows_blocked_discovery_write(self, tmp_path: Path, temp_home: Path):
         """WRITE_GUARD_ALLOW_PHASE_SKIP=1 allows DISCOVERY.md write when ASSUMPTIONS absent."""
         phase_dir = _make_paul_phase_dir(tmp_path)
         file_path = str(phase_dir / "DISCOVERY.md")
         # Without override: should block
         result_no_override = _WRITE_GUARD.check_paul_phase_gate(file_path)
         assert result_no_override is not None, "Sanity: should block without override"
+        assert self._override_log_lines(temp_home) == []
         # With override: should allow
         old = os.environ.pop("WRITE_GUARD_ALLOW_PHASE_SKIP", None)
         try:
@@ -2835,8 +2849,11 @@ class TestPaulPhaseGateOverride:
             else:
                 os.environ.pop("WRITE_GUARD_ALLOW_PHASE_SKIP", None)
         assert result is None, f"WRITE_GUARD_ALLOW_PHASE_SKIP=1 must allow the write, got: {result!r}"
+        lines = self._override_log_lines(temp_home)
+        assert len(lines) == 1, f"override not logged once under the temp HOME: {lines}"
+        assert file_path in lines[0]
 
-    def test_override_allows_blocked_plan_write(self, tmp_path: Path):
+    def test_override_allows_blocked_plan_write(self, tmp_path: Path, temp_home: Path):
         """WRITE_GUARD_ALLOW_PHASE_SKIP=1 allows PLAN write when GROUND absent."""
         phase_dir = _make_paul_phase_dir(tmp_path)
         file_path = str(phase_dir / "03-01-PLAN.md")
@@ -2850,14 +2867,22 @@ class TestPaulPhaseGateOverride:
             else:
                 os.environ.pop("WRITE_GUARD_ALLOW_PHASE_SKIP", None)
         assert result is None, f"WRITE_GUARD_ALLOW_PHASE_SKIP=1 must allow PLAN write, got: {result!r}"
+        lines = self._override_log_lines(temp_home)
+        assert len(lines) == 1, f"override not logged once under the temp HOME: {lines}"
+        assert file_path in lines[0]
 
-    def test_override_log_written_when_gate_would_block(self, tmp_path: Path):
-        """When override is active and gate would block, a log line is appended."""
+    def test_override_log_written_when_gate_would_block(
+        self, tmp_path: Path, temp_home: Path
+    ):
+        """When override is active and gate would block, a log line is appended.
+
+        The log path is resolved from HOME at the moment of the override, so
+        the line lands under the temp HOME, never in the real audit log.
+        """
         phase_dir = _make_paul_phase_dir(tmp_path)
         file_path = str(phase_dir / "DISCOVERY.md")
-        # Temporarily patch the log path by setting env var override + checking log
-        # Since the log path is hardcoded to ~/.claude/security/..., we verify
-        # the function returns None under override (log append is best-effort).
+        override_log = temp_home / ".claude" / "security" / "phase-gate-overrides.log"
+        assert not override_log.exists()
         old = os.environ.pop("WRITE_GUARD_ALLOW_PHASE_SKIP", None)
         try:
             os.environ["WRITE_GUARD_ALLOW_PHASE_SKIP"] = "1"
@@ -2867,8 +2892,13 @@ class TestPaulPhaseGateOverride:
                 os.environ["WRITE_GUARD_ALLOW_PHASE_SKIP"] = old
             else:
                 os.environ.pop("WRITE_GUARD_ALLOW_PHASE_SKIP", None)
-        # Primary assertion: gate returns None under override
         assert result is None, f"Override must allow, got: {result!r}"
+        assert override_log.exists(), (
+            f"override was not logged under the temp HOME: {override_log}"
+        )
+        lines = override_log.read_text().splitlines()
+        assert len(lines) == 1
+        assert file_path in lines[0]
 
 
 class TestPaulPhaseGateFailOpen:
@@ -2897,7 +2927,6 @@ class TestPaulPhaseGateFailOpen:
         # a path that has .paul/phases segment but can't be stat'd
         file_path = str(phase_dir / "GROUND.md")
         # Remove the phase dir so stat will fail
-        import shutil
         shutil.rmtree(str(phase_dir))
         try:
             _WRITE_GUARD.check_paul_phase_gate(file_path)

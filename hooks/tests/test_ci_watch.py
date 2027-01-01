@@ -576,13 +576,23 @@ def test_prompt_dispatcher_wires_inject_last_and_guard_first():
     assert [p for p in PD.HOOK_PATHS if Path(p).name == "ci-watch-inject.py"] == [PD.HOOK_PATHS[-1]]
 
 
-def test_posttooluse_missing_handler_does_not_block(run_hook, make_event):
-    # A registered Bash handler that is not on disk (ci-watch-arm.py is not deployed
-    # to ~/.claude/hooks in this checkout) must NOT be misread as an exit-2 block:
-    # `python3 <missing>` exits 2, which the dispatcher now skips rather than
-    # propagating. An innocuous Bash PostToolUse therefore exits 0, never 2.
-    result = run_hook("posttooluse-dispatcher.py", make_event("Bash", command="git status"))
+def test_posttooluse_missing_handler_does_not_block(fake_hooks_home, make_event):
+    # A registered Bash handler that is not on disk must NOT be misread as an
+    # exit-2 block: `python3 <missing>` exits 2, which the dispatcher skips rather
+    # than propagating. ci-watch-arm.py IS deployed to ~/.claude/hooks, so the
+    # missing handler is made here: the dispatcher runs from a copy of the hooks
+    # dir with that one file deleted, under that copy's HOME. (Under the real HOME
+    # the live ci-watch-arm.py would run and sweep ~/.claude/ci-watch/armed/.)
+    hooks_copy = fake_hooks_home / ".claude" / "hooks"
+    (hooks_copy / "ci-watch-arm.py").unlink()
+    result = subprocess.run(
+        [sys.executable, str(hooks_copy / "posttooluse-dispatcher.py")],
+        input=json.dumps(make_event("Bash", command="git status")),
+        capture_output=True, text=True, timeout=30,
+        env={**os.environ, "HOME": str(fake_hooks_home)},
+    )
     assert result.returncode == 0
+    assert "handler not found, skipping: ci-watch-arm.py" in result.stderr
 
 
 # --------------------------------------------------------------------------
@@ -836,6 +846,25 @@ def test_write_marker_then_inject_end_to_end(tmp_path, capsys):
     ("false && gh pr merge 42", "pr-merge"),  # head after a separator
 ])
 def test_classify_trigger_gh_must_be_command_head(cmd, expected):
+    assert ARM._classify_trigger(cmd) == expected
+
+
+@pytest.mark.parametrize("cmd,expected", [
+    # A heredoc body is data for `cat`: nothing in it runs, so nothing is armed.
+    ("cat <<EOF > notes.md\ngit push origin main\nEOF", None),
+    ("cat <<'EOF' > notes.md\ngh pr merge 42\nEOF", None),
+    ("cat <<EOF > notes.md\ngh pr create --fill\nEOF", None),
+    # A shell reads its heredoc as commands.
+    ("bash <<'EOF'\ngit push origin main\nEOF", "push"),
+    ("bash <<'EOF'\ngh pr merge 42\nEOF", "pr-merge"),
+    # A real command after the heredoc, or on a later line, still counts.
+    ("cat <<EOF > notes.md\nnotes\nEOF\ngit push origin main", "push"),
+    ("git status\ngh pr merge 42", "pr-merge"),
+    # A redirection does not hide or split the command.
+    ("git push origin main 2>&1", "push"),
+    ("gh pr merge 42 2>&1", "pr-merge"),
+])
+def test_classify_trigger_reads_heredocs_and_redirects_like_the_shell(cmd, expected):
     assert ARM._classify_trigger(cmd) == expected
 
 

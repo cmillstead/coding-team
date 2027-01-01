@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+from .conftest import SESSION_STATE_DIR, engram_seam_env, session_state_key
+
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
 PRETOOLUSE_DISPATCHER = HOOKS_DIR / "pretooluse-dispatcher.py"
 WRITE_GUARD = HOOKS_DIR / "write-guard.py"
@@ -40,8 +42,19 @@ def _run_script(
     env: dict | None = None,
     cwd: str | None = None,
 ) -> tuple[str, int]:
-    """Run hook script via subprocess with event on stdin. Return (stdout, returncode)."""
-    merged_env = {**os.environ, **(env or {})}
+    """Run hook script via subprocess with event on stdin. Return (stdout, returncode).
+
+    The engram injector the dispatcher chains to gets `engram_seam_env()` unless
+    the caller passes its own values: no run reaches the real engram binary or
+    appends to the real delivery log.
+    """
+    # Scrub the engram injector's ambient tunables BEFORE merging the caller's env: a live
+    # session can export its own tuning (settings.json `env.ENGRAM_PRETOOL_SCORE_FLOOR=0.60`),
+    # which would turn the 0.48 fixture hit into a below-floor suppression. The injector
+    # under test runs on its shipped defaults unless a test passes a value explicitly.
+    ambient = {k: v for k, v in os.environ.items()
+               if k not in ("ENGRAM_PRETOOL_SCORE_FLOOR", "ENGRAM_PRETOOL_MAX_ITEMS")}
+    merged_env = {**ambient, **engram_seam_env(), **(env or {})}
     # Ensure write-guard override flags are absent to get clean guard behaviour.
     merged_env.pop("WRITE_GUARD_ALLOW_INSTRUCTION_EDIT", None)
     merged_env.pop("WRITE_GUARD_ALLOW_MIGRATION_EDIT", None)
@@ -472,34 +485,20 @@ class TestDisableEscapeHatch:
             "tool_name": "Write",
             "tool_input": {"file_path": "/tmp/test_foo.py", "content": _MOCK_CONTENT},
         }
-        result = subprocess.run(
-            [sys.executable, str(PRETOOLUSE_DISPATCHER)],
-            input=json.dumps(block_event),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env={
-                **os.environ,
-                "CT_PRETOOLUSE_DISPATCHER_DISABLE": "1",
-                "WRITE_GUARD_ALLOW_INSTRUCTION_EDIT": "",
-                "WRITE_GUARD_ALLOW_MIGRATION_EDIT": "",
-            },
+        # `_run_script` drops both write-guard override flags from the env.
+        out, rc = _run_script(
+            PRETOOLUSE_DISPATCHER, block_event, env={"CT_PRETOOLUSE_DISPATCHER_DISABLE": "1"}
         )
-        assert result.returncode == 0
-        assert result.stdout == ""
+        assert rc == 0
+        assert out == ""
 
     def test_disable_blocks_blocked_bash(self):
         block_bash = {"tool_name": "Bash", "tool_input": {"command": "git add -A"}}
-        result = subprocess.run(
-            [sys.executable, str(PRETOOLUSE_DISPATCHER)],
-            input=json.dumps(block_bash),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env={**os.environ, "CT_PRETOOLUSE_DISPATCHER_DISABLE": "1"},
+        out, rc = _run_script(
+            PRETOOLUSE_DISPATCHER, block_bash, env={"CT_PRETOOLUSE_DISPATCHER_DISABLE": "1"}
         )
-        assert result.returncode == 0
-        assert result.stdout == ""
+        assert rc == 0
+        assert out == ""
 
 
 class TestUnknownToolName:
@@ -534,14 +533,29 @@ def _dedup_file_for(session_id):
     """GLOBAL /tmp dedup path for a subprocess run under session_id (mirrors
     _lib.state.get_state_file + engram-pretool-inject.DEDUP_PREFIX). Lets wiring tests
     clean up so dedup state never poisons a rerun."""
-    import hashlib
-    h = hashlib.sha256(session_id.encode()).hexdigest()[:12]
-    return Path(f"/tmp/engram-delivery-dedup-{h}.json")
+    return SESSION_STATE_DIR / f"engram-delivery-dedup-{session_state_key(session_id)}.json"
 
 
 def _uid(prefix):
     import uuid
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
+
+
+def test_dispatch_without_engram_env_stays_off_the_real_engram_and_its_log(tmp_path):
+    """`_run_script`'s defaults: a Write dispatch that names no engram env logs to the
+    run's own delivery log, with the injector failing open on a binary that is not there."""
+    target = tmp_path / "note.txt"
+    delivery_log = Path(engram_seam_env()["ENGRAM_DELIVERY_LOG"])
+    assert delivery_log.parent == Path(os.environ["TMPDIR"])
+
+    out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Write",
+                          "tool_input": {"file_path": str(target), "content": "hello"}})
+
+    assert rc == 0
+    assert out.strip() == ""
+    records = [json.loads(line) for line in delivery_log.read_text().splitlines()]
+    mine = [record for record in records if record["file"] == str(target)]
+    assert [record["reason"] for record in mine] == ["engram-error"]
 
 
 def test_read_event_injects_engram_block(tmp_path):
@@ -580,26 +594,37 @@ def test_write_injects_after_write_guard_is_silent(tmp_path):
 def test_blocked_write_does_not_inject(tmp_path):
     """write-guard BLOCK must own the response; injector must NOT run/emit after a block."""
     fake = _fake_engram_high(tmp_path)
+    sid = _uid("disp-blk")
     env = {"ENGRAM_PRETOOL_BIN": str(fake), "ENGRAM_DELIVERY_LOG": str(tmp_path / "d.jsonl"),
-           "CLAUDE_CODE_SESSION_ID": _uid("disp-blk"),
+           "CLAUDE_CODE_SESSION_ID": sid,
            "ENGRAM_PRETOOL_INJECT_TIMEOUT_S": "10"}  # fake engram is a slow Python cold-start under load
-    # _MOCK_CONTENT triggers write-guard's no-mocks BLOCK (see top of this file).
-    out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Write",
-                          "tool_input": {"file_path": str(tmp_path / "test_x.py"),
-                                         "content": _MOCK_CONTENT}}, env=env, cwd=str(tmp_path))
-    assert "HITBLOCK" not in out            # injector suppressed by first-response-wins
-    assert '"decision"' in out or rc == 2   # the block is what surfaced
+    try:
+        # _MOCK_CONTENT triggers write-guard's no-mocks BLOCK (see top of this file).
+        out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Write",
+                              "tool_input": {"file_path": str(tmp_path / "test_x.py"),
+                                             "content": _MOCK_CONTENT}}, env=env, cwd=str(tmp_path))
+        assert "HITBLOCK" not in out            # injector suppressed by first-response-wins
+        assert '"decision"' in out or rc == 2   # the block is what surfaced
+    finally:
+        # Only there if the injector ran after all; either way it must not outlive the test.
+        _dedup_file_for(sid).unlink(missing_ok=True)
 
 
 def test_injector_failure_does_not_break_read_dispatch(tmp_path):
     """A dead engram binary must leave Read dispatch at exit 0, no output."""
+    sid = _uid("disp-x")
     env = {"ENGRAM_PRETOOL_BIN": "/no/such/engram",
            "ENGRAM_DELIVERY_LOG": str(tmp_path / "d.jsonl"),
-           "CLAUDE_CODE_SESSION_ID": _uid("disp-x")}
-    out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Read",
-                          "tool_input": {"file_path": "/f.py"}}, env=env)
-    assert rc == 0
-    assert out.strip() == ""
+           "CLAUDE_CODE_SESSION_ID": sid}
+    try:
+        out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Read",
+                              "tool_input": {"file_path": "/f.py"}}, env=env)
+        assert rc == 0
+        assert out.strip() == ""
+        # The injector ran, failed open, and marked the file checked under this id.
+        assert _dedup_file_for(sid).exists()
+    finally:
+        _dedup_file_for(sid).unlink(missing_ok=True)
 
 
 def test_injector_nonzero_exit_is_swallowed(tmp_path):
@@ -611,13 +636,17 @@ def test_injector_nonzero_exit_is_swallowed(tmp_path):
     crash = tmp_path / "crash_injector.py"
     crash.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(3)\n")
     crash.chmod(crash.stat().st_mode | _stat.S_IEXEC | _stat.S_IRUSR)
+    sid = _uid("disp-crash")
     env = {"CT_ENGRAM_INJECT_PATH": str(crash),
            "ENGRAM_DELIVERY_LOG": str(tmp_path / "d.jsonl"),
-           "CLAUDE_CODE_SESSION_ID": _uid("disp-crash")}
-    out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Read",
-                          "tool_input": {"file_path": "/f.py"}}, env=env)
-    assert rc == 0            # crash swallowed, not forwarded
-    assert out.strip() == ""
+           "CLAUDE_CODE_SESSION_ID": sid}
+    try:
+        out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Read",
+                              "tool_input": {"file_path": "/f.py"}}, env=env)
+        assert rc == 0            # crash swallowed, not forwarded
+        assert out.strip() == ""
+    finally:
+        _dedup_file_for(sid).unlink(missing_ok=True)
 
 
 def test_injector_nonzero_exit_is_swallowed_on_write(tmp_path):
@@ -630,12 +659,16 @@ def test_injector_nonzero_exit_is_swallowed_on_write(tmp_path):
     crash = tmp_path / "crash_injector.py"
     crash.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(3)\n")
     crash.chmod(crash.stat().st_mode | _stat.S_IEXEC | _stat.S_IRUSR)
+    sid = _uid("disp-crash-write")
     env = {"CT_ENGRAM_INJECT_PATH": str(crash),
            "ENGRAM_DELIVERY_LOG": str(tmp_path / "d.jsonl"),
-           "CLAUDE_CODE_SESSION_ID": _uid("disp-crash-write")}
-    # Benign Write to a NON-instruction file in /tmp: clean-tree + write-guard stay silent.
-    out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Write",
-                          "tool_input": {"file_path": str(tmp_path / "note.txt"),
-                                         "content": "hello"}}, env=env)
-    assert rc == 0            # crash swallowed on the Write branch, not forwarded
-    assert out.strip() == ""
+           "CLAUDE_CODE_SESSION_ID": sid}
+    try:
+        # Benign Write to a NON-instruction file in /tmp: clean-tree + write-guard stay silent.
+        out, rc = _run_script(PRETOOLUSE_DISPATCHER, {"tool_name": "Write",
+                              "tool_input": {"file_path": str(tmp_path / "note.txt"),
+                                             "content": "hello"}}, env=env)
+        assert rc == 0            # crash swallowed on the Write branch, not forwarded
+        assert out.strip() == ""
+    finally:
+        _dedup_file_for(sid).unlink(missing_ok=True)

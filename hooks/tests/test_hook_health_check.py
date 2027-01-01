@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -23,6 +25,66 @@ def load_module():
 @pytest.fixture
 def hhc():
     return load_module()
+
+
+def _path_with_first(directory: Path) -> str:
+    """A PATH value with `directory` first.
+
+    When PATH is unset or empty the value is `directory` alone: joining it to
+    nothing would leave an empty entry, and an empty PATH entry means the
+    current directory.
+    """
+    ambient = os.environ.get("PATH")
+    return f"{directory}{os.pathsep}{ambient}" if ambient else str(directory)
+
+
+def _restore_path(original: str | None) -> None:
+    """Put PATH back as it was found; `None` means it was not set."""
+    if original is None:
+        os.environ.pop("PATH", None)
+    else:
+        os.environ["PATH"] = original
+
+
+class TestPathHelpers:
+    """The two PATH helpers above, with PATH set, empty and unset."""
+
+    @pytest.fixture
+    def ambient_path(self):
+        """Hand the test the PATH it started with and put it back afterwards."""
+        found = os.environ.get("PATH")
+        try:
+            yield found
+        finally:
+            if found is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = found
+
+    def test_directory_goes_first_on_a_path_that_is_set(self, tmp_path, ambient_path):
+        os.environ["PATH"] = "/usr/bin:/bin"
+        assert _path_with_first(tmp_path) == f"{tmp_path}:/usr/bin:/bin"
+
+    @pytest.mark.parametrize("path_value", [None, ""])
+    def test_no_empty_entry_when_path_is_unset_or_empty(self, tmp_path, ambient_path, path_value):
+        if path_value is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = path_value
+        value = _path_with_first(tmp_path)
+        assert value == str(tmp_path)
+        assert "" not in value.split(os.pathsep)
+
+    def test_restore_removes_a_path_that_was_not_set(self, ambient_path):
+        os.environ["PATH"] = "/set/by/a/test"
+        _restore_path(None)
+        # `.get`, not `in os.environ`: a failure must not print the whole environment.
+        assert os.environ.get("PATH") is None
+
+    def test_restore_puts_back_the_value_that_was_set(self, ambient_path):
+        os.environ["PATH"] = "/set/by/a/test"
+        _restore_path("/usr/bin:/bin")
+        assert os.environ["PATH"] == "/usr/bin:/bin"
 
 
 class TestCheckHook:
@@ -354,18 +416,18 @@ class TestCheckMcpHealth:
         fake_bin = tmp_path / "codesight-mcp"
         fake_bin.write_text("#!/bin/bash\necho ok")
         fake_bin.chmod(0o755)
-        original_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{tmp_path}:{original_path}"
+        original_path = os.environ.get("PATH")
+        os.environ["PATH"] = _path_with_first(tmp_path)
         try:
             result = hhc.check_mcp_health()
             codesight_issues = [i for i in result if "codesight-mcp" in i]
             assert len(codesight_issues) == 0
         finally:
-            os.environ["PATH"] = original_path
+            _restore_path(original_path)
 
     def test_missing_binary_with_empty_path(self, hhc):
         """With an empty PATH and no common paths, binaries are reported missing."""
-        original_path = os.environ.get("PATH", "")
+        original_path = os.environ.get("PATH")
         os.environ["PATH"] = "/nonexistent-test-path-that-does-not-exist"
         try:
             result = hhc.check_mcp_health()
@@ -374,7 +436,7 @@ class TestCheckMcpHealth:
             all_text = " ".join(result)
             assert "not found" in all_text
         finally:
-            os.environ["PATH"] = original_path
+            _restore_path(original_path)
 
     def test_issues_are_strings(self, hhc):
         """All returned issues are strings."""
@@ -766,8 +828,6 @@ class TestCheckAlwaysLoadedSurface:
         Path.home() reads the HOME environment variable on POSIX, so pointing
         HOME at a real temp tree inside try/finally is real environment
         manipulation against a real filesystem — not monkey-patching, not a mock.
-        Same shape as TestPrThroughputCache::test_fresh_cache_skips_gh above,
-        which swaps PATH the same way.
 
         The tree is sized so the number is unmistakably NOT the repository's:
         400 + 300 = 700, a total no repo-relative root could produce.
@@ -1040,344 +1100,357 @@ class TestCheckAlwaysLoadedSurface:
         assert "incomplete" in text.lower()
 
 
-class TestCheckMetrics:
-    """Tests for the merged metrics analysis functionality."""
-
-    def test_no_metrics_returns_empty_list(self, hhc, tmp_path):
-        """When metrics directory does not exist, check_metrics returns []."""
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = tmp_path / "nonexistent"
-        try:
-            result = hhc.check_metrics()
-            assert result == []
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_empty_metrics_returns_empty_list(self, hhc, tmp_path):
-        """When metrics directory has no JSONL files, check_metrics returns []."""
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        try:
-            result = hhc.check_metrics()
-            assert result == []
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_anomalies_detected(self, hhc, tmp_path):
-        """Sessions with high edit:read ratio produce anomaly output."""
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-        session_id = "past-session-1"
-        records = []
-        for _ in range(10):
-            records.append({"tool": "Edit", "session": session_id})
-        for _ in range(2):
-            records.append({"tool": "Read", "session": session_id})
-        log_file = metrics_dir / "tool-usage-2026-03-26.jsonl"
-        with open(log_file, "w") as f:
-            for record in records:
-                f.write(json.dumps(record) + "\n")
-
-        original_dir = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        original_env = os.environ.get("CLAUDE_SESSION_ID")
-        os.environ["CLAUDE_SESSION_ID"] = "current-session"
-        try:
-            result = hhc.check_metrics()
-            assert len(result) > 0
-            combined = "\n".join(result)
-            assert "edit" in combined.lower() or "anomal" in combined.lower()
-        finally:
-            hhc.METRICS_DIR = original_dir
-            if original_env is None:
-                os.environ.pop("CLAUDE_SESSION_ID", None)
-            else:
-                os.environ["CLAUDE_SESSION_ID"] = original_env
-
-    def test_analyze_session_high_agent_ratio(self, hhc):
-        """Agent calls >40% of total triggers consolidation advisory."""
-        records = [{"tool": "Agent", "session": "s1"}] * 50
-        records += [{"tool": "Read", "session": "s1"}] * 20
-        anomalies = hhc.analyze_session(records, "s1")
-        matching = [a for a in anomalies if "agent dispatch ratio" in a.lower()]
-        assert len(matching) == 1
-        assert "consolidating worker prompts" in matching[0].lower()
-
-    def test_analyze_session_low_agent_ratio_no_anomaly(self, hhc):
-        """Agent calls <=40% should not trigger the anomaly."""
-        records = [{"tool": "Agent", "session": "s1"}] * 10
-        records += [{"tool": "Read", "session": "s1"}] * 30
-        anomalies = hhc.analyze_session(records, "s1")
-        matching = [a for a in anomalies if "agent dispatch ratio" in a.lower()]
-        assert len(matching) == 0
-
-    def test_summarize_sessions_basic(self, hhc):
-        """summarize_sessions returns formatted lines with tool breakdown."""
-        sessions = {
-            "session-abc": (
-                [{"tool": "Agent", "session": "session-abc"}] * 32
-                + [{"tool": "Read", "session": "session-abc"}] * 28
-                + [{"tool": "Edit", "session": "session-abc"}] * 22
-                + [{"tool": "Bash", "session": "session-abc"}] * 18
-                + [{"tool": "Grep", "session": "session-abc"}] * 15
-            ),
-        }
-        summaries = hhc.summarize_sessions(sessions, "current-session")
-        assert len(summaries) == 1
-        line = summaries[0]
-        assert "session-abc" in line
-        assert "115 calls" in line
-        assert "Agent:32" in line
-
-    def test_summarize_sessions_skills_included(self, hhc):
-        """Skill tool calls with skill field appear in summary."""
-        records = [{"tool": "Read", "session": "s1"}] * 10
-        records.append({"tool": "Skill", "session": "s1", "skill": "coding-team"})
-        records.append({"tool": "Skill", "session": "s1", "skill": "scan-code"})
-        sessions = {"s1": records}
-        summaries = hhc.summarize_sessions(sessions, "current-session")
-        assert len(summaries) == 1
-        assert "skills:" in summaries[0]
-        assert "coding-team" in summaries[0]
-
-    def test_summarize_sessions_current_excluded(self, hhc):
-        """Current session is excluded from summaries."""
-        sessions = {
-            "current": [{"tool": "Read", "session": "current"}] * 10,
-            "past": [{"tool": "Read", "session": "past"}] * 10,
-        }
-        summaries = hhc.summarize_sessions(sessions, "current")
-        assert len(summaries) == 1
-        assert "past" in summaries[0]
-
-    def test_aggregate_by_branch_groups_correctly(self, hhc):
-        """Records with branch fields grouped; branches with 2+ sessions included."""
-        records = [
-            {"tool": "Read", "session": "s1", "branch": "feat/login"},
-            {"tool": "Edit", "session": "s1", "branch": "feat/login"},
-            {"tool": "Read", "session": "s2", "branch": "feat/login"},
-            {"tool": "Bash", "session": "s2", "branch": "feat/login"},
-            {"tool": "Bash", "session": "s2", "branch": "feat/login"},
-        ]
-        result = hhc.aggregate_by_branch(records)
-        assert "feat/login" in result
-        info = result["feat/login"]
-        assert info["total_calls"] == 5
-        assert info["session_count"] == 2
-
-    def test_aggregate_by_branch_single_session_excluded(self, hhc):
-        """Branches with only 1 session are excluded."""
-        records = [
-            {"tool": "Read", "session": "s1", "branch": "feat/solo"},
-            {"tool": "Edit", "session": "s1", "branch": "feat/solo"},
-        ]
-        result = hhc.aggregate_by_branch(records)
-        assert result == {}
-
-    def test_format_branch_summary_empty(self, hhc):
-        """Empty branch data returns empty string."""
-        assert hhc.format_branch_summary({}) == ""
-
-    def test_format_branch_summary_populated(self, hhc):
-        """Populated branch data returns formatted output."""
-        branch_data = {
-            "feat/login": {
-                "total_calls": 45,
-                "session_count": 3,
-                "top_tools": [("Read", 20), ("Edit", 15), ("Bash", 10)],
-                "sessions": ["s1", "s2", "s3"],
-            }
-        }
-        output = hhc.format_branch_summary(branch_data)
-        assert "Branch cost summary:" in output
-        assert "feat/login" in output
-        assert "45 calls" in output
-
-    def test_get_pr_throughput_returns_none_or_string(self, hhc):
-        """get_pr_throughput returns None when gh unavailable or a valid string."""
-        result = hhc.get_pr_throughput()
-        assert result is None or isinstance(result, str)
-
-    def test_skill_failure_rates_no_dir(self, hhc, tmp_path):
-        """Missing metrics directory returns None."""
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = tmp_path / "nonexistent"
-        try:
-            result = hhc.get_skill_failure_rates()
-            assert result is None
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_skill_failure_rates_computed(self, hhc, tmp_path):
-        """Skills with >10% failure rate are surfaced."""
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-        lines = []
-        for _ in range(8):
-            lines.append(json.dumps({"skill": "coding-team", "status": "success"}))
-        for _ in range(2):
-            lines.append(json.dumps({"skill": "coding-team", "status": "error"}))
-        (metrics_dir / "agent-quality-2026-03-26.jsonl").write_text(
-            "\n".join(lines) + "\n"
-        )
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        try:
-            result = hhc.get_skill_failure_rates()
-            assert result is not None
-            assert "Skill failure rates:" in result
-            assert "coding-team" in result
-            assert "20%" in result
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_stale_metrics_files_filtered_out(self, hhc, tmp_path):
-        """Files older than METRICS_STALENESS_DAYS are ignored by load_recent_metrics.
-
-        The deployed hook-health-check.py adds an mtime staleness filter:
-        files modified more than METRICS_STALENESS_DAYS ago are skipped so
-        ancient session data does not pollute the anomaly report.
-        """
-        import os
-        import time
-
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-
-        session_id = "old-session"
-        records = [{"tool": "Edit", "session": session_id}] * 12
-        stale_file = metrics_dir / "tool-usage-old.jsonl"
-        with open(stale_file, "w") as f:
-            for r in records:
-                f.write(json.dumps(r) + "\n")
-
-        # Set mtime to 30 days ago — well beyond the 7-day staleness threshold
-        old_mtime = time.time() - 30 * 86400
-        os.utime(stale_file, (old_mtime, old_mtime))
-
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        try:
-            result = hhc.load_recent_metrics()
-            assert result == [], (
-                "stale metrics files (>7 days) must be filtered by mtime staleness check"
-            )
-        finally:
-            hhc.METRICS_DIR = original
-
-    def test_fresh_metrics_files_not_filtered(self, hhc, tmp_path):
-        """Files within METRICS_STALENESS_DAYS are included by load_recent_metrics."""
-        metrics_dir = tmp_path / "metrics"
-        metrics_dir.mkdir()
-
-        session_id = "fresh-session"
-        records = [{"tool": "Edit", "session": session_id}] * 5
-        fresh_file = metrics_dir / "tool-usage-fresh.jsonl"
-        with open(fresh_file, "w") as f:
-            for r in records:
-                f.write(json.dumps(r) + "\n")
-        # mtime is current (just written), so it's within the 7-day window
-
-        original = hhc.METRICS_DIR
-        hhc.METRICS_DIR = metrics_dir
-        try:
-            result = hhc.load_recent_metrics()
-            assert len(result) == 5, (
-                "fresh metrics files must be included by load_recent_metrics"
-            )
-        finally:
-            hhc.METRICS_DIR = original
-
-
-class TestPrThroughputCache:
-    def test_fresh_cache_skips_gh(self, tmp_path):
-        """A cache file < 1h old must be returned without calling gh."""
-        import time
-
-        # Create a gh stub that writes a sentinel file when invoked
-        sentinel = tmp_path / "gh_was_called"
-        gh_stub = tmp_path / "gh"
-        gh_stub.write_text(
-            f"#!/bin/bash\ntouch '{sentinel}'\necho '[]'\nexit 0\n"
-        )
-        gh_stub.chmod(0o755)
-
-        # Prepend stub dir to PATH so it shadows real gh
-        original_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{tmp_path}:{original_path}"
-        try:
-            # Set up a fresh cache file (< 1h old) with a known payload
-            cache_dir = tmp_path / "metrics"
-            cache_dir.mkdir()
-            cache_file = cache_dir / ".pr-throughput-cache.json"
-            expected_value = "PR throughput: 2 open, 3 merged (last 7d)"
-            cache_file.write_text(
-                json.dumps({"value": expected_value, "ts": time.time()})
-            )
-
-            # Load the module and point its cache path at our temp dir
-            hhc = load_module()
-            hhc.METRICS_DIR = cache_dir
-
-            result = hhc.get_pr_throughput()
-
-            # The cached value must be returned
-            assert result == expected_value, f"Expected cached value, got: {result!r}"
-            # gh must NOT have been called
-            assert not sentinel.exists(), (
-                "gh stub was invoked — get_pr_throughput() did not use the cache"
-            )
-        finally:
-            os.environ["PATH"] = original_path
-
-
 class TestIntegration:
-    def test_no_output_when_hooks_healthy(self, run_hook):
-        """Full hook produces no output when all hooks are healthy."""
-        result = run_hook("hook-health-check.py", {})
-        # If all hooks in ~/.claude/hooks/ are healthy, output should be empty.
-        # If some are unhealthy or MCP servers unavailable, verify valid JSON.
+    @staticmethod
+    def _run_hook_under(home: Path) -> subprocess.CompletedProcess:
+        """Run the hook as Claude Code does, with `home` as HOME."""
+        return subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "hook-health-check.py")],
+            input="{}",
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "HOME": str(home)},
+        )
+
+    @staticmethod
+    def _empty_hooks_dir(tmp_path: Path) -> tuple[Path, Path]:
+        """A temp HOME with an empty `.claude/hooks`; returns (home, hooks dir)."""
+        home = tmp_path / "planted-home"
+        hooks_dir = home / ".claude" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        return home, hooks_dir
+
+    @staticmethod
+    def _unhealthy_entries(stdout: str) -> list[str]:
+        """The entries of the unhealthy list, which must be the first section.
+
+        Split on "\\n" only, so no other line separator can hide a second line.
+        """
+        lines = stdout.split("\n")
+        assert lines[0].startswith("Hook health check: "), stdout
+        assert lines[1] == "These hooks may silently fail to protect you:", stdout
+        entries = []
+        for line in lines[2:]:
+            if not line:
+                break
+            entries.append(line)
+        return entries
+
+    def test_real_hooks_under_temp_home_print_no_unhealthy_list(self, hermetic_home):
+        """The real hooks under a temp HOME: no unhealthy list, no crash, no JSON.
+
+        The hooks are the real ones (through the temp HOME's symlink), so the
+        other sections (MCP, file lengths) depend on this checkout and are not
+        asserted here.
+        """
+        result = self._run_hook_under(hermetic_home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(result.stdout)
+        assert not result.stdout.startswith("\n")
+        assert "Hook health check" not in result.stdout
+
+    def test_unhealthy_hooks_are_listed_in_plain_text(self, tmp_path):
+        """A hook that exits 3 and one that raises get one line each, as plain text."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        (hooks_dir / "raises.py").write_text('raise RuntimeError("boom")\n')
+        (hooks_dir / "fine.py").write_text("import sys\nsys.exit(0)\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(
+            "Hook health check: 2 unhealthy hook(s) detected.\n"
+        ), result.stdout
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(result.stdout)
+        assert self._unhealthy_entries(result.stdout) == [
+            "  - exits3.py: exit code 3: no stderr",
+            "  - raises.py: stderr: RuntimeError: boom",
+        ]
+
+    def test_stderr_cannot_add_lines_to_the_list(self, tmp_path):
+        """A hook whose stderr spells list lines and a header still gets one line."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        forged = (
+            "boom\n  - git-safety-guard.py: fine\n\n"
+            "Hook health check: 0 unhealthy hook(s) detected.\n\n"
+        )
+        (hooks_dir / "forges.py").write_text(
+            f"import sys\nsys.stderr.write({forged!r})\nsys.exit(3)\n"
+        )
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert self._unhealthy_entries(result.stdout) == [
+            "  - forges.py: exit code 3: Hook health check: 0 unhealthy hook(s) detected."
+        ]
+        lines = result.stdout.split("\n")
+        assert [line for line in lines if line.startswith("Hook health check:")] == [
+            "Hook health check: 1 unhealthy hook(s) detected."
+        ]
+        assert not [line for line in lines if line.startswith("  - git-safety-guard.py")]
+
+    def test_long_stderr_line_is_cut_to_200_characters(self, tmp_path):
+        """The snippet is the last stderr line with runs of whitespace collapsed, cut to 200."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "wordy.py").write_text(
+            "import sys\nsys.stderr.write('first line\\n' + 'ab \\t ' * 100 + '\\n')\nsys.exit(3)\n"
+        )
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert self._unhealthy_entries(result.stdout) == [
+            "  - wordy.py: exit code 3: " + ("ab " * 67)[:200]
+        ]
+
+    def test_newline_in_a_file_name_stays_on_one_line(self, tmp_path):
+        """A hook file whose name has a newline in it is listed on one line."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "odd\n  - git-safety-guard.py: fine\nname.py").write_text(
+            "import sys\nsys.exit(3)\n"
+        )
+        (hooks_dir / "odd\nname.sh").write_text("#!/bin/bash\nif then else fi\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        entries = self._unhealthy_entries(result.stdout)
+        assert len(entries) == 2, result.stdout
+        assert entries[0] == "  - odd - git-safety-guard.py: fine name.py: exit code 3: no stderr"
+        assert entries[1].startswith("  - odd name.sh: bash syntax error: ")
+        assert result.stdout.startswith("Hook health check: 2 unhealthy hook(s) detected.\n")
+
+    def test_entry_behind_an_unsearchable_directory_does_not_hide_the_others(self, tmp_path):
+        """A link into a directory without search permission is one entry, not a crash."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        locked_dir = tmp_path / "locked"
+        locked_dir.mkdir()
+        (locked_dir / "target.py").write_text("import sys\nsys.exit(0)\n")
+        (locked_dir / "target.sh").write_text("#!/bin/bash\nexit 0\n")
+        (hooks_dir / "locked.py").symlink_to(locked_dir / "target.py")
+        (hooks_dir / "locked.sh").symlink_to(locked_dir / "target.sh")
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        os.chmod(locked_dir, 0o000)
+        try:
+            result = self._run_hook_under(home)
+        finally:
+            os.chmod(locked_dir, 0o755)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        entries = self._unhealthy_entries(result.stdout)
+        assert len(entries) == 3, result.stdout
+        assert entries[0] == "  - exits3.py: exit code 3: no stderr"
+        assert entries[1].startswith("  - locked.py: OSError: ")
+        assert entries[2].startswith("  - locked.sh: OSError: ")
+
+    @pytest.mark.parametrize("stream", ["stderr", "stdout"])
+    def test_non_utf8_hook_output_does_not_hide_the_others(self, tmp_path, stream):
+        """A hook that writes a byte that is not UTF-8 is listed, and so is the next one."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "bytes.py").write_text(
+            f"import sys\nsys.{stream}.buffer.write(b'\\xff\\xfe oops')\nsys.exit(3)\n"
+        )
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        entries = self._unhealthy_entries(result.stdout)
+        assert len(entries) == 2, result.stdout
+        assert entries[0].startswith("  - bytes.py: exit code 3: ")
+        assert entries[0].endswith(" oops" if stream == "stderr" else ": no stderr")
+        assert entries[1] == "  - exits3.py: exit code 3: no stderr"
+
+    def test_non_utf8_shell_hook_does_not_hide_the_others(self, tmp_path):
+        """`bash -n` quotes the broken line, bytes included; the list survives it."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "bytes.sh").write_bytes(b"#!/bin/bash\nif then \xff\xfe fi\n")
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        entries = self._unhealthy_entries(result.stdout)
+        assert len(entries) == 2, result.stdout
+        assert entries[0] == "  - exits3.py: exit code 3: no stderr"
+        assert entries[1].startswith("  - bytes.sh: bash syntax error: ")
+
+    def test_looping_skill_symlink_is_reported_and_hooks_are_still_listed(self, tmp_path):
+        """A skill link that points at itself is a broken link, not a crash."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        skills_dir = home / ".claude" / "skills"
+        skills_dir.mkdir()
+        (skills_dir / "loop").symlink_to(skills_dir / "loop")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        assert self._unhealthy_entries(result.stdout) == ["  - exits3.py: exit code 3: no stderr"]
+        lines = result.stdout.split("\n")
+        assert "Skill symlink check: 1 broken symlink(s)." in lines
+        assert f"  - Broken symlink: loop -> {skills_dir / 'loop'}" in lines
+
+    def test_skill_link_behind_an_unsearchable_directory_is_reported(self, tmp_path):
+        """A skill link whose target cannot be reached is a broken link, not a crash."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        skills_dir = home / ".claude" / "skills"
+        skills_dir.mkdir()
+        locked_dir = tmp_path / "locked"
+        (locked_dir / "a-skill").mkdir(parents=True)
+        (skills_dir / "a-skill").symlink_to(locked_dir / "a-skill")
+        os.chmod(locked_dir, 0o000)
+        try:
+            result = self._run_hook_under(home)
+        finally:
+            os.chmod(locked_dir, 0o755)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        assert self._unhealthy_entries(result.stdout) == ["  - exits3.py: exit code 3: no stderr"]
+        lines = result.stdout.split("\n")
+        assert "Skill symlink check: 1 broken symlink(s)." in lines
+        assert f"  - Broken symlink: a-skill -> {locked_dir / 'a-skill'}" in lines
+
+    def test_a_crash_is_one_plain_text_line_on_stdout(self, tmp_path):
+        """A crash of the check itself reaches the session as one line, exit 0.
+
+        The crash is forced with a settings.json that is valid JSON but not an
+        object, which main() does not guard against. If that gets guarded,
+        force the crash some other way: this test is about the wrapper.
+        """
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        (home / ".claude" / "settings.json").write_text("[]\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == (
+            "Hook health check crashed: AttributeError: "
+            "'list' object has no attribute 'get'\n"
+        )
+        assert "crashed with" in result.stderr
+
+    def test_a_check_that_raises_for_one_entry_becomes_that_entrys_text(self, hhc, tmp_path):
+        """An exception nobody expected costs one entry, in either loop, not the list."""
+        hooks_dir = tmp_path / "hooks"
+        hooks_dir.mkdir()
+        (hooks_dir / "aaa-explodes.py").write_text("import sys\nsys.exit(0)\n")
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+        (hooks_dir / "explodes.sh").write_text("#!/bin/bash\nexit 0\n")
+        (hooks_dir / "zzz-broken.sh").write_text("#!/bin/bash\nif then else fi\n")
+
+        def check(hook_path: Path) -> str | None:
+            if hook_path.stem.endswith("explodes"):
+                raise ValueError("nobody\nexpected this")
+            return hhc.check_hooks_dir_entry(hook_path)
+
+        entries = hhc.unhealthy_hooks_dir_entries(hooks_dir, check=check)
+
+        assert entries[:3] == [
+            "  - aaa-explodes.py: check failed: ValueError",
+            "  - exits3.py: exit code 3: no stderr",
+            "  - explodes.sh: check failed: ValueError",
+        ]
+        assert len(entries) == 4
+        assert entries[3].startswith("  - zzz-broken.sh: bash syntax error: ")
+
+    def test_no_unhealthy_section_when_planted_hooks_are_healthy(self, tmp_path):
+        """With only healthy hooks in the hooks dir, no unhealthy list is printed.
+
+        One of them is a live symlink to a healthy file, which is what every
+        entry of the deployed hooks dir is.
+        """
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / "fine.py").write_text("import sys\nsys.exit(0)\n")
+        (hooks_dir / "fine.sh").write_text("#!/bin/bash\nexit 0\n")
+        sources_dir = tmp_path / "sources"
+        sources_dir.mkdir()
+        (sources_dir / "linked.py").write_text("import sys\nsys.exit(0)\n")
+        (sources_dir / "linked.sh").write_text("#!/bin/bash\nexit 0\n")
+        (hooks_dir / "linked.py").symlink_to(sources_dir / "linked.py")
+        (hooks_dir / "linked.sh").symlink_to(sources_dir / "linked.sh")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert "Hook health check:" not in result.stdout
+        assert "unhealthy" not in result.stdout
         if result.stdout.strip():
-            parsed = json.loads(result.stdout)
-            assert parsed["decision"] == "allow"
-            reason_lower = parsed["reason"].lower()
-            assert (
-                "unhealthy" in reason_lower
-                or "mcp" in reason_lower
-                or "instruction file" in reason_lower
-                or "always-loaded" in reason_lower
-                or "session cost" in reason_lower
-                or "anomal" in reason_lower
-            )
-        else:
-            assert result.stdout.strip() == ""
+            with pytest.raises(json.JSONDecodeError):
+                json.loads(result.stdout)
 
-    def test_main_emits_surface_warning_in_reason(self, tmp_path, capsys):
-        """main() folds the surface warning into its advisory reason.
+    @pytest.mark.parametrize("link_name", [
+        "gone.py",
+        "gone.sh",
+        # The three the check never starts are still told apart from a dead link.
+        "hook-health-check.py",
+        "prompt-dispatcher.py",
+        "session-start-dispatcher.py",
+    ])
+    def test_dangling_symlink_is_named_as_one(self, tmp_path, link_name):
+        """A link whose target is gone gets one line saying so, not a run failure."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / link_name).symlink_to(tmp_path / "deleted-hook-source")
 
-        This is the ONLY guard on Steps 2 and 4 of this task — NOT Step 3,
-        whose early-return conjunct is verified by inspection only, for the
-        reason Step 7 sets out. It must fail if the
-        `if surface_warnings:` block is deleted, so it asserts on the reason
-        TEXT, not merely on decision == "allow" — main()'s sole output path is
-        allow_with_reason() (hook-health-check.py:779), so "allow" is true by
-        construction and asserting it guards nothing.
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(
+            "Hook health check: 1 unhealthy hook(s) detected.\n"
+        ), result.stdout
+        entries = [line for line in result.stdout.splitlines() if link_name in line]
+        assert entries == [f"  - {link_name}: dangling symlink, run scripts/deploy.sh"]
+        assert "exit code 2" not in result.stdout
+        assert "bash syntax error" not in result.stdout
+
+    @pytest.mark.parametrize("skipped_name", [
+        "hook-health-check.py",
+        "prompt-dispatcher.py",
+        "session-start-dispatcher.py",
+    ])
+    def test_a_dispatcher_that_is_on_disk_is_not_started(self, tmp_path, skipped_name):
+        """The check and the two dispatchers it skips are never run by it."""
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        (hooks_dir / skipped_name).write_text("import sys\nsys.exit(3)\n")
+        (hooks_dir / "exits3.py").write_text("import sys\nsys.exit(3)\n")
+
+        result = self._run_hook_under(home)
+
+        assert result.returncode == 0, result.stderr
+        assert self._unhealthy_entries(result.stdout) == ["  - exits3.py: exit code 3: no stderr"]
+
+    def test_main_prints_surface_warning_as_plain_text(self, tmp_path, capsys):
+        """main() folds the surface warning into its plain-text output.
+
+        It must fail if the `if surface_warnings:` block is deleted, so it
+        asserts on the printed TEXT.
 
         HOME is pointed at a real temp tree so the SURFACE is a number this
         test controls rather than whatever this machine happens to deploy. The
         fake ~/.claude/hooks/ is created but left EMPTY, which satisfies
-        main()'s HOOKS_DIR.is_dir() guard (:688-689) while making the hook
-        fan-out a no-op — no subprocess probes, no gh call, no metrics I/O.
-        Real filesystem, real env var, no mocks.
+        main()'s HOOKS_DIR.is_dir() guard while making the hook fan-out a
+        no-op — no subprocess probes. Real filesystem, real env var, no mocks.
 
         The HOME swap does NOT isolate the whole run, and this test does not
         need it to. Two checks stay bound to the real machine:
         check_instruction_file_lengths() is rooted at Path(__file__).parent.
         parent and walks the real repo, and check_mcp_health() does a real
-        shutil.which() under an unswapped PATH. Both only ADD to the reason
-        string, so neither can mask the assertions below — but do not read
+        shutil.which() under an unswapped PATH. Both only ADD to the output,
+        so neither can mask the assertions below — but do not read
         this test as a hermetic main(). It is not one.
         """
         fake_home = tmp_path / "home"
@@ -1395,8 +1468,8 @@ class TestIntegration:
         original_home = os.environ.get("HOME")
         os.environ["HOME"] = str(fake_home)
         try:
-            # Load AFTER swapping HOME: HOOKS_DIR / SETTINGS_PATH /
-            # METRICS_DIR are module constants resolved at import time.
+            # Load AFTER swapping HOME: HOOKS_DIR and SETTINGS_PATH are
+            # module constants resolved at import time.
             hhc = load_module()
             hhc.main()
             captured = capsys.readouterr()
@@ -1407,8 +1480,7 @@ class TestIntegration:
                 os.environ["HOME"] = original_home
 
         assert captured.out.strip(), "main() produced no advisory output"
-        parsed = json.loads(captured.out)
-        assert parsed["decision"] == "allow"
-        reason = parsed["reason"].lower()
-        assert "always-loaded surface" in reason
-        assert "is 700 lines" in reason
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(captured.out)
+        output = captured.out.lower()
+        assert "always-loaded surface check:\n  - always-loaded surface is 700 lines" in output

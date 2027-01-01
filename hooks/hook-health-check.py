@@ -1,38 +1,30 @@
 #!/usr/bin/env python3
-"""Claude Code SessionStart hook: verify hooks are healthy and analyze metrics.
+"""Claude Code SessionStart hook: verify hooks are healthy.
 
-Two responsibilities merged into one SessionStart hook:
-1. Structural health checks — runs each Python/shell hook with empty input,
-   reports crashes, syntax errors, or timeouts. A broken hook silently degrades
-   to no protection; this makes that degradation visible.
-2. Metrics analysis — reads JSONL files from ~/.claude/metrics/, computes
-   aggregate statistics for recent sessions, and surfaces anomalies:
-   - High Edit:Read ratio (>3:1) suggests stale context
-   - Excessive Bash calls (>30) suggests retry loops
-   - Long sessions (200+ tool calls) need compaction
-   - Low search usage — many edits with no Grep/Glob
+Structural health checks — runs each Python/shell hook with empty input,
+reports crashes, syntax errors, timeouts, or a dangling symlink. A broken hook
+silently degrades to no protection; this makes that degradation visible. Also
+checks MCP binary availability, instruction file lengths, the always-loaded
+surface, and skill symlinks.
 
-Does NOT block the session — all output is advisory.
+Does NOT block the session — all output is advisory, printed as plain text
+(the SessionStart contract), and nothing is printed when every check is clean.
 """
 import json
 import os
 import shutil
 import subprocess
 import sys
-from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent))
-from _lib.output import allow_with_reason
-from _lib.state import get_session_id
 
 HOOKS_DIR = Path.home() / ".claude" / "hooks"
 SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
-METRICS_DIR = Path.home() / ".claude" / "metrics"
 TIMEOUT_SECONDS = 5
-MAX_METRICS_FILES = 3
-METRICS_STALENESS_DAYS = 7
+
+# What the unhealthy list says for a hooks-dir symlink whose target is gone.
+# scripts/deploy.sh prunes only the dangling links that point into this repo's
+# hooks dir; a dangling link to anywhere else stays until it is removed by hand.
+DANGLING_SYMLINK_ERROR = "dangling symlink, run scripts/deploy.sh"
 
 # Threshold for the AGGREGATE deployed always-loaded surface. Same 200 as the
 # per-file instruction check in check_instruction_file_lengths() — beyond
@@ -50,26 +42,55 @@ METRICS_STALENESS_DAYS = 7
 ALWAYS_LOADED_THRESHOLD = 200
 
 
+# Longest text the session-start output takes from a hook's stderr, from an
+# error message or from a file name.
+SNIPPET_LIMIT = 200
+
+
+def _one_line(text: str) -> str:
+    """`text` as one line: every run of whitespace becomes one space, cut to SNIPPET_LIMIT.
+
+    Everything the unhealthy list prints that a hook or a file name controls
+    goes through here, so neither can start a line of its own in the
+    session-start text. str.split() splits on every character
+    str.splitlines() treats as a line end.
+    """
+    return " ".join(text.split())[:SNIPPET_LIMIT]
+
+
+def _last_stderr_line(stderr: str, when_empty: str) -> str:
+    """The last non-empty line of a hook's stderr, as one line; `when_empty` if there is none.
+
+    The last line, not the first: a traceback ends with the exception and
+    starts with a header that says nothing.
+    """
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return _one_line(lines[-1]) if lines else when_empty
+
+
 def check_hook(hook_path: Path) -> str | None:
     """Run a hook with empty JSON input and check for crashes.
 
-    Returns an error message string if the hook is unhealthy, None if OK.
+    Returns an error message string (one line) if the hook is unhealthy, None if OK.
     """
     try:
+        # errors="replace": a hook that writes a byte that is not UTF-8 is
+        # still reported, instead of ending the whole check with a decode error.
         result = subprocess.run(
             [sys.executable, str(hook_path)],
             input='{}',
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=TIMEOUT_SECONDS,
         )
         # Exit code 0 or 1 are both acceptable (hook may reject empty input)
         # Exit code 2+ or stderr with "Error"/"Traceback" indicates a problem
         if result.returncode > 1:
-            stderr_snippet = result.stderr.strip()[:200] if result.stderr else "no stderr"
+            stderr_snippet = _last_stderr_line(result.stderr, "no stderr")
             return f"exit code {result.returncode}: {stderr_snippet}"
         if result.stderr and ("Traceback" in result.stderr or "SyntaxError" in result.stderr):
-            stderr_snippet = result.stderr.strip()[:200]
+            stderr_snippet = _last_stderr_line(result.stderr, "no stderr")
             return f"stderr: {stderr_snippet}"
         return None
     except subprocess.TimeoutExpired:
@@ -77,23 +98,24 @@ def check_hook(hook_path: Path) -> str | None:
     except FileNotFoundError:
         return "python3 not found"
     except OSError as e:
-        return f"OSError: {e}"
+        return _one_line(f"OSError: {e}")
 
 
 def check_sh_hook(hook_path: Path) -> str | None:
     """Run bash -n on a shell hook to check for syntax errors.
 
-    Returns an error message string if the hook is unhealthy, None if OK.
+    Returns an error message string (one line) if the hook is unhealthy, None if OK.
     """
     try:
         result = subprocess.run(
             ["bash", "-n", str(hook_path)],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=TIMEOUT_SECONDS,
         )
         if result.returncode != 0:
-            stderr_snippet = result.stderr.strip()[:200] if result.stderr else "syntax error"
+            stderr_snippet = _last_stderr_line(result.stderr, "syntax error")
             return f"bash syntax error: {stderr_snippet}"
         return None
     except subprocess.TimeoutExpired:
@@ -101,7 +123,7 @@ def check_sh_hook(hook_path: Path) -> str | None:
     except FileNotFoundError:
         return "bash not found"
     except OSError as e:
-        return f"OSError: {e}"
+        return _one_line(f"OSError: {e}")
 
 
 def get_external_hook_paths() -> list[Path]:
@@ -381,8 +403,8 @@ def check_always_loaded_surface(claude_dir: Path | None = None) -> list[str]:
        defect. Do NOT convert this to a per-file check.
 
     3. It is ADVISORY ONLY and never blocks. It returns warning strings that
-       main() folds into the SessionStart advisory emitted via
-       allow_with_reason(). It is expected to fire on every session until the
+       main() folds into the plain-text SessionStart output. It is expected
+       to fire on every session until the
        surface-reduction phases land — that visibility is the entire point. Do
        NOT raise the threshold, suppress the warning, or add an exemption to
        stop it firing. A separate, later change (audit finding F2) adds a
@@ -561,388 +583,92 @@ def check_skill_symlinks() -> list[str]:
         return []
     broken = []
     for entry in sorted(skills_dir.iterdir()):
-        if entry.is_symlink() and not entry.resolve().exists():
-            broken.append(f"Broken symlink: {entry.name} -> {os.readlink(entry)}")
+        # exists(), not resolve(): resolve() raises RuntimeError on a link
+        # that loops, and exists() answers False for it.
+        try:
+            is_broken = entry.is_symlink() and not entry.exists()
+        except OSError:
+            # The target cannot even be looked at (a directory on the way to
+            # it has no search permission): a link the session cannot use.
+            is_broken = True
+        if is_broken:
+            broken.append(f"Broken symlink: {entry.name} -> {_link_target(entry)}")
     return broken
 
 
-def load_recent_metrics():
-    """Load records from the most recent JSONL metrics files."""
-    if not METRICS_DIR.exists():
-        return []
-    files = sorted(METRICS_DIR.glob("tool-usage-*.jsonl"), reverse=True)
-    cutoff = datetime.now().timestamp() - (METRICS_STALENESS_DAYS * 86400)
-    files = [f for f in files if f.stat().st_mtime >= cutoff]
-    if not files:
-        return []
-    records = []
-    for f in files[:MAX_METRICS_FILES]:
-        try:
-            with open(f) as fh:
-                for line in fh:
-                    line = line.strip()
-                    if line:
-                        try:
-                            records.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
-        except OSError:
-            continue
-    return records
-
-
-def analyze_session(records, session_id):
-    """Detect anomalies in a single session's tool usage."""
-    session_records = [r for r in records if r.get("session") == session_id]
-    if len(session_records) < 10:
-        return []
-    anomalies = []
-    tool_counts = Counter(r.get("tool", "unknown") for r in session_records)
-
-    edits = tool_counts.get("Edit", 0)
-    reads = tool_counts.get("Read", 0)
-    if edits > 6 and reads > 0 and edits / reads > 3:
-        anomalies.append(
-            f"High Edit:Read ratio ({edits}:{reads} = {edits/reads:.1f}:1)"
-            " — re-read files before editing to avoid stale overwrites"
-        )
-    elif edits > 3 and reads == 0:
-        anomalies.append(
-            f"{edits} Edit calls with 0 Read calls — always read before editing"
-        )
-
-    bash_count = tool_counts.get("Bash", 0)
-    if bash_count > 30:
-        anomalies.append(
-            f"{bash_count} Bash calls in session — likely retry loop. "
-            "Use alternative approaches instead of re-running the same command."
-        )
-
-    total = len(session_records)
-    if total > 200:
-        anomalies.append(
-            f"{total} tool calls in session"
-            " — compaction needed to avoid context degradation"
-        )
-
-    searches = tool_counts.get("Grep", 0) + tool_counts.get("Glob", 0)
-    if edits > 10 and searches == 0:
-        anomalies.append(
-            f"{edits} edits with no search calls"
-            " — use Grep tool and Glob tool to verify changes across codebase"
-        )
-
-    agent_calls = tool_counts.get("Agent", 0)
-    if total > 0 and agent_calls / total > 0.4:
-        pct = agent_calls / total * 100
-        anomalies.append(
-            f"High agent dispatch ratio ({agent_calls}/{total} = {pct:.0f}%)"
-            " — consider consolidating worker prompts"
-        )
-
-    return anomalies
-
-
-def summarize_sessions(sessions, current_session, max_sessions=3):
-    """Compute per-session cost summary: total calls, top tools, skills."""
-    summaries = []
-    for sid, records in sessions.items():
-        if sid == current_session:
-            continue
-        total = len(records)
-        if total == 0:
-            continue
-        tool_counts = Counter(r.get("tool", "unknown") for r in records)
-        top5 = tool_counts.most_common(5)
-        top5_str = ", ".join(f"{tool}:{count}" for tool, count in top5)
-
-        parts = [f"{sid}: {total} calls ({top5_str})"]
-
-        skills = set()
-        for r in records:
-            if r.get("tool") == "Skill":
-                skill_name = r.get("skill")
-                if skill_name:
-                    skills.add(skill_name)
-        if skills:
-            parts.append(f"skills: {', '.join(sorted(skills))}")
-
-        summaries.append("- " + ", ".join(parts))
-        if len(summaries) >= max_sessions:
-            break
-    return summaries
-
-
-def aggregate_by_branch(records):
-    """Group sessions by git branch and compute aggregate stats.
-
-    Returns a dict mapping branch name to total_calls, session_count,
-    top_tools, and sessions. Only branches with 2+ sessions are included.
-    """
-    branch_sessions = {}
-    for r in records:
-        branch = r.get("branch")
-        if not branch:
-            continue
-        sid = r.get("session", "unknown")
-        if branch not in branch_sessions:
-            branch_sessions[branch] = {}
-        if sid not in branch_sessions[branch]:
-            branch_sessions[branch][sid] = []
-        branch_sessions[branch][sid].append(r)
-
-    result = {}
-    for branch, sessions in branch_sessions.items():
-        if len(sessions) < 2:
-            continue
-        all_records = []
-        for sid_records in sessions.values():
-            all_records.extend(sid_records)
-        tool_counts = Counter(r.get("tool", "unknown") for r in all_records)
-        result[branch] = {
-            "total_calls": len(all_records),
-            "session_count": len(sessions),
-            "top_tools": tool_counts.most_common(5),
-            "sessions": sorted(sessions.keys()),
-        }
-    return result
-
-
-def format_branch_summary(branch_data):
-    """Format branch aggregation data into a human-readable string."""
-    if not branch_data:
-        return ""
-    lines = []
-    for branch, info in sorted(branch_data.items()):
-        top_str = ", ".join(f"{t}:{c}" for t, c in info["top_tools"])
-        lines.append(
-            f"- {branch}: {info['total_calls']} calls across "
-            f"{info['session_count']} sessions ({top_str})"
-        )
-    return "Branch cost summary:\n" + "\n".join(lines)
-
-
-_PR_THROUGHPUT_CACHE_TTL = 3600  # seconds
-
-
-def get_pr_throughput():
-    """Compute PR throughput metrics using gh CLI, cached for 1 hour.
-
-    Returns a formatted string or None if gh fails or no PR data available.
-    Reads from a cache file if it is < 1h old to keep SessionStart non-blocking.
-    """
-    import time
-
-    cache_file = METRICS_DIR / ".pr-throughput-cache.json"
-
-    # Return cached value if fresh (< TTL seconds old)
-    if cache_file.is_file():
-        try:
-            cached = json.loads(cache_file.read_text())
-            if time.time() - cached["ts"] < _PR_THROUGHPUT_CACHE_TTL:
-                return cached["value"]
-        except (json.JSONDecodeError, KeyError, OSError):
-            pass  # Corrupt or unreadable cache — fall through to gh
-
+def _link_target(link: Path) -> str:
+    """Where a symlink points, or a placeholder when that cannot be read."""
     try:
-        result = subprocess.run(
-            [
-                "gh", "pr", "list", "--author", "@me", "--state", "all",
-                "--json", "number,state,createdAt,mergedAt", "--limit", "20",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        if result.returncode != 0:
-            return None
-        prs = json.loads(result.stdout)
-        if not prs:
-            return None
-    except (subprocess.TimeoutExpired, subprocess.SubprocessError,
-            json.JSONDecodeError, FileNotFoundError):
-        return None
-
-    open_count = sum(1 for pr in prs if pr.get("state") == "OPEN")
-    now = datetime.now(timezone.utc)
-    seven_days_ago = now.timestamp() - 7 * 86400
-
-    merged_recent = []
-    for pr in prs:
-        if pr.get("state") != "MERGED" or not pr.get("mergedAt"):
-            continue
-        merged_at = datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00"))
-        if merged_at.timestamp() >= seven_days_ago:
-            created_at = datetime.fromisoformat(
-                pr["createdAt"].replace("Z", "+00:00")
-            )
-            hours = (merged_at - created_at).total_seconds() / 3600
-            merged_recent.append(hours)
-
-    merged_count = len(merged_recent)
-    if open_count == 0 and merged_count == 0:
-        return None
-
-    parts = [f"PR throughput: {open_count} open, {merged_count} merged (last 7d)"]
-    if merged_recent:
-        avg_hours = sum(merged_recent) / len(merged_recent)
-        parts.append(f"avg merge time: {avg_hours:.1f}h")
-
-    value = ", ".join(parts)
-
-    # Write cache — best-effort, do not fail if METRICS_DIR does not exist
-    try:
-        METRICS_DIR.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps({"value": value, "ts": time.time()}))
+        return os.readlink(link)
     except OSError:
-        pass
-
-    return value
+        return "(unreadable link)"
 
 
-def get_skill_failure_rates():
-    """Cross-reference agent-quality-tracker for skill failure rates.
+# Dispatchers fan out to other hooks (each owns its own subprocess +
+# timeout), so probing them here either recurses (hook-health-check) or
+# times out spuriously (session-start-dispatcher spawns all five checks,
+# blowing the 5s structural-probe budget). Their constituents are probed
+# individually, so skipping the dispatchers loses no coverage.
+SKIP_PROBE_NAMES = frozenset({
+    "hook-health-check.py",
+    "session-start-dispatcher.py",
+    "prompt-dispatcher.py",
+})
 
-    Returns skills with >10% failure rate, or None if no data.
+
+def check_hooks_dir_entry(hook_path: Path) -> str | None:
+    """Check one *.py or *.sh entry of the hooks dir.
+
+    Returns an error message string (one line) if the entry is unhealthy,
+    None if OK. A symlink whose target is gone (a deleted hook whose link has
+    not been pruned yet) is named as that, instead of being run and reported
+    as the interpreter's "no such file" failure. That test comes before the
+    skip list, so a dangling dispatcher link is reported too.
     """
-    if not METRICS_DIR.exists():
+    try:
+        if hook_path.is_symlink() and not hook_path.exists():
+            return DANGLING_SYMLINK_ERROR
+    except OSError as error:
+        # exists() raises (PermissionError) when a directory on the way to the
+        # target has no search permission.
+        return _one_line(f"OSError: {error}")
+    if hook_path.name in SKIP_PROBE_NAMES:
         return None
-
-    files = sorted(METRICS_DIR.glob("agent-quality-*.jsonl"), reverse=True)
-    cutoff = datetime.now().timestamp() - (METRICS_STALENESS_DAYS * 86400)
-    files = [f for f in files if f.stat().st_mtime >= cutoff]
-    if not files:
-        return None
-
-    totals = Counter()
-    failures = Counter()
-
-    for f in files[:MAX_METRICS_FILES]:
-        try:
-            with open(f) as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    skill = entry.get("skill")
-                    if not skill:
-                        continue
-                    totals[skill] += 1
-                    if entry.get("status") == "error":
-                        failures[skill] += 1
-        except OSError:
-            continue
-
-    if not totals:
-        return None
-
-    notable = []
-    for skill in sorted(totals):
-        total = totals[skill]
-        fail = failures.get(skill, 0)
-        if total > 0 and fail / total > 0.10:
-            pct = fail / total * 100
-            notable.append(f"{skill} {fail}/{total} ({pct:.0f}%)")
-
-    if not notable:
-        return None
-
-    return "Skill failure rates: " + ", ".join(notable)
+    if hook_path.suffix == ".sh":
+        return check_sh_hook(hook_path)
+    return check_hook(hook_path)
 
 
-def check_metrics():
-    """Analyze recent session metrics for anomalies and cost summaries.
+def unhealthy_hooks_dir_entries(hooks_dir: Path, check=check_hooks_dir_entry) -> list[str]:
+    """One list line per unhealthy *.py or *.sh entry of `hooks_dir`, *.py first.
 
-    Returns a list of formatted strings. Returns empty list if no metrics exist.
+    `check` returns the error text for one entry, or None. Whatever it raises
+    becomes that entry's text and the loop goes on: one bad entry must never
+    cost the report of the others.
     """
-    records = load_recent_metrics()
-    if not records:
-        return []
-
-    current_session = get_session_id()
-
-    sessions = {}
-    for r in records:
-        sid = r.get("session", "unknown")
-        if sid not in sessions:
-            sessions[sid] = []
-        sessions[sid].append(r)
-
-    cost_summaries = summarize_sessions(sessions, current_session)
-
-    all_anomalies = []
-    for sid in sessions:
-        if sid == current_session:
-            continue
-        anomalies = analyze_session(records, sid)
-        if anomalies:
-            all_anomalies.extend(anomalies)
-
-    branch_data = aggregate_by_branch(records)
-    branch_summary = format_branch_summary(branch_data)
-    pr_throughput = get_pr_throughput()
-    skill_failures = get_skill_failure_rates()
-
-    if (not cost_summaries and not all_anomalies and not branch_summary
-            and not pr_throughput and not skill_failures):
-        return []
-
-    parts = []
-    if cost_summaries:
-        parts.append(
-            "Session cost summary (last 3 sessions):\n"
-            + "\n".join(cost_summaries)
-        )
-    if all_anomalies:
-        all_anomalies = all_anomalies[:5]
-        parts.append(
-            "Anomalies:\n" + "\n".join(f"- {a}" for a in all_anomalies)
-        )
-    if branch_summary:
-        parts.append(branch_summary)
-    if pr_throughput:
-        parts.append(pr_throughput)
-    if skill_failures:
-        parts.append(skill_failures)
-    return parts
+    entries = []
+    for pattern in ("*.py", "*.sh"):
+        for hook_path in sorted(hooks_dir.glob(pattern)):
+            try:
+                error = check(hook_path)
+            except Exception as failure:  # noqa: BLE001 — any failure is this entry's, not the list's
+                error = f"check failed: {type(failure).__name__}"
+            if error:
+                entries.append(f"  - {_one_line(hook_path.name)}: {error}")
+    return entries
 
 
 def main():
     if not HOOKS_DIR.is_dir():
         return
 
-    unhealthy = []
-    # Dispatchers fan out to other hooks (each owns its own subprocess +
-    # timeout), so probing them here either recurses (hook-health-check) or
-    # times out spuriously (session-start-dispatcher spawns all six checks,
-    # blowing the 5s structural-probe budget). Their constituents are probed
-    # individually, so skipping the dispatchers loses no coverage.
-    _SKIP_PROBE = {
-        "hook-health-check.py",
-        "session-start-dispatcher.py",
-        "prompt-dispatcher.py",
-    }
-    for hook_path in sorted(HOOKS_DIR.glob("*.py")):
-        if hook_path.name in _SKIP_PROBE:
-            continue
-        error = check_hook(hook_path)
-        if error:
-            unhealthy.append(f"  - {hook_path.name}: {error}")
-
-    for hook_path in sorted(HOOKS_DIR.glob("*.sh")):
-        error = check_sh_hook(hook_path)
-        if error:
-            unhealthy.append(f"  - {hook_path.name}: {error}")
+    unhealthy = unhealthy_hooks_dir_entries(HOOKS_DIR)
 
     # Check external hooks registered in settings.json
     for ext_path in get_external_hook_paths():
         error = check_external_hook(ext_path)
         if error:
-            unhealthy.append(f"  - [external] {ext_path}: {error}")
+            unhealthy.append(f"  - [external] {_one_line(str(ext_path))}: {error}")
 
     # Check MCP server availability (advisory warnings, not blockers)
     mcp_issues = check_mcp_health()
@@ -960,13 +686,9 @@ def main():
     # Check skill symlinks (merged from symlink-integrity-check.py)
     symlink_issues = check_skill_symlinks()
 
-    # Analyze session metrics (merged from metrics-analyzer.py)
-    metrics_parts = check_metrics()
-
     if (not unhealthy and not mcp_issues and not length_warnings
-            and not symlink_issues and not metrics_parts
-            and not surface_warnings):
-        return  # All healthy, no metrics — silent success
+            and not symlink_issues and not surface_warnings):
+        return  # All healthy — silent success
 
     parts = []
     if unhealthy:
@@ -999,16 +721,17 @@ def main():
             + "\n".join(f"  - {s}" for s in symlink_issues)
             + "\n\nFix with: ln -sf <repo-skill-dir> ~/.claude/skills/<name>"
         )
-    if metrics_parts:
-        parts.extend(metrics_parts)
 
-    msg = "\n\n".join(parts)
-    allow_with_reason(msg)
+    # SessionStart output is plain text, never the decision JSON.
+    print("\n\n".join(parts))
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:  # noqa: BLE001 — advisory hook: fail open, never break the session
+        # One line on stdout as well: the dispatcher drops the stderr of a
+        # check that exits 0, and a crash nobody sees reads as "all healthy".
+        print(_one_line(f"Hook health check crashed: {type(exc).__name__}: {exc}"))
         print(f"hook-health-check.py: crashed with {exc!r} — advisory hook, continuing", file=sys.stderr)
     sys.exit(0)

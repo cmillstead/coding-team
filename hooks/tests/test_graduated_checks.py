@@ -16,175 +16,9 @@ if str(HOOKS_DIR) not in sys.path:
 
 from _lib.graduated_checks import (  # noqa: E402 — import must follow the sys.path mutation above
     CheckResult,
-    check_c1_path_trust,
     check_c5_test_hermeticity,
     dispatch,
 )
-
-
-# ---------------------------------------------------------------------------
-# C1 signal detection — positive cases
-# ---------------------------------------------------------------------------
-
-
-class TestC1SignalDetection:
-    """check_c1_path_trust fires on C1 signals in various file types."""
-
-    def test_path_shaped_field_in_py_content(self):
-        """A path-shaped identifier name in .py content triggers C1."""
-        content = "def store(repoPath: str) -> None:\n    pass\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.py", "new_string": content})
-        assert result is not None
-        assert result.mode == "advisory"
-
-    def test_path_shaped_field_in_rs_content(self):
-        """A path-shaped identifier name in .rs content triggers C1."""
-        content = "fn process(filePath: &str) -> Result<()> { Ok(()) }\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.rs", "new_string": content})
-        assert result is not None
-        assert result.mode == "advisory"
-
-    def test_path_shaped_field_in_ts_content(self):
-        """A path-shaped identifier name in .ts content triggers C1."""
-        content = "interface Config { storagePath: string; }\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.ts", "new_string": content})
-        assert result is not None
-        assert result.mode == "advisory"
-
-    def test_reason_contains_expected_text(self):
-        """C1 reason contains the verbatim design-default phrase fragments."""
-        content = "let pathPrefix = '/usr/local';\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.js", "new_string": content})
-        assert result is not None
-        # Reason must mention the key C1 concepts
-        assert "identifier" in result.reason
-        assert "contains('/')" in result.reason
-
-    def test_path_call_path_resolve(self):
-        """path.resolve call in content triggers C1."""
-        content = "const abs = path.resolve(userInput);\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.js", "new_string": content})
-        assert result is not None
-
-    def test_path_call_open_paren(self):
-        """open( call in content triggers C1."""
-        content = "with open(filePath) as f:\n    data = f.read()\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.py", "new_string": content})
-        assert result is not None
-
-    def test_path_call_fs_double_colon(self):
-        """fs:: pattern in Rust content triggers C1."""
-        content = "let data = fs::read_to_string(&path)?;\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.rs", "new_string": content})
-        assert result is not None
-
-    def test_path_call_include_str(self):
-        """include_str! macro in Rust triggers C1."""
-        content = 'let src = include_str!("../data/schema.sql");\n'
-        result = check_c1_path_trust("Edit", {"file_path": "foo.rs", "new_string": content})
-        assert result is not None
-
-    def test_path_call_path_constructor(self):
-        """Path( constructor call triggers C1."""
-        content = "p = Path(userInput)\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.py", "new_string": content})
-        assert result is not None
-
-    def test_path_call_join(self):
-        """join( call triggers C1."""
-        content = "const full = join(baseDir, relativePart);\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.ts", "new_string": content})
-        assert result is not None
-
-    def test_single_gate_contains_double_quotes(self):
-        """.contains(\"/\") in content triggers C1."""
-        content = 'if value.contains("/") { return true; }\n'
-        result = check_c1_path_trust("Edit", {"file_path": "foo.rs", "new_string": content})
-        assert result is not None
-
-    def test_single_gate_contains_single_quotes(self):
-        """.contains('/') in content triggers C1."""
-        content = "if value.contains('/') { return true; }\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.rs", "new_string": content})
-        assert result is not None
-
-    def test_write_tool_uses_content_field(self):
-        """For Write tool, reads from tool_input['content'] not 'new_string'."""
-        content = "storagePath: string\n"
-        # new_string absent — must use content
-        result = check_c1_path_trust("Write", {"file_path": "foo.ts", "content": content})
-        assert result is not None
-
-    def test_write_tool_empty_content_returns_none(self):
-        """For Write tool, empty content returns None even if new_string is present."""
-        result = check_c1_path_trust(
-            "Write",
-            {"file_path": "foo.ts", "content": "", "new_string": "repoPath"},
-        )
-        # content is empty → no signal
-        assert result is None
-
-
-# ---------------------------------------------------------------------------
-# Compound field name detection (silent-partial guard)
-# ---------------------------------------------------------------------------
-
-
-class TestCompoundFieldNames:
-    """Each compound path-shaped name must individually match."""
-
-    @pytest.mark.parametrize("name", ["repoPath", "filePath", "storagePath", "pathPrefix"])
-    def test_compound_name_matches(self, name: str):
-        """Every named compound variant triggers C1."""
-        content = f"function handle({name}: string) {{}}\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.ts", "new_string": content})
-        assert result is not None, f"Expected match for {name!r}, got None"
-
-
-# ---------------------------------------------------------------------------
-# Both quote styles for the single-gate contains check
-# ---------------------------------------------------------------------------
-
-
-class TestContainsQuoteStyles:
-    """Both .contains(\"/\") and .contains('/') must match."""
-
-    def test_double_quote_contains(self):
-        content = 'if input.contains("/") { panic!() }\n'
-        result = check_c1_path_trust("Edit", {"file_path": "check.rs", "new_string": content})
-        assert result is not None
-
-    def test_single_quote_contains(self):
-        content = "if input.contains('/') { panic!() }\n"
-        result = check_c1_path_trust("Edit", {"file_path": "check.rs", "new_string": content})
-        assert result is not None
-
-
-# ---------------------------------------------------------------------------
-# Negative cases — no false positives
-# ---------------------------------------------------------------------------
-
-
-class TestNoSignal:
-    """Content without C1 signals returns None."""
-
-    def test_plain_python_function(self):
-        content = "def greet(name: str) -> str:\n    return f'Hello {name}'\n"
-        result = check_c1_path_trust("Edit", {"file_path": "foo.py", "new_string": content})
-        assert result is None
-
-    def test_empty_content(self):
-        result = check_c1_path_trust("Edit", {"file_path": "foo.py", "new_string": ""})
-        assert result is None
-
-    def test_missing_content_key(self):
-        result = check_c1_path_trust("Edit", {"file_path": "foo.py"})
-        assert result is None
-
-    def test_non_edit_write_tool(self):
-        """For a tool that is not Edit or Write, no content → None."""
-        result = check_c1_path_trust("Read", {"file_path": "foo.py"})
-        assert result is None
 
 
 # ---------------------------------------------------------------------------
@@ -199,10 +33,28 @@ class TestDispatchAggregation:
         result = dispatch("Edit", {"file_path": "foo.py", "new_string": "x = 1\n"})
         assert result == []
 
-    def test_c1_signal_returns_non_empty(self):
-        result = dispatch("Edit", {"file_path": "foo.py", "new_string": "repoPath = x\n"})
-        assert len(result) >= 1
-        assert all(isinstance(r, CheckResult) for r in result)
+    @pytest.mark.parametrize("content", [
+        "repoPath = x\n",
+        "interface Config { storagePath: string; }\n",
+        "with open(file_path) as f:\n    data = f.read()\n",
+        "const full = join(baseDir, relativePart);\n",
+        'if value.contains("/") { return true; }\n',
+    ])
+    def test_path_shaped_content_alone_registers_nothing(self, content: str):
+        """Path-shaped names, path calls and a lone contains("/") no longer fire a check.
+
+        The C1 path-trust reminder matched all of these in every file type; it was
+        removed, and C1 went back to Codex review.
+        """
+        result = dispatch("Edit", {"file_path": "foo.ts", "new_string": content})
+        assert result == []
+
+    def test_real_check_result_is_a_check_result(self):
+        """A registered check's hit comes back from dispatch() as a CheckResult."""
+        content = 'def test_real():\n    conn = sqlite3.connect("/var/lib/app/data.db")\n'
+        result = dispatch("Write", {"file_path": "tests/test_db.py", "content": content})
+        assert [type(r) for r in result] == [CheckResult]
+        assert result[0].mode == "advisory"
 
     def test_two_synthetic_checks_both_fire(self):
         """Temporarily extend the registry with two always-match checks; dispatch returns both."""
@@ -279,95 +131,6 @@ class TestRegexCompiles:
         import _lib.graduated_checks as gc
         # If any pattern failed to compile, the import itself would raise re.error
         assert gc is not None
-
-    def test_field_name_pattern_has_positive_match(self):
-        """The field-name regex matches at least one known identifier."""
-        content = "filePath: string\n"
-        result = check_c1_path_trust("Edit", {"file_path": "x.ts", "new_string": content})
-        assert result is not None
-
-    def test_path_call_pattern_has_positive_match(self):
-        """The path-call patterns match at least one known call form."""
-        content = "path.resolve(userInput)\n"
-        result = check_c1_path_trust("Edit", {"file_path": "x.js", "new_string": content})
-        assert result is not None
-
-    def test_single_gate_pattern_has_positive_match(self):
-        """The single-gate contains pattern matches at least one known form."""
-        content = '.contains("/")\n'
-        result = check_c1_path_trust("Edit", {"file_path": "x.rs", "new_string": content})
-        assert result is not None
-
-
-# ---------------------------------------------------------------------------
-# Field-name regex boundary tests — locks case-sensitive token matching
-# ---------------------------------------------------------------------------
-
-
-class TestFieldNameRegexBoundary:
-    """Pin the field-name regex: must fire on path-shaped identifiers,
-    must NOT fire on common English words that merely contain a token
-    as a mid-word substring (profile, report, directory, …).
-
-    These tests lock the decision so breadth cannot silently regress.
-    Content is crafted to contain ONLY the word under test — no path-call
-    tokens and no .contains gate — so signal 1 is the only possible trigger.
-    """
-
-    # -- MUST fire ----------------------------------------------------------
-
-    @pytest.mark.parametrize("identifier", [
-        "repoPath",
-        "filePath",
-        "storagePath",
-        "pathPrefix",
-        # snake_case — token as leading component
-        "file_path",
-        "path",
-        "rootDir",
-        "srcDir",
-        "destPath",
-        # snake_case — token as TRAILING component (regression: \b missed these
-        # because _ is a word char; fixed with (?<![A-Za-z]) lookbehind)
-        "storage_path",
-        "output_path",
-        "dest_dir",
-        "src_root",
-    ])
-    def test_must_fire_on_path_identifier(self, identifier: str):
-        """Each path-shaped identifier triggers C1 via the field-name signal."""
-        content = f"let {identifier} = value\n"
-        result = check_c1_path_trust("Edit", {"file_path": "x.ts", "new_string": content})
-        assert result is not None, (
-            f"Expected C1 to fire on {identifier!r}, got None. "
-            f"Field-name regex must match path-shaped identifiers."
-        )
-
-    # -- MUST NOT fire ------------------------------------------------------
-
-    @pytest.mark.parametrize("word", [
-        "profile",
-        "report",
-        "repository",
-        "directory",
-        "redirect",
-        "destination",
-        "destroy",
-        "rootkit",
-    ])
-    def test_must_not_fire_on_common_english_word(self, word: str):
-        """Common English words containing token substrings must NOT fire C1.
-
-        Content contains only the word with no path-call tokens and no
-        .contains gate, so the field-name regex is the only possible trigger.
-        If these fire, the C1 reminder becomes noise and gets muted.
-        """
-        content = f"{word} = 1\n"
-        result = check_c1_path_trust("Edit", {"file_path": "x.py", "new_string": content})
-        assert result is None, (
-            f"Expected no C1 match for {word!r} (false positive), got {result!r}. "
-            f"Field-name regex must not fire on mid-word token substrings."
-        )
 
 
 # ---------------------------------------------------------------------------
