@@ -43,8 +43,6 @@ ALLOWLIST = {
     ("cookbook/context-inheritance-matrix.md", "cookbook/references/"),
     # The Credits section links gstack as prior art, on purpose.
     ("README.md", "gstack"),
-    # TEMPORARY: README.md is rewritten in Task 19 of docs/plans/2026-12-30-tune-up-repair-or-remove.md, which deletes this entry
-    ("README.md", "skill-taxonomy.yml"),
 }
 
 DEAD_REFERENCE_PATTERNS = [

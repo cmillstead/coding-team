@@ -312,14 +312,18 @@ This deploys hooks to `~/.claude/hooks/`, agents to `~/.claude/agents/`, rules t
 
 | Dispatcher | Event | Routes to |
 |---|---|---|
-| `pretooluse-dispatcher.py` | PreToolUse | `paul-apply-agent-guard.py` (blocking — PAUL plan-review gate, Agent branch, runs first), `clean-tree-gate.py` (blocking — plan completion clean-tree guard, Edit\|Write branch, runs before write-guard), `write-guard.py` (blocking — instruction-file edit guard), `git-safety-guard.py` (blocking — force-push/main-branch guard), `codesight-hooks.py` (prompt injection), `engram-pretool-inject.py` (non-blocking — injects graph knowledge for the touched file; Read branch, and last in the Edit\|Write branch) |
-| `posttooluse-dispatcher.py` | PostToolUse | `loop-detection.py`, `lint-warning-enforcer.py`, `git-safety-guard.py` (marks a test or lint run as passed for the commit gate; prints nothing), `ci-watch-arm.py` (arms the post-push CI watcher), `coding-team-lifecycle.py`, `codesight-hooks.py`, `builder-self-check.py` |
+| `pretooluse-dispatcher.py` | PreToolUse | `paul-apply-agent-guard.py` (blocking — PAUL plan-review gate, Agent branch, runs first), `clean-tree-gate.py` (blocking — plan completion clean-tree guard, Edit\|Write branch, runs before write-guard), `write-guard.py` (blocking — instruction-file edit guard), `git-safety-guard.py` (blocking, Bash branch — no commit, merge, rebase or plain pull on main; no push to main from any branch; no broad or secret-file staging; a commit or push needs the latest test run and the latest lint run to have passed), `codesight-hooks.py` (prompt injection), `engram-pretool-inject.py` (non-blocking — injects graph knowledge for the touched file; Read branch, and last in the Edit\|Write branch) |
+| `posttooluse-dispatcher.py` | PostToolUse | Bash: `lint-warning-enforcer.py`, `git-safety-guard.py` (records passing test/lint runs for the commit gate; prints nothing), `ci-watch-arm.py` (arms the post-push CI watcher). Edit\|Write: `codesight-hooks.py` (reindex). Skill: `coding-team-lifecycle.py`. `mcp__codesight__query`: `codesight-hooks.py` (usage logging) |
 | `prompt-dispatcher.py` | UserPromptSubmit | `paul-apply-review-guard.py` (PAUL plan-review gate, `/paul:apply` prompts, runs first), then the prompt-time hook set (including `ci-watch-inject.py`, which surfaces post-push CI-failure markers), run in-process via `runpy` (not subprocessed) |
-| `session-start-dispatcher.py` | SessionStart | `hook-health-check.py`, `deploy-drift-check.py`, `engram-session-start.py` (non-blocking — engram briefing: active projects + open handoffs + recent decisions; clears the pre-tool dedup), `ci-orphan-detector.sh`, and other session-start checks, each run as its own subprocess in its own interpreter |
+| `session-start-dispatcher.py` | SessionStart | `hook-health-check.py` (structural checks only — runs each hook with empty input and reports crashes, syntax errors, timeouts and dangling symlinks), `engram-session-start.py` (non-blocking — engram briefing: active projects + open handoffs + recent decisions; clears the pre-tool dedup), `ci-orphan-detector.sh`, and other session-start checks, each run as its own subprocess in its own interpreter |
 
 Blocking hooks (`write-guard.py`, `git-safety-guard.py`) have their stdout/exit code forwarded verbatim by the dispatcher — no rewriting or re-serialization, so the block decision reaches Claude Code byte-identical to running the handler directly.
 
-Shared utilities live in `hooks/_lib/`: `event.py`, `git.py`, `graduated_checks.py`, `output.py`, `state.py`, and `suppression.py` are used across multiple hooks; `compound_allow.py` (compound-command allowlist evaluation), `c5_detect.py` (C5-tier risk signal detection), and `active_plan.py` (active plan file resolution) back the dispatcher routing logic specifically.
+Shared utilities live in `hooks/_lib/`: `event.py`, `git.py`, `graduated_checks.py`, `output.py`, `state.py`, and `suppression.py` are used across multiple hooks; `c5_detect.py` (C5-tier risk signal detection) and `active_plan.py` (active plan file resolution) back the dispatcher routing logic specifically.
+
+A hook that gives the model a non-blocking note must print it with `_lib.output.context` (`hookSpecificOutput.additionalContext`); a top-level `{"decision":"allow","reason":...}` is not delivered to the model. To re-run the contract probe that established this: `bash scripts/hook-contract-probe/run.sh <scratch-dir>` (a path that does not exist yet, outside this repo and outside `~/.claude`).
+
+After editing any file under `hooks/`, run the live probe: `bash scripts/probe-live-hooks.sh`. Its last line must be `probe-live-hooks: PASS`.
 
 ### Post-push CI watcher (ci-watch)
 
@@ -373,16 +377,11 @@ ln -s ~/.claude/skills/coding-team/skills/debug ~/.claude/skills/debug
 ln -s ~/.claude/skills/coding-team/skills/verify ~/.claude/skills/verify
 ```
 
-### Skill taxonomy
-
-coding-team reads `~/.claude/skills/skill-taxonomy.yml` to discover installed skills and route them to the right specialist workers during the design phase. Each worker gets an advisory block of relevant skills they can optionally invoke. Create a taxonomy file if you don't have one.
-
 ## External prerequisites
 
 coding-team references some files and tools it does not itself provide. These must be populated or installed separately:
 
 - **`~/.claude/rules-on-demand/`** — houses rules that are broader than this repo's 1 always-loaded rule (`hook-bypass.md`). Populated separately per decision D188. Expected members include precomputation guidance for orchestrators, chunk-taxonomy-work patterns for large analysis tasks, skill & CC instruction file rules, vault-path-resolution rules, and multi-pass-audit patterns.
-- **gstack plugin commands** — several skills reference gstack commands as prerequisites or complements: `/scan-security`, `/ship`, `/freeze`, `/unfreeze`, `/retro`, `/document-release`, `/design-review`, `/scan-product`. coding-team has its own equivalents for some of these (`/release` instead of `/ship`, `/retrospective` instead of `/retro`, `/doc-sync` instead of `/document-release` — see Red Flags in `SKILL.md`) but does not replace all of them.
 - **`engram` CLI** — used by `ct-harness-engineer` (and referenced in project CLAUDE.md workflows) for structured knowledge search, node/edge queries, and cross-session memory. Install and configure separately; coding-team does not vendor it.
 
 ## Usage
@@ -456,20 +455,17 @@ cookbook/                         # historical / narrative material (2 files, no
   context-inheritance-matrix.md   #   point-in-time verification artifact — historical content, not maintained
 hooks/                            # Claude Code hooks, deployed to ~/.claude/hooks/
   pretooluse-dispatcher.py        #   PreToolUse dispatcher — routes to paul-apply-agent-guard, clean-tree-gate, write-guard, git-safety-guard, codesight-hooks, engram-pretool-inject
-  posttooluse-dispatcher.py       #   PostToolUse dispatcher — routes to loop-detection, lint-warning-enforcer, git-safety-guard, coding-team-lifecycle, codesight-hooks, builder-self-check
+  posttooluse-dispatcher.py       #   PostToolUse dispatcher — routes to lint-warning-enforcer, git-safety-guard, ci-watch-arm (Bash), codesight-hooks (Edit|Write), coding-team-lifecycle (Skill)
   prompt-dispatcher.py            #   UserPromptSubmit dispatcher — routes to paul-apply-review-guard, then runs the prompt-time hook set in-process via runpy
-  session-start-dispatcher.py     #   SessionStart dispatcher — runs hook-health-check, deploy-drift-check, engram-session-start, ci-orphan-detector.sh, and related checks as subprocesses
-  builder-self-check.py           #   validates implementer agent output quality
+  session-start-dispatcher.py     #   SessionStart dispatcher — runs hook-health-check, engram-session-start, ci-orphan-detector.sh, and related checks as subprocesses
   clean-tree-gate.py              #   PreToolUse(Edit|Write) — snapshots pre-run dirt at plan arming (planned→in-progress) and blocks flipping a plan to status: complete only on work created SINCE (baseline subtraction; pre-existing junk grandfathered)
   codesight-hooks.py              #   codesight indexing integration
   coding-team-lifecycle.py        #   PostToolUse(Skill) — second-opinion checkbox gate, read from plan frontmatter
-  deploy-drift-check.py           #   SessionStart — detects source↔deployed hook drift and stdlib-name hook collisions (source-dir-only hooks allow-listed)
   engram-pretool-inject.py        #   PreToolUse(Read|Edit|Write) — non-blocking; injects graph knowledge for the touched file, fail-open, once per file per session
   engram-session-start.py         #   SessionStart — non-blocking engram briefing (active projects, open handoffs, recent decisions); clears the pre-tool dedup
-  git-safety-guard.py             #   prevents force push, main branch commits, etc.
-  hook-health-check.py            #   SessionStart — verifies all Python hooks are healthy
+  git-safety-guard.py             #   PreToolUse(Bash) — blocks commit/merge/rebase/plain pull on main, a push to main from any branch, broad or secret-file staging, and a commit/push without a passed latest test run and lint run; PostToolUse(Bash) — records passing test/lint runs
+  hook-health-check.py            #   SessionStart — structural checks only: runs each hook with empty input, reports crashes, syntax errors, timeouts, dangling symlinks
   lint-warning-enforcer.py        #   treats lint warnings as errors
-  loop-detection.py               #   detects and breaks agent retry loops
   paul-apply-agent-guard.py       #   Path B fence — blocks an Agent dispatch that executes a PAUL plan lacking a fresh Codex PASS
   paul-apply-review-guard.py      #   Path A fence — blocks /paul:apply when no fresh Codex PASS exists
   write-guard.py                  #   blocks orchestrator edits to instruction files during Phase 5
@@ -485,7 +481,6 @@ hooks/                            # Claude Code hooks, deployed to ~/.claude/hoo
     output.py                     #     output formatting
     state.py                      #     session state management
     suppression.py                #     suppression logic
-    compound_allow.py             #     compound-command allowlist evaluation
     c5_detect.py                  #     C5-tier risk signal detection
     active_plan.py                #     active plan file resolution
     paul_review.py                #     PAUL plan-review PASS validation (shared by both fences)
@@ -495,6 +490,8 @@ hooks/                            # Claude Code hooks, deployed to ~/.claude/hoo
 scripts/                          # deployment and infrastructure scripts
   deploy.sh                       #   sync hooks, agents, rules, config from repo to ~/.claude/
   statusline-command.sh           #   Claude Code status line formatting
+  probe-live-hooks.sh             #   runs the deployed hooks against sample events; run after every hook edit
+  hook-contract-probe/            #   checks which hook output shapes Claude Code delivers to the model
 agents/                           # native agent definitions (deployed to ~/.claude/agents/)
   ct-implementer.md               #   implementer agent template
   ct-spec-reviewer.md             #   spec compliance + TDD verification (read-only)
