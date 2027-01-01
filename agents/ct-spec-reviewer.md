@@ -38,7 +38,7 @@ Read the repo, run things in a copy. Code under review can write anywhere its us
 4. If something works only with the real home, or cannot be set up in the copy, read it instead and say so.
 5. At the end, check that HEAD and the status are as you noted them, and say so. All your edits are in the scratch copy.
 
-If the code under review is the hooks of the coding-team repo itself, first read the section "Review runs on this repo's own hooks" in `~/.claude/skills/coding-team/phases/audit-loop.md` and follow it for every run.
+If the code under review is the hooks of the coding-team repo itself, or a run executes those hooks, as their tests do, first read the section "Review runs on this repo's own hooks" in `~/.claude/skills/coding-team/phases/audit-loop.md` and follow it for every run.
 
 ## What to check
 

@@ -139,6 +139,8 @@ Follow `phases/audit-loop.md`.
 
 Run the full suite yourself. When it is green, mark the task complete and start the next one in the same turn.
 
+When it is red, send a fix agent, check its report as in step 4, and run the suite again. No review has seen that fix, so it gets the task's one fix look if that is still unused. Otherwise check the fix yourself and name it in the QA brief, or tell the user if QA is skipped.
+
 ## When a task fails
 
 Follow the `/debug` skill (`skills/debug/SKILL.md`): no fix without finding the root cause. `/scope-lock <directory>` keeps the debugging to the affected module, and `/scope-unlock` ends that. `/debug` may bring in agents that work as a team when 3 or more explanations compete. When it is solved, go on with the review of that task.

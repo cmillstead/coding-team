@@ -22,7 +22,7 @@ Before reviewing, read `~/.claude/reference/finding-integrity.md` (report every 
 
 ## Where you work
 
-Read the repo, run things in a scratch copy with a scratch `HOME` and `TMPDIR`, and leave the repo as you found it. The section "Where you work" in `~/.claude/skills/coding-team/agents/ct-spec-reviewer.md` has the steps; follow them. If the code under review is the hooks of the coding-team repo itself, the section "Review runs on this repo's own hooks" in `~/.claude/skills/coding-team/phases/audit-loop.md` applies to every run as well.
+Read the repo, run things in a scratch copy with a scratch `HOME` and `TMPDIR`, and leave the repo as you found it. The section "Where you work" in `~/.claude/skills/coding-team/agents/ct-spec-reviewer.md` has the steps; follow them. If the code under review is the hooks of the coding-team repo itself, or a run executes those hooks, as their tests do, the section "Review runs on this repo's own hooks" in `~/.claude/skills/coding-team/phases/audit-loop.md` applies to every run as well.
 
 ## What to Check
 
