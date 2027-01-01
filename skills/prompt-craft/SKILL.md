@@ -1,6 +1,6 @@
 ---
 name: prompt-craft
-description: "Write or audit Claude Code SKILL.md files, CLAUDE.md instructions, and agent prompt templates — CC-specific patterns like named rationalizations, identity framing, tool naming, and threshold quantification. Also diagnoses CC behavioral issues ('CC keeps doing X', 'CC ignores my instructions'). For general LLM API prompts (system prompts, few-shot, structured output), use /prompt-engineer instead."
+description: "Write or audit Claude Code SKILL.md files, CLAUDE.md instructions, and agent prompt templates: wanted behavior first, exact tool names, limits with their reasons, decided thresholds. Also diagnoses CC behavioral issues ('CC keeps doing X', 'CC ignores my instructions'). Not for general LLM API prompts (system prompts, few-shot, structured output)."
 ---
 
 # /prompt-craft — Skill & Prompt Engineering
@@ -18,49 +18,43 @@ When invoked from /coding-team Phase 2: the Team Leader provides scope. Read `sk
 
 ### 1. Clarify purpose
 - What specific behavior should this skill produce?
-- When should CC invoke it? When should it NOT?
+- When should CC invoke it, and when not?
 - Standalone skill or pipeline phase? Context budget?
 
 ### 2. Write frontmatter
 
 The `description` field controls when CC invokes the skill:
-- Start with "Use when..." — CC pattern-matches on this
-- Include trigger phrases and negative triggers ("Do NOT use when...")
-- Be specific: "Use when investigating a bug or test failure" not "Use for code tasks"
-- Keep under 3 sentences
+- Start with "Use when...", because CC matches the request against this text
+- Include trigger phrases, and the cases it is not for
+- Be specific: "Use when investigating a bug or test failure", not "Use for code tasks"
+- Keep it to 3 sentences or fewer
 
 ```yaml
 ---
 name: skill-name
-description: "Use when [trigger]. [What it does]. [Do NOT use when...]."
+description: "Use when [trigger]. [What it does]. [Do not use for...]."
 ---
 ```
 
 ### 3. Write the body
 
-Structure: **Identity preamble** (what the agent IS — identity determines behavior more reliably than prohibitions) → **Standalone preamble** (bootstrap when invoked directly vs pipeline) → **Core protocol** (imperative commands) → **Decision points** (if/then routing) → **Red flags** (what to never do) → **Verification** (how to confirm correct behavior).
+Structure: **Role** (one line) → **Standalone preamble** (how to start when invoked directly rather than from the pipeline) → **Core protocol** (the steps) → **Decision points** (if/then routing) → **Limits** (what must not happen, and why) → **Verification** (how to confirm the result).
 
 ### 4. Language rules
 
-Seven patterns (full examples in `skills/prompt-craft/language-rules.md`):
-
-1. **Framing determines defaults** — desired path first, fallback second
-2. **Name tools explicitly** — `Agent tool`, not "dispatch agents"
-3. **Prohibitions must be explicit** — CC doesn't infer what not to do
-4. **Identity over prohibition** — "you are the orchestrator" beats "NEVER write code"
-5. **Name the rationalization** — turn bypass phrases into compliance triggers
-6. **Quantify thresholds** — "8+ files" not "large tasks"
-7. **Tables beat prose for routing** — classification tables for multi-path decisions
+Read `skills/prompt-craft/language-rules.md` and apply it. It is the only home of the writing rules.
 
 ### 5. Test the skill
 
 Evaluate with the audit checklist (see Audit section below).
 
-### 6. Agent Template (standard 14-step structure)
+### 6. Agent template
 
-1. Frontmatter  2. Dispatch Context  3. Identity Block  4. Pipeline Isolation  5. MANDATORY block  6. Core Protocol  7. Code Intelligence table  8. MCP Resilience block  9. Project-Specific Criteria slot  10. Calibration  11. When You Cannot Complete  12. Finding Integrity  13. Named Rationalizations  14. Output Format
+1. Frontmatter, with a `tools:` list  2. Role line  3. What the brief contains  4. Core protocol  5. Code intelligence table  6. MCP resilience block  7. Project-specific criteria slot  8. Calibration  9. When the work cannot be completed  10. Finding integrity (agents that review)  11. Output format
 
-See `skills/prompt-craft/patterns-catalog.md` for templates of steps 8, 11, 12, and 13.
+List the agent's tools by name. A `ct-*` agent leaves out the Agent and Skill tools, so it cannot start the pipeline again from inside. An agent file without a `tools:` list inherits every tool.
+
+`skills/prompt-craft/patterns-catalog.md` has the blocks for steps 2, 6 and 10.
 
 ---
 
@@ -71,24 +65,24 @@ When a user reports "CC keeps doing X instead of Y":
 ### Step 1: Identify the instruction
 Find the exact line that should produce behavior Y. If it doesn't exist, the fix is adding it.
 
-### Step 2: Check framing
+### Step 2: Check the wording
+
+Read `skills/prompt-craft/language-rules.md`, then look up the symptom:
 
 | Symptom | Fix |
 |---|---|
-| CC uses the wrong tool | Name the correct tool explicitly with exact syntax; put it first in conditionals |
-| CC skips a step | Make mandatory: "MUST", "ALWAYS", "before proceeding" |
-| CC does the opposite | Flip the default — desired behavior first, exception second |
-| CC half-follows instructions | Separate imperative instructions from explanatory prose |
-| CC follows spirit but not letter | Replace "should"/"consider"/"try to" with "MUST"/"DO"/"ALWAYS" |
-| CC ignores instructions late in conversation | Shorten skill, move details to on-demand files, repeat critical rules at decision points |
-| CC defaults to subagents over agent teams | Put agent teams path first in framing |
-| CC writes code when it should delegate | Add "NEVER use Edit/Write directly. Spawn an agent." |
-| CC constructs category exceptions | Name the rationalization as a compliance trigger |
-| CC dismisses background task output | Add "read output FIRST, then classify" — name "already handled" as rationalization |
-| CC obeys reluctantly, finds new bypasses | Rewrite as identity framing, not prohibition |
-| CC freezes after prohibition | Add "Instead, do Y" after every "NEVER do X" |
-| CC processes some list items but not all | Add item count at dispatch + orchestrator count verification |
-| CC ignores rules late in long conversations | Front-load critical rules in top 100 lines; add required output fields |
+| CC uses the wrong tool | Name the correct tool with its exact syntax; put it first in conditionals |
+| CC skips a step | Make it a numbered step at the point where it is needed, say what goes wrong without it, and ask for its result in the output |
+| CC does the opposite | Put the wanted behavior first and the exception second |
+| CC half-follows instructions | Separate the steps from the background text; keep each reason to a clause next to its rule |
+| CC follows the spirit but not the letter | Replace "consider" and "try to" with a plain instruction, and say why the exact form matters |
+| CC ignores instructions late in a conversation | Shorten the skill and move detail to a file that is read at the step that needs it |
+| CC writes code when it should delegate | Say in the role line who writes the code, and name the Agent tool as the way to send the work |
+| CC makes exceptions to a rule | Give the reason for the rule. If there are real exceptions, name them exactly |
+| CC dismisses background task output | Make reading the output a step of its own, before the step that judges it |
+| CC keeps finding ways around a rule | Check that the rule is needed and its reason is stated. If it is a real limit, have a `tools:` list or an existing hook enforce it; ask the user before adding a hook |
+| CC freezes after a prohibition | Say what to do instead |
+| CC processes some list items but not all | State the item count at dispatch, ask for the count in the report, and have the orchestrator compare them |
 
 ### Step 3: Check competing instructions
 - Does another skill or CLAUDE.md give conflicting guidance?
@@ -97,44 +91,48 @@ Find the exact line that should produce behavior Y. If it doesn't exist, the fix
 
 ### Step 4: Propose fix
 
-Prefer (in order): 1. **Name the rationalization** 2. **Identity framing** 3. **Decision table** 4. **Explicit prohibition** 5. **Reframing a conditional** 6. **Restructuring content** (most expensive, for context pressure only)
+Prefer, in this order: 1. **Remove or correct a conflicting instruction** 2. **Put the wanted behavior first** 3. **Give the reason** 4. **Use a decision table** 5. **State the limit exactly**, if it is a real one 6. **Restructure the content**, which costs the most
+
+Change the line that is there rather than adding a second, louder one.
 
 ### Step 5: Write a memory file
 
 If recurring, create `memory/feedback-<slug>.md` with: what CC does wrong, why (root cause), how to apply (the fix as an instruction).
 
 ### Step 6: Verify the fix held
-In the next session: did the agent follow the instruction? Find a new bypass? If held, note in memory file. If bypassed, escalate to next fix tier.
+In the next session: did the agent follow the instruction? If it held, note that in the memory file. If not, try the next fix in the order of Step 4.
 
 ---
 
 ## Audit — Evaluate an Existing Skill or Prompt
 
-Read the file completely, then evaluate. For standard block templates, see `skills/prompt-craft/patterns-catalog.md`.
+Read the file completely and read `skills/prompt-craft/language-rules.md`, then evaluate. For the standard blocks, see `skills/prompt-craft/patterns-catalog.md`.
 
 ### Behavioral alignment
 - [ ] Frontmatter `description` accurately describes triggers? No false positives/negatives?
-- [ ] Desired default behavior stated first in every conditional?
-- [ ] All tool names explicit? Prohibitions explicit?
-- [ ] Foundational boundaries use identity framing, not prohibition?
-- [ ] Known rationalizations named as compliance triggers?
+- [ ] Wanted behavior stated first in every conditional?
+- [ ] Tool names exact, and do the tools exist?
+- [ ] Each real limit stated once, exactly, with its reason and what to do instead?
+- [ ] Role given in one plain line?
 
 ### Context efficiency
-- [ ] Could sections move to on-demand files? Rare-situation sections extracted?
-- [ ] Critical instructions near the top? Works under tight context?
+- [ ] Sections that only some runs need moved to on-demand files?
+- [ ] Rules that apply every time near the top?
 
 ### Clarity for CC
-- [ ] Thresholds quantified? Decision points have explicit routing (tables/if-then)?
-- [ ] Rationale separated from instruction?
+- [ ] Decided thresholds given as numbers, and none invented?
+- [ ] Decision points have explicit routing (tables/if-then)?
+- [ ] Steps easy to tell apart from background text?
 
 ### Standard blocks
-- [ ] Enumerated-item-completion protection? Replacement behaviors for prohibitions?
-- [ ] Under 200 lines? "When You Cannot Complete" block? Finding Integrity block?
+- [ ] Agents that work through a list: count asked for and compared?
+- [ ] Agents that review: finding integrity, and what to do when the review cannot be completed?
 - [ ] Escalation paths explicit (BLOCKED, NEEDS_CONTEXT)?
+- [ ] Within the line limits in `skills/prompt-craft/patterns-catalog.md` section 7?
 
 ### Prompt template quality (agent/prompt template files)
-- [ ] Tells agent what it IS and what it is NOT?
 - [ ] Full context provided? Output format specified? Failure handling?
+- [ ] `tools:` list present, and only what the agent needs?
 
 ### Report format
 

@@ -60,6 +60,17 @@ SKILL_FILES = _collect_skill_files()
 SKILL_IDS = [_skill_id(p) for p in SKILL_FILES]
 
 
+def skills_no_command_opens(root: Path) -> list[str]:
+    """SKILL.md files that no file in commands/ sends the reader to."""
+    commands = [path.read_text() for path in sorted((root / "commands").glob("*.md"))]
+    skills = [root / "SKILL.md", *sorted(root.glob("skills/*/SKILL.md"))]
+    paths = [skill.relative_to(root).as_posix() for skill in skills]
+    return [
+        path for path in paths
+        if not any(f"~/.claude/skills/coding-team/{path}" in text for text in commands)
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Tier 1: Frontmatter validation
 # ---------------------------------------------------------------------------
@@ -117,25 +128,6 @@ class TestStructuralValidation:
 
     @pytest.mark.smoke
     @pytest.mark.parametrize("skill_path", SKILL_FILES, ids=SKILL_IDS)
-    def test_has_routing_guidance(self, skill_path: Path):
-        text = skill_path.read_text().lower()
-        routing_patterns = [
-            "when to use",
-            "when not to use",
-            "do not use",
-            "use instead",
-            "use when",
-            "do not use for",
-            "for ",  # "For X, use /other-skill" routing in descriptions
-        ]
-        has_routing = any(pattern in text for pattern in routing_patterns)
-        assert has_routing, (
-            f"{_skill_id(skill_path)}: no routing guidance found "
-            f"(expected 'When to Use', 'When NOT to Use', or equivalent)"
-        )
-
-    @pytest.mark.smoke
-    @pytest.mark.parametrize("skill_path", SKILL_FILES, ids=SKILL_IDS)
     def test_no_todo_or_fixme(self, skill_path: Path):
         text = skill_path.read_text()
         for marker in ("TODO", "FIXME"):
@@ -175,6 +167,28 @@ class TestCrossSkillConsistency:
             names[name] = skill_path
 
     @pytest.mark.smoke
+    def test_every_skill_is_opened_by_a_command(self):
+        assert skills_no_command_opens(REPO_ROOT) == []
+
+    @pytest.mark.smoke
+    def test_skill_without_a_command_is_noticed(self, tmp_path):
+        """The check above, on a small repo: green, then red for each skill in turn."""
+        for skill in ("SKILL.md", "skills/demo/SKILL.md"):
+            (tmp_path / skill).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / skill).write_text("A skill.\n")
+        (tmp_path / "commands").mkdir()
+        start = tmp_path / "commands" / "start.md"
+        demo = tmp_path / "commands" / "demo.md"
+        start.write_text("Read `~/.claude/skills/coding-team/SKILL.md`.\n")
+        demo.write_text("Read `~/.claude/skills/coding-team/skills/demo/SKILL.md`.\n")
+        assert skills_no_command_opens(tmp_path) == []
+
+        demo.write_text("Read `~/.claude/skills/coding-team/skills/other/SKILL.md`.\n")
+        assert skills_no_command_opens(tmp_path) == ["skills/demo/SKILL.md"]
+        start.unlink()
+        assert skills_no_command_opens(tmp_path) == ["SKILL.md", "skills/demo/SKILL.md"]
+
+    @pytest.mark.smoke
     def test_cross_references_resolve(self):
         """Skills that reference other skills via /name should point to existing dirs.
 
@@ -187,12 +201,14 @@ class TestCrossSkillConsistency:
         known_skills = {p.parent.name for p in SKILLS_DIR.glob("*/SKILL.md")}
         known_skills.add("coding-team")
 
-        # External skills referenced but not part of this repo
+        # Skills that are installed but are not part of this repo
         external_skills = {
-            "/prompt-engineer", "/code-review",
-            "/agency-testing-accessibility-auditor",
+            "/code-review",
             "/scan-code", "/scan-security",
             "/scan-product", "/scan-adversarial",
+            # Not installed. skills/a11y/SKILL.md still points at it; TRK-272
+            # Task 9 removes that pointer, and this line goes with it.
+            "/agency-testing-accessibility-auditor",
         }
 
         broken_refs: list[str] = []

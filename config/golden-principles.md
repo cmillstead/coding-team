@@ -10,8 +10,8 @@ Use real implementations in tests — see `~/.claude/reference/test-files.md` fo
 ## 2. Repository Is Source of Truth
 If it's not in the repo, it doesn't exist for agents. Architecture decisions, naming conventions, domain rules — commit them or lose them. Not Slack. Not Confluence. Not tribal knowledge.
 
-## 3. Negative Rules Are Stronger
-"NEVER do X" triggers avoidance. "Do Y" competes with training data. Pair every positive convention with a negative prohibition. Use NEVER and IMPORTANT markers for critical rules.
+## 3. Say What Is Wanted, and Why
+State the wanted behaviour once, with its reason: a reader who knows why can apply a rule to cases it does not mention. State a real limit once as well, exactly, with its reason and what to do instead. Capitals and repetition do not make a rule clearer. The full writing rules are in `~/.claude/skills/coding-team/skills/prompt-craft/language-rules.md`.
 
 ## 4. Progressive Disclosure
 Root instruction files are maps, not manuals. Keep AGENTS.md under 100 lines. Keep CLAUDE.md under 200 lines. Point to `docs/` for depth. Agents load detail on demand via "Read when:" triggers.

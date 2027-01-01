@@ -1,219 +1,206 @@
-"""RED-state pin tests for the Phase-boundary entry-step fix (Task 1 of 2).
+"""The phase files form one pipeline that runs from the first phase to the last.
 
-`phases/*.md` are instruction files an LLM orchestrator reads at runtime.
-Two defects exist in the current (pre-fix) content:
+Nothing here lists or counts the phase files, so one can be added, split or
+removed without editing this test. The structure it reads:
 
-- Defect A: each phase-exit file ends by asking the user for a magic phrase
-  ("Proceed to Phase N") even though genuine approval already happened
-  earlier in the same file -- a redundant second gate where the
-  orchestrator parks.
-- Defect B: there is no agent-directed step at the boundary at all -- the
-  orchestrator has to infer that it should go read the next phase file.
+- A phase's entry file is the one whose title is `# Phase N: ...`. Every other
+  phase file is a helper that some phase reads.
+- A file hands over to the phase file named in its LAST read instruction
+  ("Read `phases/x.md` ..."). Following hand-overs from the entry of phase N
+  leads, possibly through helpers, to the entry of phase N + 1.
+- From the last phase, no hand-over leads back into a phase.
 
-These tests pin the POST-fix state (an explicit "Final step" marker that
-directs the orchestrator to read and execute the next phase file, with the
-magic-phrase gate removed). They read the real `phases/*.md` files directly
--- no mocks, no tmp_path copies -- and are expected to FAIL until Task 2
-lands the fix.
+Each check is shown red on a small pipeline built in tmp_path.
 """
 
-import itertools
+import importlib.util
 import re
 from pathlib import Path
 
 import pytest
 
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent  # tests/ -> hooks/ -> repo
 
-# name -> (next phase number, file that phase is defined in)
-PHASE_EXIT_OWNERS = {
-    "dialogue.md": (2, "design-team.md"),
-    "design-team.md": (3, "spec-review.md"),
-    "spec-review.md": (4, "planning.md"),
-    "planning-next-steps.md": (5, "execution.md"),
-    "post-execution-review.md": (6, "completion.md"),
+TITLE_RE = re.compile(r"\A# Phase (\d+):")
+ROUTER_SECTION_RE = re.compile(r"^#{2,4} Phase (\d+):", re.MULTILINE)
+HEADING_RE = re.compile(r"^#{1,4} ", re.MULTILINE)
+READ_RE = re.compile(r"\bread `phases/([\w.-]+\.md)`", re.IGNORECASE)
+
+
+def _load_index_checker():
+    """Import check-indexes.py by path (its name is not importable)."""
+    script = REPO_ROOT / "scripts" / "check-indexes.py"
+    spec = importlib.util.spec_from_file_location("check_indexes", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+check_indexes = _load_index_checker()
+
+
+def _phase_texts(root: Path) -> dict[str, str]:
+    return {
+        path.name: path.read_text(encoding="utf-8")
+        for path in sorted((root / "phases").glob("*.md"))
+    }
+
+
+def _entry_files(texts: dict[str, str]) -> dict[int, list[str]]:
+    """Phase number -> the files whose title claims it."""
+    entries: dict[int, list[str]] = {}
+    for name, text in texts.items():
+        title = TITLE_RE.match(text)
+        if title:
+            entries.setdefault(int(title[1]), []).append(name)
+    return entries
+
+
+def numbering_errors(root: Path) -> list[str]:
+    """Phases are numbered 1, 2, 3, ... with exactly one entry file each."""
+    entries = _entry_files(_phase_texts(root))
+    numbers = sorted(entries)
+    errors = [
+        f"phase {number} has more than one entry file: {names}"
+        for number, names in sorted(entries.items())
+        if len(names) > 1
+    ]
+    if len(numbers) < 2 or numbers != list(range(1, len(numbers) + 1)):
+        errors.append(f"expected phases numbered from 1 without a gap, found {numbers}")
+    return errors
+
+
+def _follow_hand_overs(texts: dict[str, str], start: str, entry_names: set[str]) -> str:
+    """Where the hand-overs from `start` end: an entry file, or a reason they stop."""
+    current, seen = start, {start}
+    while True:
+        reads = READ_RE.findall(texts[current])
+        if not reads:
+            return f"nowhere ({current} reads no phase file)"
+        current = reads[-1]
+        if current in entry_names:
+            return current
+        if current not in texts:
+            return f"{current}, which does not exist"
+        if current in seen:
+            return f"a loop at {current}"
+        seen.add(current)
+
+
+def order_errors(root: Path) -> list[str]:
+    """Each phase hands over to the next one, and the last one to none."""
+    texts = _phase_texts(root)
+    entries = {number: names[0] for number, names in sorted(_entry_files(texts).items())}
+    entry_names = set(entries.values())
+    errors = []
+    for number, name in entries.items():
+        end = _follow_hand_overs(texts, name, entry_names)
+        following = entries.get(number + 1)
+        if following is None:
+            if end in entry_names:
+                errors.append(f"{name} is the last phase but hands over to {end}")
+        elif end != following:
+            errors.append(f"phase {number} ({name}) should lead to {following}, leads to {end}")
+    return errors
+
+
+def router_errors(root: Path) -> list[str]:
+    """SKILL.md has one section per phase, in order, that reads its entry file."""
+    router = (root / "SKILL.md").read_text(encoding="utf-8")
+    found = []
+    for heading in ROUTER_SECTION_RE.finditer(router):
+        next_heading = HEADING_RE.search(router, heading.end())
+        section = router[heading.end():next_heading.start() if next_heading else len(router)]
+        found.append((int(heading[1]), READ_RE.findall(section)))
+    expected = sorted(_entry_files(_phase_texts(root)).items())
+    return [] if found == expected else [f"SKILL.md sends phases to {found}, expected {expected}"]
+
+
+class TestThisRepo:
+    def test_every_phase_file_is_reachable(self):
+        assert check_indexes.check_phases_reachable(REPO_ROOT) == []
+
+    def test_phases_are_numbered_without_gaps(self):
+        assert numbering_errors(REPO_ROOT) == []
+
+    def test_each_phase_hands_over_to_the_next(self):
+        assert order_errors(REPO_ROOT) == []
+
+    def test_router_sends_each_phase_to_its_entry_file(self):
+        assert router_errors(REPO_ROOT) == []
+
+
+GOOD_PIPELINE = {
+    "SKILL.md": (
+        "## Phases\n\n"
+        "### Phase 1: Talk\nRead `phases/talk.md`\n\n"
+        "### Phase 2: Build\nTasks follow `phases/rules.md`. Read `phases/build.md`\n\n"
+        "### Phase 3: Ship\nRead `phases/ship.md`\n\n"
+        "## Other\nRead `phases/rules.md`.\n"
+    ),
+    "phases/talk.md": "# Phase 1: Talk\nRead `phases/rules.md`.\n\nRead `phases/build.md` now.\n",
+    "phases/build.md": "# Phase 2: Build\nAt the end, read `phases/build-end.md`.\n",
+    "phases/build-end.md": "# Closing the build\nRead `phases/ship.md` now.\n",
+    "phases/ship.md": "# Phase 3: Ship\nAfter `phases/build.md`. Read `phases/rules.md`.\n",
+    "phases/rules.md": "# Rules\nShared by all phases.\n",
 }
-TERMINAL = "completion.md"
-RETURN_OWNERS = {"doc-drift-scan.md": "execution.md"}
-DELEGATES = {"planning.md": "planning-next-steps.md", "execution.md": "post-execution-review.md"}
-
-# Gates that must be GONE after Task 2 -- file -> substrings that must NOT appear
-REMOVED_GATES = {
-    "execution.md": ("Ready to execute?", "On approval, begin execution"),
-    "session-resume.md": ("Ready to continue?", "Proceed?"),
-}
-
-# Hardcoded on purpose -- NOT computed as a set-difference residual. A
-# residual would make test_no_phase_file_is_an_orphan a tautology that can
-# never fail.
-NON_TRANSITION = (
-    "agent-standards.md", "audit-loop.md", "ci-fix-protocol.md",
-    "design-team-context-retrieval.md", "design-team-lifecycle.md",
-    "memory-nudge.md", "named-rationalizations.md",
-    "plan-format.md", "reference-files.md", "session-resume.md",
-    "task-weight.md", "wiki-generation.md", "completion-reference.md",
-    "planning-reference.md",
-)
-
-_MAGIC_PHRASE = '"Proceed to Phase'
-_TRANSITION_FILES = sorted(
-    set(PHASE_EXIT_OWNERS) | {TERMINAL} | set(RETURN_OWNERS) | set(DELEGATES)
-)
-_STRUCTURAL_LINE = re.compile(r"^(#{1,6} |\d+\. |> )")
-
-
-def _entry_marker(next_phase: int) -> str:
-    return f"**Final step — enter Phase {next_phase}.**"
-
-
-def _read(phases_dir: Path, filename: str) -> str:
-    return (phases_dir / filename).read_text(encoding="utf-8")
-
-
-def _slice_from_marker(text: str, marker: str, filename: str) -> str:
-    """Return text from the marker to EOF. Fails loudly if the marker is absent.
-
-    Used only by tests that require the marker to exist (1b, 4b, 9). Do NOT
-    reuse this for test_nothing_structural_follows_entry_step, which must
-    pass vacuously pre-fix when no marker is present yet.
-    """
-    idx = text.find(marker)
-    assert idx != -1, f"{filename}: entry-step marker not found: {marker!r}"
-    return text[idx:]
 
 
 @pytest.fixture
-def phases_dir(hooks_dir: Path) -> Path:
-    """Resolve phases/ the same way conftest.py resolves hooks/ -- via HOOKS_DIR.parent."""
-    return hooks_dir.parent / "phases"
+def pipeline(tmp_path):
+    """Return a callable that writes GOOD_PIPELINE with the given files changed."""
+    def _write(changes=None):
+        for rel, content in {**GOOD_PIPELINE, **(changes or {})}.items():
+            target = tmp_path / rel
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        return tmp_path
+    return _write
 
 
-class TestExitOwnerEntrySteps:
-    @pytest.mark.parametrize("owner_file", sorted(PHASE_EXIT_OWNERS))
-    def test_exit_owner_has_entry_step(self, phases_dir, owner_file):
-        next_phase, _next_file = PHASE_EXIT_OWNERS[owner_file]
-        text = _read(phases_dir, owner_file)
-        marker = _entry_marker(next_phase)
-        assert marker in text, f"{owner_file}: missing entry-step marker {marker!r}"
+class TestChecksCanFail:
+    def test_good_pipeline_has_no_errors(self, pipeline):
+        root = pipeline()
+        assert check_indexes.check_phases_reachable(root) == []
+        assert numbering_errors(root) == []
+        assert order_errors(root) == []
+        assert router_errors(root) == []
 
-    @pytest.mark.parametrize("owner_file", sorted(PHASE_EXIT_OWNERS))
-    def test_entry_step_directs_action_at_the_correct_file(self, phases_dir, owner_file):
-        next_phase, next_file = PHASE_EXIT_OWNERS[owner_file]
-        text = _read(phases_dir, owner_file)
-        tail = _slice_from_marker(text, _entry_marker(next_phase), owner_file)
-        directive = f"Read `phases/{next_file}` now and execute its first step"
-        assert directive in tail, (
-            f"{owner_file}: entry step does not direct action at {next_file!r} "
-            f"via the single contiguous substring {directive!r}"
-        )
+    def test_orphan(self, pipeline):
+        root = pipeline({"phases/orphan.md": "# Lost\n"})
+        assert len(check_indexes.check_phases_reachable(root)) == 1
 
-    @pytest.mark.parametrize("owner_file", sorted(PHASE_EXIT_OWNERS))
-    def test_nothing_structural_follows_entry_step(self, phases_dir, owner_file):
-        next_phase, _next_file = PHASE_EXIT_OWNERS[owner_file]
-        text = _read(phases_dir, owner_file)
-        idx = text.find(_entry_marker(next_phase))
-        if idx == -1:
-            # Pre-fix state: no marker yet, so vacuously nothing follows it.
-            return
-        tail_lines = text[idx:].splitlines()[1:]
-        for line in tail_lines:
-            assert not _STRUCTURAL_LINE.match(line), (
-                f"{owner_file}: structural line follows entry-step marker: {line!r}"
-            )
+    @pytest.mark.parametrize("title", ["# Phase 4: Ship", "# Phase 2: Ship"])
+    def test_numbering(self, pipeline, title):
+        root = pipeline({"phases/ship.md": f"{title}\n"})
+        assert numbering_errors(root)
 
+    def test_last_phase_without_a_number(self, pipeline):
+        """The numbers that are left have no gap, so the router check has to see it."""
+        root = pipeline({"phases/ship.md": "# Ship\n"})
+        assert router_errors(root)
 
-class TestTerminalPhase:
-    def test_terminal_phase_is_marked_terminal(self, phases_dir):
-        text = _read(phases_dir, TERMINAL)
-        assert "**Final step — this is the terminal phase.**" in text
-        assert "— enter Phase" not in text
+    @pytest.mark.parametrize("changed_file, ending, leads_to", [
+        ("phases/talk.md", "Read `phases/ship.md` now.", "leads to ship.md"),
+        ("phases/talk.md", "Done.", "leads to nowhere"),
+        ("phases/build-end.md", "Wait for the user.", "leads to nowhere"),
+        ("phases/build-end.md", "Read `phases/gone.md` now.", "gone.md, which does not exist"),
+        ("phases/build-end.md", "Read `phases/build.md` now.", "leads to build.md"),
+        ("phases/build-end.md", "Read `phases/build-end.md` now.", "leads to a loop"),
+        ("phases/ship.md", "Read `phases/talk.md` now.", "hands over to talk.md"),
+    ])
+    def test_wrong_hand_over(self, pipeline, changed_file, ending, leads_to):
+        title = GOOD_PIPELINE[changed_file].splitlines()[0]
+        root = pipeline({changed_file: f"{title}\n{ending}\n"})
+        errors = order_errors(root)
+        assert len(errors) == 1, errors
+        assert leads_to in errors[0]
 
-
-class TestReturnOwner:
-    def test_return_owner_does_not_jump_to_phase_six(self, phases_dir):
-        filename = next(iter(RETURN_OWNERS))
-        text = _read(phases_dir, filename)
-        assert "proceed to phase" not in text.lower()
-
-    def test_return_owner_resumes_its_caller_without_restarting_it(self, phases_dir):
-        filename, caller = next(iter(RETURN_OWNERS.items()))
-        text = _read(phases_dir, filename)
-        marker = f"**Final step — return to `{caller}`.**"
-        assert marker in text, f"{filename}: missing return marker {marker!r}"
-        assert "continue from the point that invoked this scan" in text
-        assert "execute its first step" not in text
-
-
-class TestNoMagicPhrase:
-    @pytest.mark.parametrize("filename", _TRANSITION_FILES)
-    def test_no_transition_file_requests_a_magic_phrase(self, phases_dir, filename):
-        text = _read(phases_dir, filename)
-        assert _MAGIC_PHRASE not in text, f"{filename}: still requests the magic phrase"
-
-
-class TestDelegates:
-    @pytest.mark.parametrize("delegator, exit_owner", sorted(DELEGATES.items()))
-    def test_delegating_phase_points_at_its_exit_owner(self, phases_dir, delegator, exit_owner):
-        text = _read(phases_dir, delegator)
-        assert exit_owner in text, f"{delegator}: does not name its exit owner {exit_owner!r}"
-
-
-class TestOrphanFiles:
-    def test_no_phase_file_is_an_orphan(self, phases_dir):
-        all_files = sorted(p.name for p in phases_dir.glob("*.md"))
-        assert len(all_files) == 23, f"expected 23 phase files, found {len(all_files)}: {all_files}"
-
-        categories = {
-            "PHASE_EXIT_OWNERS": set(PHASE_EXIT_OWNERS),
-            "TERMINAL": {TERMINAL},
-            "RETURN_OWNERS": set(RETURN_OWNERS),
-            "DELEGATES": set(DELEGATES),
-            "NON_TRANSITION": set(NON_TRANSITION),
-        }
-
-        # REMOVED_GATES is deliberately excluded -- it is independent and may
-        # overlap any category (execution.md is a delegate AND in
-        # REMOVED_GATES; session-resume.md is NON_TRANSITION AND in
-        # REMOVED_GATES -- both intentional).
-        for (name_a, set_a), (name_b, set_b) in itertools.combinations(categories.items(), 2):
-            overlap = set_a & set_b
-            assert not overlap, f"{name_a} and {name_b} overlap: {overlap}"
-
-        union = set().union(*categories.values())
-        assert union == set(all_files), (
-            f"orphaned or missing phase files: {set(all_files) ^ union}"
-        )
-
-
-class TestRemovedGates:
-    @pytest.mark.parametrize("filename, gates", sorted(REMOVED_GATES.items()))
-    def test_removed_gates_are_gone(self, phases_dir, filename, gates):
-        text = _read(phases_dir, filename)
-        for gate in gates:
-            assert gate not in text, f"{filename}: removed gate still present: {gate!r}"
-
-
-class TestRoutingGuardsSurvive:
-    def test_routing_guards_survive(self, phases_dir):
-        dialogue_next, _ = PHASE_EXIT_OWNERS["dialogue.md"]
-        dialogue_tail = _slice_from_marker(
-            _read(phases_dir, "dialogue.md"), _entry_marker(dialogue_next), "dialogue.md"
-        )
-
-        design_next, _ = PHASE_EXIT_OWNERS["design-team.md"]
-        design_tail = _slice_from_marker(
-            _read(phases_dir, "design-team.md"), _entry_marker(design_next), "design-team.md"
-        )
-
-        spec_next, _ = PHASE_EXIT_OWNERS["spec-review.md"]
-        spec_tail = _slice_from_marker(
-            _read(phases_dir, "spec-review.md"), _entry_marker(spec_next), "spec-review.md"
-        )
-
-        assert "that routing wins" in dialogue_tail, "dialogue.md: missing routing guard"
-        assert "that routing wins" in design_tail, "design-team.md: missing routing guard"
-        assert "only on the approval branch" in dialogue_tail, (
-            "dialogue.md: missing approval-branch guard"
-        )
-        assert "stay in this phase" in design_tail, "design-team.md: missing stay-in-phase guard"
-        assert "stay in this phase" in spec_tail, "spec-review.md: missing stay-in-phase guard"
-        assert "proposal" not in spec_tail, "spec-review.md: 'proposal' leaked into entry-step tail"
+    @pytest.mark.parametrize("old, new", [
+        ("Read `phases/build.md`", "Read `phases/ship.md`"),
+        ("### Phase 2: Build", "### Build"),
+        ("### Phase 2: Build", "### Phase 3: Build"),
+    ])
+    def test_wrong_router(self, pipeline, old, new):
+        root = pipeline({"SKILL.md": GOOD_PIPELINE["SKILL.md"].replace(old, new)})
+        assert router_errors(root)

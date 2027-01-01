@@ -1,93 +1,83 @@
-# Prompt Language Rules
+# Writing Rules for Instruction Files
 
-> Loaded from `skills/prompt-craft/SKILL.md` Step 4. Return to SKILL.md after reading.
+> Loaded from `skills/prompt-craft/SKILL.md`, by Create step 4, Diagnose and Audit. Return there after reading.
 
-These patterns control CC behavior more than content does:
+This is the only home of the writing rules. They are also what `PROMPT_CRAFT_ADVISORY` on a task means. Where another file words one of them differently, this file is right.
 
-**Framing determines defaults.** Whatever comes first in a conditional is what CC will do. Put the desired path first, the fallback second.
+In short: say what is wanted and why, once. State a real limit once, exactly, with its reason.
 
-```markdown
-# BAD — CC will default to the simple path
-If the task is complex, use agent teams.
-Otherwise, use subagents.
+## 1. Put the wanted behaviour first
 
-# GOOD — CC will default to agent teams
-Use agent teams for multi-agent coordination.
-Fall back to subagents only if AGENT_TEAMS_AVAILABLE = false.
-```
-
-**Name the tools explicitly.** CC uses whatever tool name appears in the instructions. If you write "dispatch agents" CC picks whichever tool it's most familiar with. If you name the exact tool, CC uses that tool. Name a tool that actually exists in the session — a check for a non-existent tool (e.g. a literal `Teammate` tool, which does not exist; teams surface via `TeamCreate` / `Agent({ team_name })` / `TaskCreate` / `SendMessage`) silently fails and forces the fallback path.
+In a conditional, name the normal path first and the exception second. The first path reads as the default.
 
 ```markdown
-# BAD — ambiguous
-Dispatch workers to analyze the problem.
+# The exception reads as the default
+If the change is Trivial, skip the QA review. Otherwise, run it.
 
-# GOOD — explicit, real tool names
-Spawn a team via TeamCreate({ team_name }).
-Add teammates via Agent({ team_name, prompt }).
-Create tasks via TaskCreate({ subject, description }).
+# The wanted path reads as the default
+Run the QA review on the whole diff. Skip it only at tier Trivial (`phases/task-weight.md`).
 ```
 
-**Prohibitions must be explicit.** CC doesn't infer what it shouldn't do. If you don't say "never write code directly in Phase 5" it will write code directly in Phase 5.
+## 2. Name tools exactly
+
+Write the tool's own name and the parameters that matter. "Dispatch a worker" leaves the choice of tool to the reader.
 
 ```markdown
-# BAD — implies but doesn't prohibit
-The main agent orchestrates and dispatches implementers.
+# Leaves the tool open
+Get someone to review the diff.
 
-# GOOD — explicit prohibition
-The main agent orchestrates. It NEVER uses Edit, Write, or runs tests directly.
-If you catch yourself writing code — STOP. Spawn an agent instead.
+# Names it
+Send the diff to a reviewer with the Agent tool: Agent({ subagent_type: "Coding Team Spec Reviewer", prompt }).
 ```
 
-**Identity over prohibition.** Telling the agent *who it is* changes *what it wants to do*. "You are the engineering manager" produces better delegation than "NEVER write code directly." Prohibitions create an adversarial frame the agent optimizes around; identity creates intrinsic behavior. Use identity for foundational boundaries (who does what), prohibitions for specific operational rules.
+Check that the tool exists in a session before you name it. An instruction that depends on a tool that does not exist cannot be followed, and nothing reports the failure. `Agent`, `SendMessage`, `Bash`, `Read`, `Edit` and `Write` exist.
+
+## 3. State a real limit once, exactly, with its reason
+
+A real limit is something that must not happen: lost work, a skipped gate, a leaked secret. Say exactly what it covers, why, and what to do instead. For everything else, say what to do and leave the prohibition out.
 
 ```markdown
-# BAD — prohibition (agent treats as constraint to optimize around)
-You MUST NOT write code during Phase 5. NEVER use Edit or Write.
+# Loud, and still unclear about what is allowed
+NEVER retry a failed tool! You MUST NOT keep retrying. This is CRITICAL.
 
-# GOOD — identity (agent treats as self-description)
-You are the orchestrator. Your job is coordination, not implementation.
-Your team writes code. You dispatch them via Agent tool.
+# Exact, with the reason and the alternative
+Retry a failed codesight call once. If it fails again, use Grep and Read for the rest of the session: a server that is down stays down, and endless retries have crashed sessions.
 ```
 
-**Name the rationalization.** When CC bypasses a rule, it constructs a reason: "this is too simple," "already handled," "just test expectations," "only warnings." Name the specific bypass phrase and turn it into a compliance trigger. This intercepts the reasoning chain, not just the action.
+Capitals, "MUST" and "CRITICAL" do not make a limit clearer. Keep the limit when you drop the shouting. One that appears in several places gets one home, and the other places point to it.
+
+## 4. Give the number that was decided
+
+Where a threshold was decided, write it: "at most 2 rounds", "20 lines or fewer". Where none was, describe the condition in words. An invented number looks like a decision somebody made.
+
+## 5. One plain line on the role
+
+Say what the agent does and where its work ends. One or two sentences are enough. A list of roles it does not have adds length, not clarity.
 
 ```markdown
-# BAD — prohibition that CC will find exceptions to
-Always use /coding-team for code changes. No exceptions.
-
-# GOOD — names the bypass and turns it into a trigger
-The thought "this is too simple for /coding-team" is itself the signal
-to use /coding-team. If you're constructing a reason why an edit
-"doesn't count," that reasoning is the bypass.
+You review one finished task. You report what you find; someone else decides what is fixed and fixes it.
 ```
 
-**Quantify thresholds.** "Large tasks" is ambiguous. "Tasks touching 8+ files" is mechanical.
+## 6. Give the reason for the rule
 
-**Tables beat prose for routing.** CC scans tables faster than paragraphs. Use tables for any decision with discrete inputs and outputs. When the agent doesn't know what to do (CI failures, error classification, model selection), a classification table with signal keywords and actions is often the right first answer.
-
-**Replacement behaviors must accompany prohibitions.** Every "NEVER do X" must include "Instead, do Y." A prohibition without a replacement behavior creates either paralysis (agent doesn't know what to do) or agent-invented workarounds (which may be worse than the original behavior).
+A reader who knows why a rule exists can apply it to a case the rule does not mention. Do not list imagined excuses and argue with them: give the reason, and if there are real exceptions, name them exactly.
 
 ```markdown
-# BAD — prohibition with no alternative
-NEVER suggest fixing only a subset of findings.
+# Argues with an excuse
+Known rationalization: "this edit is too small for /coding-team". That thought is the signal to use it.
 
-# GOOD — prohibition with explicit replacement
-NEVER suggest fixing only a subset of findings. Instead, present all
-findings in priority-ordered batches: Batch 1 (P1s), Batch 2 (P2s),
-Batch 3 (P3s).
+# Gives the reason
+Use /coding-team for a one-line change to an instruction file too: one line there changes how every agent behaves.
 ```
 
-**Position determines survival under pressure.** Critical instructions placed near the top of a file survive context pressure. Instructions past line 200 are the first to degrade. The MANDATORY block in ct-implementer.md works because it's at the top — the Enumerated Item Completion section at line 201 is at risk.
+## 7. Use a table for routing
 
-Guideline: Front-load the 3-5 most critical rules in any agent prompt. If a rule is important enough to name, it's important enough to place in the top 100 lines.
+When a decision has a fixed set of inputs and outcomes, such as a failure type and the action for it, use a table. Each case can then be found without reading the others.
 
-**Standard blocks for standard problems.** Reusable template blocks (Finding Integrity, MCP Resilience, Enumerated Completion) are more reliable than ad-hoc instructions. They're battle-tested across 12 audit cycles and consistent across agents. When a known pattern applies, use the standard block from `patterns-catalog.md` rather than writing a one-off instruction.
+## 8. Put what matters first, and load detail when it is needed
 
-```markdown
-# BAD — ad-hoc instruction for a solved problem
-Make sure to report all findings, even pre-existing ones.
+Put the rules that apply every time at the top. Move what is needed only in rare situations to its own file, and name that file at the step that needs it. Every loaded line costs context, whether or not it is used.
 
-# GOOD — use the battle-tested standard block
-Use the Finding Integrity block verbatim from patterns-catalog.md.
-```
+## 9. Reuse a block that exists
+
+For a problem that several agents share, such as a failed MCP tool or a list that has to be finished, use the block in `skills/prompt-craft/patterns-catalog.md`. Agents that share a problem then follow the same rule.

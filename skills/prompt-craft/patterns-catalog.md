@@ -1,173 +1,148 @@
 # Prompt-Craft Patterns Catalog
 
-Reference of battle-tested patterns for agent prompts. Use when writing or auditing agent definitions (`agents/*.md`), phase files (`phases/*.md`), and skills (`skills/*/SKILL.md`).
+> Loaded from `skills/prompt-craft/SKILL.md` (Create step 6 and Audit) and from `skills/prompt-craft/language-rules.md` rule 9.
+
+Blocks and checks for problems that several agents share. Use them when writing or auditing agent definitions (`agents/*.md`), phase files (`phases/*.md`) and skills (`skills/*/SKILL.md`). How to word anything else is in `skills/prompt-craft/language-rules.md`.
 
 ---
 
 ## 1. Enumerated Item Completion
 
-**When:** Any agent processes a list of items (findings, files to modify, hooks to migrate, tests to write).
+**When:** An agent works through a list: findings, files to change, tests to write.
 
-**Problem:** Agents process ~50% of enumerated items then report DONE. Named rationalizations: "The pattern is established, remaining items follow the same approach" and "I've done the representative ones."
+**Problem:** Agents have processed about half of a list and then reported DONE.
 
 **Template:**
 ```
-You must process ALL N items listed below. After completion, report:
+Process all N items listed below, each one individually. In your report, give:
 - Items assigned: N
 - Items completed: [count]
-- Items skipped: [count with reason for each]
+- Items skipped: [count, with the reason for each]
 
-The orchestrator will verify your count matches the assignment.
-Known rationalization: "The pattern is established" — every item must be individually processed.
+The orchestrator compares your count with the assignment, because a list that is half done looks the same as a finished one until someone counts.
 ```
 
-**Example:** `agents/ct-implementer.md` lines 201-213.
+**Example:** `agents/ct-implementer.md`, section "Enumerated Item Completion".
 
 ---
 
-## 2. Replacement Behavior Pairing
+## 2. A Limit Comes With an Alternative
 
-**When:** Writing a prohibition (NEVER, DO NOT, MUST NOT).
+**When:** You state something that must not happen.
 
-**Problem:** A prohibition without a replacement behavior causes either paralysis (agent doesn't know what to do instead) or agent-invented workarounds (which may be worse).
+**Problem:** A limit on its own leaves the agent stuck, or has it invent a workaround that may be worse.
 
 **Template:**
 ```
-NEVER [prohibited action]. Instead, [replacement behavior].
+Do not [action], because [reason]. Instead, [what to do].
 ```
 
-**Example:** In `agents/ct-harness-engineer.md`, the completionist identity says "NEVER end with 'Want me to route [subset]?'" and provides the batch action template as the replacement.
+**Example:** `reference/finding-integrity.md`, section "When You Cannot Complete the Review (BLOCKED)": do not guess or return an empty report; report BLOCKED and say what you need.
 
 ---
 
 ## 3. Finding Integrity Block
 
-**When:** Any read-only auditor agent (spec reviewer, simplify auditor, harden auditor, QA reviewer).
+**When:** A read-only agent reviews work.
 
-**Problem:** Auditors dismiss findings with "pre-existing" or "not a regression" — both are rationalizations.
+**Problem:** Reviewers have left out defects because they were there before the change.
 
 **Template:**
 ```
-## Finding Integrity
-
-"Pre-existing" and "not a regression" are NOT valid reasons to skip a finding.
-If the code has a defect — regardless of when it was introduced — report it.
-Known rationalization: "this was already there before the changes" — it's still a finding.
+Read `~/.claude/reference/finding-integrity.md` before you start.
 ```
 
-**Example:** `agents/ct-spec-reviewer.md` lines 155-159.
+That file holds the rule: report every defect, and label whether this task introduced it. Its age does not decide whether it is reported.
+
+**Example:** `agents/ct-spec-reviewer.md`, section "Your brief".
 
 ---
 
 ## 4. MCP Resilience Block
 
-**When:** Any agent with MCP tools (codesight-mcp, engram).
+**When:** An agent has MCP tools (codesight, engram).
 
-**Problem:** Agents retry failed MCP tools indefinitely, crashing sessions.
+**Problem:** Agents have retried failed MCP tools without end and crashed the session.
 
 **Template:**
 ```
-If ANY [mcp-server-name] tool call returns a connection error, timeout, or API error:
-do NOT retry it. Mark the tool unavailable for this session and fall back to
-[fallback tools]. Known rationalization: "maybe it's back up now" — it isn't.
-One retry is the maximum.
+If a [server] call fails with a connection error, a timeout or an API error, retry it once. If it fails again, treat the tool as unavailable for the rest of the session and use [fallback tools] for the same check.
 ```
 
-**Example:** `agents/ct-harness-engineer.md` lines 88-97.
+**Example:** `reference/mcp-resilience.md` for all MCP tools, and `reference/codesight-fallback.md` for codesight.
 
 ---
 
-## 5. Completionist Identity
+## 5. The Whole List Is in Scope
 
-**When:** Any agent that processes a list of findings, scan results, or audit items.
+**When:** An agent is asked to fix or plan a list of findings, scan results or audit items.
 
-**Problem:** Agents suggest fixing only critical items, silently dropping lower-severity work.
+**Problem:** Agents have proposed only the critical items, and the rest were dropped without anyone deciding that.
 
 **Template:**
 ```
-You are a completionist [role]. Your default is ALL findings, ALL severities.
-
-Severity determines execution ORDER (P1 first), not scope (P1 only).
-
-**Named rationalizations:**
-- "Let's start with the P1s" → Plan for all, execute in priority order.
-- "The P3s can wait for the next cycle" → They won't. Fix them now.
-- "Focus on the critical ones first" → Severity = order, not scope.
-
-**Only the user can reduce scope.**
+Your work covers every finding in the list, at every severity. Severity sets the order, P1 first. Give each finding an outcome: fixed, deferred by the user, or false positive with the reason. Only the user can take a finding out of scope, because one that is quietly left out is not looked at again.
 ```
 
-**Example:** `agents/ct-harness-engineer.md` lines 52-65.
+**Example:** `agents/ct-harness-engineer.md`, section "Completionist Identity".
 
 ---
 
 ## 6. Cross-Agent Propagation Checklist
 
-**When:** After writing or modifying any agent prompt.
+**When:** After writing or changing any agent prompt.
 
-**Problem:** A fix in one agent doesn't propagate to siblings that face the same failure class (Case 16).
+**Problem:** A fix in one agent does not reach the others that face the same problem (Case 16).
 
-**Template:**
-After modifying an agent prompt, check:
-1. Does any sibling agent (`agents/*.md`) face the same failure class?
-2. If yes, does that sibling have equivalent protection?
-3. Key patterns to propagate: MCP resilience, finding integrity, enumerated completion, identity-negative.
+**Check:**
+1. Does another agent (`agents/*.md`) face the same problem?
+2. If so, does it have the same protection?
+3. Look at least at these: MCP resilience, finding integrity, enumerated completion, the `tools:` list.
 
-**Example:** Case 16 — fix in ct-implementer.md for "pre-existing" dismissal had to propagate to all auditors.
-
----
-
-## 7. Context Pressure Degradation Tiers
-
-**When:** Deciding how long a file can be, or where to place critical instructions.
-
-**Problem:** Beyond ~200 lines of agent context, MANDATORY labels stop working reliably.
-
-**Tiers:**
-| Lines | Effect | Mitigation |
-|-------|--------|------------|
-| < 100 | Full compliance | None needed |
-| 100-200 | Reliable | Front-load critical rules |
-| 200-300 | Degradation begins | Extract to on-demand files, keep core under 200 |
-| 300-400 | MANDATORY labels unreliable | Required output fields, orchestrator checkpoints |
-| 400+ | Severe degradation | Restructure into smaller files |
-
-**Example:** `agents/ct-implementer.md` at 237 lines — MANDATORY block at top survives, Enumerated Completion at line 201 is at risk.
+**Example:** Case 16: the fix in `agents/ct-implementer.md` for defects dismissed as "pre-existing" had to be made in every reviewer as well.
 
 ---
 
-## 8. Structural Demotion Detection
+## 7. How Long a File May Be
+
+**When:** Deciding whether text belongs in a file or in an on-demand file next to it.
+
+**Limits that are enforced:** `hooks/write-guard.py` blocks a SKILL.md longer than its `SKILL_MD_MAX_LINES`. `hooks/tests/test_agent_smoke.py` fails an agent file longer than its `MAX_LINES`.
+
+**Below those limits:** length is a cost, because every loaded line takes context. Move a section out when only some runs need it, and name the new file at the step that needs it.
+
+**Example:** `agents/reference/implementer-reference.md` holds what `agents/ct-implementer.md` needs only in some tasks.
+
+---
+
+## 8. Keep Required Items Together
 
 **When:** Auditing an agent prompt or skill file.
 
-**Problem:** Items placed in separate "Additional" or "Advisory" sections are treated as optional under context pressure (Case 9).
+**Problem:** Required items in a separate "Additional" or "Advisory" section are treated as optional (Case 9).
 
-**Detection:** Look for:
-- Sections named "Additional", "Optional", "Advisory", "Nice to Have"
-- Items placed after the main protocol, separated by a heading
-- Tool lists split between "Primary" and "Secondary"
+**Look for:**
+- Sections named "Additional", "Optional", "Advisory" or "Nice to Have"
+- Required items placed after the main protocol, under their own heading
+- Tool lists split into "Primary" and "Secondary"
 
-**Fix:** Colocate all mandatory items in the same block. Separation = demotion.
+**Fix:** Put everything that is required in the same block.
 
-**Example:** Case 9 — tools in a separate "Additional Tools" section were never used.
+**Example:** Case 9: tools in a separate "Additional Tools" section were never used.
 
 ---
 
-## 9. Identity-Negative Pattern
+## 9. The Role Line
 
-**When:** Writing the identity preamble for any agent.
+**When:** Writing the opening of an agent prompt.
 
-**Problem:** "You are X" sets the role but doesn't exclude adjacent roles the agent might drift into.
+**Problem:** An agent that does not know where its work ends drifts into the next role: a reviewer starts fixing.
 
 **Template:**
 ```
-You are the [role] on the coding team. You [primary responsibility].
-
-You are NOT a [adjacent role 1]. Do not [what that role does].
-You are NOT a [adjacent role 2]. [What that role handles] is out of scope.
+You are the [role] on the coding team. You [main responsibility]. [Where the work ends, and who takes over there.]
 ```
 
-**Example:** `agents/ct-harness-engineer.md` lines 24-37:
-- "You are the harness engineer..."
-- "You are NOT a prompt-craft auditor..."
-- "You are NOT an implementer..."
+A limit on what the agent can do belongs in its `tools:` list. An agent cannot call a tool that the list leaves out.
+
+**Example:** the opening paragraph of `agents/ct-spec-reviewer.md`.
