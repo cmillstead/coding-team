@@ -18,11 +18,22 @@ SCRIPT = REPO_ROOT / "scripts" / "log-run.py"
 
 OLD_LINE = '{"date":"2026-06-12","project":"old","audit_exit":"cap","findings_total":4}\n'
 SOURCES = ("reviewer", "fix_look", "qa", "codex")
+PHASES = (
+    "dialogue",
+    "design",
+    "spec",
+    "plan",
+    "execute",
+    "audit",
+    "post-exec-review",
+    "complete",
+)
 
 
-def _counts(real_defect=0, hardening_or_older=0, nit=0, false=0):
+def _counts(real_defect=0, real_defect_open=0, hardening_or_older=0, nit=0, false=0):
     return {
         "real_defect": real_defect,
+        "real_defect_open": real_defect_open,
         "hardening_or_older": hardening_or_older,
         "nit": nit,
         "false": false,
@@ -166,13 +177,37 @@ class TestTotals:
 
     @pytest.mark.parametrize("source", SOURCES)
     def test_every_source_counts(self, runner, source):
-        one_source = {source: _counts(real_defect=1, hardening_or_older=2, nit=4, false=8)}
+        counts = _counts(real_defect=1, hardening_or_older=2, nit=4, false=8, real_defect_open=16)
 
-        row = runner.add(_record(findings_by_source=_breakdown(**one_source)))
+        row = runner.add(_record(findings_by_source=_breakdown(**{source: counts})))
 
-        assert row["findings_total"] == 15
+        assert row["findings_total"] == 31
         assert row["findings_fixed"] == 1
+        assert row["findings_deferred"] == 18
+
+    def test_defects_left_open_when_the_user_declined_are_not_fixed(self, runner):
+        record = _record(
+            findings_by_source=_breakdown(codex=_counts(real_defect_open=2)),
+            second_opinion="ran",
+            second_opinion_outcome="declined",
+            rework_iterations=0,
+        )
+
+        row = runner.add(record)
+
+        assert row["findings_total"] == 2
+        assert row["findings_fixed"] == 0
         assert row["findings_deferred"] == 2
+        assert row["audit_exit"] == "open"
+
+    def test_unknown_open_count_leaves_the_fixed_count_known(self, runner):
+        reviewer = _counts(real_defect=2, real_defect_open=None, hardening_or_older=3)
+
+        row = runner.add(_record(findings_by_source=_breakdown(reviewer=reviewer)))
+
+        assert row["findings_total"] is None
+        assert row["findings_fixed"] == 2
+        assert row["findings_deferred"] is None
 
     def test_one_unknown_outcome_makes_only_its_own_totals_unknown(self, runner):
         reviewer = _counts(real_defect=2, hardening_or_older=3, nit=None)
@@ -209,10 +244,24 @@ class TestTotals:
             ({"qa": _counts(nit=1)}, "low-only"),
             ({"qa": _counts(false=1)}, "low-only"),
             ({"qa": _counts(real_defect=1, nit=5)}, "fixed"),
-            # A known defect settles it, whatever the unknown part holds.
-            ({"reviewer": _counts(real_defect=1), "codex": None}, "fixed"),
+            ({"qa": _counts(real_defect_open=1)}, "open"),
+            ({"qa": _counts(real_defect=3, real_defect_open=1)}, "open"),
+            ({"reviewer": _counts(real_defect=3), "qa": _counts(real_defect_open=1)}, "open"),
+            # A known open defect settles it, whatever the unknown part holds.
+            ({"reviewer": _counts(real_defect_open=1), "codex": None}, "open"),
+            ({"reviewer": _counts(real_defect=None, real_defect_open=1)}, "open"),
+            # A known fixed defect settles it once no defect can be open.
+            ({"reviewer": _counts(real_defect=1, nit=None)}, "fixed"),
+            ({"reviewer": _counts(real_defect=1), "qa": _counts(real_defect=None)}, "fixed"),
             ({"reviewer": _counts(hardening_or_older=1, nit=None)}, "low-only"),
+            # The unknown part could hold an open defect.
+            ({"reviewer": _counts(real_defect=1), "codex": None}, None),
+            ({"reviewer": _counts(real_defect=1, real_defect_open=None)}, None),
+            ({"reviewer": _counts(nit=1, real_defect_open=None)}, None),
+            ({"reviewer": _counts(real_defect_open=None)}, None),
             ({"reviewer": _counts(nit=1), "codex": None}, None),
+            # The unknown part could hold a fixed defect or a smaller finding.
+            ({"reviewer": _counts(real_defect=None, nit=1)}, None),
             ({"reviewer": _counts(nit=None)}, None),
         ],
     )
@@ -245,6 +294,7 @@ class TestNullAccepted:
             "agents_dispatched.qa",
             "findings_by_source.reviewer",
             "findings_by_source.reviewer.false",
+            "findings_by_source.reviewer.real_defect_open",
             "rework_iterations",
             "build_minutes",
             "review_loop_minutes",
@@ -323,6 +373,7 @@ class TestRefused:
             ("agents_dispatched", "qa"),
             ("findings_by_source", "codex"),
             ("findings_by_source.reviewer", "false"),
+            ("findings_by_source.reviewer", "real_defect_open"),
         ],
     )
     def test_missing_nested_field(self, runner, parent, key):
@@ -358,6 +409,32 @@ class TestRefused:
 
         for field in ("date", "rework_iterations", "task"):
             assert f"{field}:" in error
+
+
+class TestPhaseNames:
+    """The harness-map dashboard skips a phase name it does not know, without a word."""
+
+    @pytest.mark.parametrize("phase", PHASES)
+    def test_known_name_is_accepted(self, runner, phase):
+        row = runner.add(_record(phases_used=[phase], elapsed_phases={phase: "30m"}))
+
+        assert row["phases_used"] == [phase]
+        assert row["elapsed_phases"] == {phase: "30m"}
+
+    @pytest.mark.parametrize("phase", ["planning", "execution", "review loop", "Plan", ""])
+    def test_unknown_name_in_phases_used_is_refused(self, runner, phase):
+        error = runner.refuse(_record(phases_used=["plan", phase]))
+
+        problem = next(line for line in error.splitlines() if "phases_used:" in line)
+        assert ", ".join(PHASES) in problem
+
+    @pytest.mark.parametrize("phase", ["planning", "execution", "review loop", "Plan", ""])
+    @pytest.mark.parametrize("elapsed", ["30m", None])
+    def test_unknown_name_in_elapsed_phases_is_refused(self, runner, phase, elapsed):
+        error = runner.refuse(_record(elapsed_phases={"plan": "30m", phase: elapsed}))
+
+        problem = next(line for line in error.splitlines() if f"elapsed_phases.{phase}:" in line)
+        assert ", ".join(PHASES) in problem
 
 
 class TestSecondOpinion:

@@ -33,9 +33,24 @@ from pathlib import Path
 DEFAULT_LOG = "~/.claude/harness-metrics.jsonl"
 
 SOURCES = ("reviewer", "fix_look", "qa", "codex")
-# The triage outcomes of phases/audit-loop.md, plus findings that were wrong.
-OUTCOMES = ("real_defect", "hardening_or_older", "nit", "false")
+# The triage outcomes of phases/audit-loop.md, plus findings that were wrong. A
+# real defect counts once: as real_defect if it was fixed, as real_defect_open if not.
+OUTCOMES = ("real_defect", "real_defect_open", "hardening_or_older", "nit", "false")
 NOT_RUN = "not_run"
+
+# The harness-map dashboard reads these names (PHASE_ALIAS in its render_html.py)
+# and skips any other name without a word, so a run with other names would show no
+# phase activity. It does not know "dialogue" either; an older row uses that one.
+PHASES = (
+    "dialogue",
+    "design",
+    "spec",
+    "plan",
+    "execute",
+    "audit",
+    "post-exec-review",
+    "complete",
+)
 
 AGENTS = ("builder", "reviewer", "qa")
 # These agents no longer exist. Older rows count them, so new rows say 0.
@@ -70,7 +85,7 @@ def is_date(value):
 
 
 def is_phase_list(value):
-    return isinstance(value, list) and all(is_text(phase) for phase in value)
+    return isinstance(value, list) and all(phase in PHASES for phase in value)
 
 
 def is_second_opinion(value):
@@ -85,7 +100,7 @@ PLAIN_FIELDS = {
     "date": (is_date, "a date written as YYYY-MM-DD"),
     "project": TEXT,
     "task": TEXT,
-    "phases_used": (is_phase_list, 'an array of phase names, such as ["plan", "execute"]'),
+    "phases_used": (is_phase_list, f"an array of phase names, each one of: {', '.join(PHASES)}"),
     "rework_iterations": COUNT,
     "build_minutes": COUNT,
     "review_loop_minutes": COUNT,
@@ -153,11 +168,17 @@ def check_elapsed(phases):
     name = "elapsed_phases"
     if not isinstance(phases, dict):
         return [wrong(name, phases, ELAPSED_EXPECTED)]
-    return [
+    problems = [
+        f"{name}.{phase}: not a phase name; expected only {', '.join(PHASES)}"
+        for phase in phases
+        if phase not in PHASES
+    ]
+    problems += [
         wrong(f"{name}.{phase}", value, f"text or null ({name} is {ELAPSED_EXPECTED})")
         for phase, value in phases.items()
         if value is not None and not is_text(value)
     ]
+    return problems
 
 
 def check_second_opinion_outcome(opinion, outcome):
@@ -212,7 +233,13 @@ def work_out_totals(breakdown):
     total = add_up(*OUTCOMES)
     fixed = add_up("real_defect")
 
-    if any_known("real_defect"):
+    # One open defect settles it. Without one, an unknown open count could still
+    # turn any other value into "open", so then nothing is certain.
+    if any_known("real_defect_open"):
+        audit_exit = "open"
+    elif add_up("real_defect_open") is None:
+        audit_exit = None
+    elif any_known("real_defect"):
         audit_exit = "fixed"
     elif fixed == 0 and any_known(*OUTCOMES):
         audit_exit = "low-only"
@@ -233,7 +260,7 @@ def work_out_totals(breakdown):
         "audit_exit": audit_exit,
         "findings_total": total,
         "findings_fixed": fixed,
-        "findings_deferred": add_up("hardening_or_older"),
+        "findings_deferred": add_up("real_defect_open", "hardening_or_older"),
     }
 
 

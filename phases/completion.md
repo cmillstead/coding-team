@@ -121,9 +121,9 @@ After the completion summary, add one record of this run to `~/.claude/harness-m
      "phases_used": ["design", "plan", "execute", "audit", "complete"],
      "agents_dispatched": {"builder": 5, "reviewer": 5, "qa": 1},
      "findings_by_source": {
-       "reviewer": {"real_defect": 2, "hardening_or_older": 3, "nit": 4, "false": 1},
-       "fix_look": {"real_defect": 0, "hardening_or_older": 0, "nit": 1, "false": 0},
-       "qa": {"real_defect": 1, "hardening_or_older": 0, "nit": 0, "false": 0},
+       "reviewer": {"real_defect": 2, "real_defect_open": 1, "hardening_or_older": 3, "nit": 4, "false": 1},
+       "fix_look": {"real_defect": 0, "real_defect_open": 0, "hardening_or_older": 0, "nit": 1, "false": 0},
+       "qa": {"real_defect": 1, "real_defect_open": 0, "hardening_or_older": 0, "nit": 0, "false": 0},
        "codex": "not_run"
      },
      "rework_iterations": 2,
@@ -146,10 +146,10 @@ Every field is needed. Fill them from this session. An unknown value is `null`, 
 
 | Field | Where it comes from |
 |---|---|
-| `phases_used` | An array with the names of the phases that ran |
-| `elapsed_phases` | An object keyed by phase, with the time each took as text, or `null` |
+| `phases_used` | An array with the names of the phases that ran, out of `dialogue`, `design`, `spec`, `plan`, `execute`, `audit`, `post-exec-review` and `complete` |
+| `elapsed_phases` | An object keyed by the same phase names, with the time each took as text, or `null` |
 | `agents_dispatched` | `builder`: every time an implementer was sent, to build or to fix. `reviewer`: task reviews plus fix looks. `qa`: QA reviews. The script adds `harden`, `simplify` and `prompt` as 0, because those agents no longer run |
-| `findings_by_source` | The triage decisions of this run, by the table in `phases/audit-loop.md`. `false` counts the findings that turned out to be wrong. `fix_look` covers every fix look, also the one after QA. Count a finding once, under the source that raised it first |
+| `findings_by_source` | The triage decisions of this run, by the table in `phases/audit-loop.md`. `real_defect` counts the real defects that were fixed, and `real_defect_open` those that were not, such as one the user agreed to put off. Each real defect is in one of the two. `false` counts the findings that turned out to be wrong. `fix_look` covers every fix look, also the one after QA. Count a finding once, under the source that raised it first |
 | `rework_iterations` | The number of times an implementer was sent to fix |
 | `build_minutes` | From sending the implementer to its first report, added up over the tasks |
 | `review_loop_minutes` | From that report to the end of the task, added up over the tasks |
@@ -158,15 +158,15 @@ Every field is needed. Fill them from this session. An unknown value is `null`, 
 | `second_opinion` | `ran`, `skipped` or `unavailable` |
 | `second_opinion_outcome` | After `ran`: `completed-with-changes` (fixes applied), `completed-no-changes` (none needed) or `declined` (the user stopped it). After `skipped` or `unavailable`: `n/a`. It is always present, because a missing value reads as "unknown" later |
 
-`phases_used` as a number or `elapsed_phases` as a string shows up as no phase activity on the harness-map dashboard (TRK-016), so the script refuses both.
+`phases_used` as a number, `elapsed_phases` as a string, or a phase name that is not in the table shows up as no phase activity on the harness-map dashboard (TRK-016), so the script refuses all three.
 
 A source in `findings_by_source` has one of three forms:
 
-- **It ran:** the four counts. All zeros means that it raised nothing.
+- **It ran:** the five counts. All zeros means that it raised nothing.
 - **It did not run:** `"not_run"`. It adds nothing to the totals.
 - **Unknown:** `null`, for the whole source or for one count. Each total that needs the unknown part becomes `null`.
 
-Leave out `findings_total`, `findings_fixed`, `findings_deferred`, `audit_rounds` and `audit_exit`. The script works them out from `findings_by_source`, so that they always agree with it, and refuses a record that brings its own.
+Leave out `findings_total`, `findings_fixed`, `findings_deferred`, `audit_rounds` and `audit_exit`. The script works them out from `findings_by_source`, so that they always agree with it, and refuses a record that brings its own. `findings_deferred` is `real_defect_open` plus `hardening_or_older`. `audit_exit` is `open` when a real defect was left open, whatever else was fixed; otherwise it is `fixed`, `low-only` or `clean`, or `null` if an unknown count could change it.
 
 ## Wiki Article Generation
 
