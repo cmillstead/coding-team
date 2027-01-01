@@ -1,6 +1,23 @@
-# Handoff: TRK-272 mid-build, Tasks 1 to 3 done, Task 4 next
+# Handoff: TRK-272 mid-build, Tasks 1 to 6 done, Task 7 next
 
-> **Update after Task 3.** Task 3 is done: `3a21bb4` (build), `fbe3d71` (two fixes), one review and one fix look, full suite green. Where the text below says Task 3 is being built, this note is right. Carry-overs from its review for Tasks 5 to 10 are in the notes on TRK-272 (`track show TRK-272`); hardening items are in TRK-347. TRK-307 (write the metrics row at ship time) belongs with Task 4's script and Task 9's edit of `skills/release/SKILL.md`.
+> **Update after Task 6. Where the text below differs, this note is right.**
+>
+> | Task | Commits | Live run |
+> |---|---|---|
+> | 3 style home, structure tests | `3a21bb4`, fixes `fbe3d71` | none needed |
+> | 4 run record script | `6f78fdf`, fixes `5ab0423` | none needed |
+> | 5 agents | `fa4e0cc`, fixes `d43e463` | passed (`live5/`) |
+> | 6 design and planning phases | `3b8c22a`, fixes `86922d0`, correction `f0b0cdc` | passed (`live6/`) |
+>
+> Each had one review, one fix and one fix look. Full suite at `86922d0`: 3839 passed, 0 failed; `f0b0cdc` changes only wording.
+>
+> **For the final QA brief:** `f0b0cdc` was corrected after a fix look and checked by the orchestrator only.
+>
+> **Carry-overs for Tasks 7 to 10** are in the notes on TRK-272 (`track show TRK-272`). Hardening items: TRK-347, 349, 351, 355, 356; for `~/.claude`: TRK-350. TRK-307 (metrics row at ship time) can call `scripts/log-run.py`; consider it in Task 9 (`skills/release/SKILL.md`).
+>
+> **In every implementer brief:** change existing files only with Edit or Write, never through Bash, because the write guard checks only those tools. **In every live run:** no `track`, no Codex, nothing outside the practice repo.
+>
+> `hooks/tests/test_coding_team_lifecycle.py` was added to the plan's `instruction_files:` during Task 6.
 
 Written 2027-01-01. Replaces `2027-01-01-one-check-pipeline-ready-to-build.md`. `<repo>` = `/Users/cevin/.claude/skills/coding-team`. Verify state claims before acting on them.
 
