@@ -33,12 +33,22 @@ GIT_GLOBAL_FLAGS = frozenset({
 })
 
 # Tokens that end one command in a shell chain and begin the next.
-_SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&"})
+# `;;`, `;&` and `;;&` end a `case` branch; `|&` is a pipe.
+_SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", ";;", ";&", ";;&", "|&"})
 
 # Shell keywords / grouping tokens that open a new simple-command position, so a
 # `git` token immediately after one is a real invocation (`do git push`,
 # `then git commit`, `{ git commit; }`, `( git commit )`, `! git commit`).
-_HEAD_STARTERS = frozenset({"do", "then", "else", "{", "(", "!"})
+# A standalone `)` is here for `case x in x) git commit;; esac`: the scan splits
+# the pattern's `)` off, and the only thing that can follow it as a command
+# word is the branch's first command.
+_HEAD_STARTERS = frozenset({"do", "then", "else", "{", "(", "!", ")"})
+
+# Keywords that are followed by a command whose exit status they test
+# (`if git commit; then`, `while git pull; do`). Unlike _HEAD_STARTERS these
+# are common English words, so one only counts when it is itself at command
+# position: `echo if git push` is an echo (see _follows_condition_keyword).
+_CONDITION_KEYWORDS = frozenset({"if", "while", "until", "elif"})
 
 # Command wrappers that exec their trailing argv as a new command, so the `git`
 # token that follows one (possibly past assignments/options) still runs git
@@ -52,7 +62,22 @@ _HEAD_STARTERS = frozenset({"do", "then", "else", "{", "(", "!"})
 _EXEC_WRAPPERS = frozenset({
     "env", "sudo", "time", "command", "exec", "nohup",
     "nice", "ionice", "stdbuf", "xargs", "timeout", "builtin",
+    # `rtk` proxies the command it is given; `noglob` / `nocorrect` are zsh
+    # precommand modifiers.
+    "rtk", "noglob", "nocorrect",
 })
+
+
+def _follows_condition_keyword(tokens: list[str], index: int) -> bool:
+    """True iff tokens[index] is the command an `if` / `while` / `until` / `elif` tests.
+
+    The keyword must itself stand where a command can start: at the start, or
+    after a separator or another keyword. `echo if git push` has `if` in
+    argument position, so the `git` after it is an argument too.
+    """
+    if index < 1 or tokens[index - 1] not in _CONDITION_KEYWORDS:
+        return False
+    return _git_token_is_head(tokens[index - 2] if index >= 2 else None)
 
 # Leading `NAME=value` environment assignment, e.g. `FOO=1 git commit`.
 _ASSIGN_RE = re.compile(r"^[A-Za-z_]\w*=")
@@ -128,7 +153,10 @@ def _segment_heads(tokens: list[str]) -> list[str | None]:
     current_head: str | None = None
     awaiting_head = True
     for token in tokens:
-        if awaiting_head and not _ASSIGN_RE.match(token):
+        is_keyword = token in _HEAD_STARTERS or token in _CONDITION_KEYWORDS
+        if awaiting_head and not _ASSIGN_RE.match(token) and not is_keyword:
+            # A leading keyword (`if env -i git commit`, `then sudo -u bob git
+            # commit`) is not the command: the word after it is.
             current_head = token
             awaiting_head = False
         heads.append(current_head)
@@ -694,6 +722,11 @@ class _Scanned(NamedTuple):
     parsed: bool  # False: a quote was unbalanced, some tokens are a whitespace split
     normalized: str
     without_heredoc_bodies: str
+    # How many of the tokens belong to the command line itself. The tokens
+    # after them come from commands lifted out of it (substitution bodies,
+    # heredocs fed to a shell), whose place in the order of execution is not
+    # known. 0 (the default, and the fallback scan) claims no order at all.
+    outer_token_count: int = 0
 
 
 @functools.lru_cache(maxsize=8)
@@ -715,6 +748,7 @@ def _scan_command(command: str) -> _Scanned:
         pieces = [outer, *scan.lifted]
         parsed = not scan.unbalanced
         marked: list[str] = []
+        outer_token_count = 0
         for position, piece in enumerate(pieces):
             if position:
                 marked.append(";")
@@ -723,12 +757,15 @@ def _scan_command(command: str) -> _Scanned:
             except ValueError:
                 marked.extend(piece.split())
                 parsed = False
+            if position == 0:
+                outer_token_count = len(marked)
         return _Scanned(
             marked_tokens=tuple(marked),
             tokens=tuple(token.translate(_UNMARK_LIVE) for token in marked),
             parsed=parsed,
             normalized=" ; ".join(pieces).translate(_UNMARK_LIVE),
             without_heredoc_bodies=scan.text_without_heredoc_bodies(),
+            outer_token_count=outer_token_count,
         )
     except Exception:  # noqa: BLE001 — tokeniser fail-safe, see the docstring.
         tokens = tuple(command.split())
@@ -871,7 +908,11 @@ def _parse_invocations(tokens: list[str]) -> list[dict]:
             continue
         prev = tokens[index - 1] if index > 0 else None
         opener = _glued_opener(tokens[index])
-        if not opener and not _git_token_is_head(prev, heads[index]):
+        is_head = (
+            _git_token_is_head(prev, heads[index])
+            or _follows_condition_keyword(tokens, index)
+        )
+        if not opener and not is_head:
             # A git token in argument position (`echo git commit`, `grep git
             # commit f`, `grep -e git commit f`, `ls # git commit`) is NOT an
             # invocation — skip it so the gates never fire on a mere textual
@@ -1112,7 +1153,7 @@ def _find_dir_change_ops(tokens: list[str]) -> list[dict]:
     total = len(tokens)
     for index, token in enumerate(tokens):
         prev = tokens[index - 1] if index > 0 else None
-        if not _git_token_is_head(prev):
+        if not _git_token_is_head(prev) and not _follows_condition_keyword(tokens, index):
             continue
         if token in _DIR_CHANGE_COMMANDS:
             path = None
@@ -1622,8 +1663,11 @@ def _pull_args_are_ff_only(args: list[str]) -> bool:
 
     `--ff-only` must be present and not overridden by a later `--ff` / `--no-ff`,
     and no rebase may be asked for (`-r`, `--rebase`, `--rebase=<mode>`, also
-    abbreviated). A short cluster containing `r` counts as a rebase request:
-    refusing `-Xours` costs less than reading `-vr` wrong.
+    abbreviated). A merge strategy or strategy option (`-s ours`,
+    `--strategy=ours`, `-X theirs`, `--strategy-option=...`, also abbreviated)
+    is refused as well: `-s ours` with `--ff-only` still records a merge.
+    A short cluster containing `r`, `s` or `X` counts as one of those
+    requests: refusing an odd cluster costs less than reading `-vr` wrong.
     """
     ff_only = False
     for arg in args:
@@ -1635,38 +1679,25 @@ def _pull_args_are_ff_only(args: list[str]) -> bool:
         elif len(name) >= 4 and "--rebase".startswith(name):
             if arg not in ("--rebase=false", "--rebase=no"):
                 return False
-        elif arg.startswith("-") and not arg.startswith("--") and "r" in arg:
+        elif name.startswith("--str") and "--strategy-option".startswith(name):
+            return False  # `--strategy` and `--strategy-option`; `--stat` is not one
+        elif arg.startswith("-") and not arg.startswith("--") and any(
+            letter in arg for letter in "rsX"
+        ):
             return False
     return ff_only
 
 
-def pulls_without_ff_only(command: str) -> bool:
-    """True iff some `git pull` in *command* may merge or rebase.
-
-    `git pull --ff-only` only ever moves the branch forward to what the remote
-    already has; every other pull can create a merge commit or rewrite commits.
-
-    Never raises — returns False when there is no readable pull.
-    """
-    return any(
-        not _pull_args_are_ff_only(args)
-        for args in _invocation_args(command, frozenset({"pull"}))
-    )
-
-
 _SWITCH_SUBCOMMANDS = frozenset({"checkout", "switch"})
 
-# `git checkout` / `git switch` options whose NEXT token is the branch they
-# create (or reset) and switch to.
-_BRANCH_CREATE_OPTS = frozenset({
-    "-b", "-B", "-c", "-C", "--orphan", "--create", "--force-create",
-})
+# `git checkout` / `git switch` options that name the branch they create (or
+# reset) and switch to: the long ones as `--orphan <name>` or `--orphan=<name>`,
+# the short ones as `-b <name>` or glued on (`-bname`, also inside a cluster).
+_BRANCH_CREATE_LONG_OPTS = frozenset({"--orphan", "--create", "--force-create"})
+_BRANCH_CREATE_SHORT_OPTS = frozenset("bBcC")
 
 # Other options of theirs that take a separate value token.
 _SWITCH_OPTS_WITH_VALUE = frozenset({"--conflict", "--pathspec-from-file"})
-
-_SWITCH_DETACH_FLAGS = frozenset({"--detach", "-d"})
-_SWITCH_TRACK_FLAGS = frozenset({"-t", "--track"})
 
 
 def _branch_is_protected_or_unreadable(marked_name: str) -> bool:
@@ -1683,35 +1714,57 @@ def _branch_is_protected_or_unreadable(marked_name: str) -> bool:
 def _switch_args_target_protected(args: list[str]) -> bool:
     """True iff one `git checkout` / `git switch` invocation's *args* (live
     `$`/backticks still marked) switch to main/master or to an unreadable target."""
-    if any(arg in _SWITCH_DETACH_FLAGS for arg in args):
-        return False
     if "--" in args:
         if args.index("--") < len(args) - 1:
             return False  # paths follow the `--`: a file restore, not a switch
         args = args[:-1]  # `git checkout main --` is still a switch to main
 
     created: str | None = None
+    detached = False
     tracks_remote_branch = False
     positionals: list[str] = []
     index = 0
+
+    def take_created(attached: str) -> None:
+        """Record the branch a create option names: *attached*, else the next token."""
+        nonlocal created, index
+        named = attached
+        if not named:
+            named = args[index] if index < len(args) else ""
+            index += 1
+        if created is None and named:
+            created = named
+
     while index < len(args):
         arg = args[index]
         index += 1
-        name, has_value, value = arg.partition("=")
-        if arg in _BRANCH_CREATE_OPTS:
-            if created is None and index < len(args):
-                created = args[index]
-            index += 1
-        elif has_value and name in _BRANCH_CREATE_OPTS:
-            if created is None:
-                created = value
+        name, _has_value, value = arg.partition("=")
+        if arg == "-" or not arg.startswith("-"):
+            positionals.append(arg)
+        elif arg == "--detach":
+            detached = True
+        elif arg == "--no-detach":
+            detached = False  # the later flag wins: this is a switch again
+        elif name in _BRANCH_CREATE_LONG_OPTS:
+            take_created(value)
         elif arg in _SWITCH_OPTS_WITH_VALUE:
             index += 1
-        elif arg in _SWITCH_TRACK_FLAGS or name == "--track":
+        elif name == "--track":
             tracks_remote_branch = True
-        elif arg == "-" or not arg.startswith("-"):
-            positionals.append(arg)
+        elif not arg.startswith("--"):
+            # A short cluster (`-qB`, `-Bmain`, `-qd`). `b`/`B`/`c`/`C` take
+            # the branch name: the rest of the cluster, else the next token.
+            for position, letter in enumerate(arg[1:], start=1):
+                if letter in _BRANCH_CREATE_SHORT_OPTS:
+                    take_created(arg[position + 1:])
+                    break
+                if letter == "d":
+                    detached = True
+                elif letter == "t":
+                    tracks_remote_branch = True
 
+    if detached:
+        return False
     if created is not None:
         # `git checkout -b feature2 main`: the target is feature2; main is only
         # where the new branch starts.
@@ -1853,50 +1906,10 @@ def _explicit_push_verdict(args: list[str]) -> tuple[PushVerdict, bool]:
     Returns ``(verdict, names_a_refspec)``; with no refspec the destination
     comes from the repository's configuration, which the caller looks up.
     """
-    verdict = _PUSH_ALLOWED
-    delete_mode = False
-    positionals: list[str] = []
-    only_positionals = False
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        index += 1
-        if only_positionals or arg == "-" or not arg.startswith("-"):
-            positionals.append(arg)
-            continue
-        if arg == "--":
-            only_positionals = True
-            continue
-        shown = arg.translate(_UNMARK_LIVE)
-        if _has_live_expansion(arg):
-            verdict = _worse_push_verdict(verdict, PushVerdict("block_unreadable", shown))
-            continue
-        if not arg.startswith("--"):
-            # A short cluster: `-d` deletes; `-o` takes a value, attached
-            # (`-oci.skip`) or, when it ends the cluster, the next token.
-            for position, letter in enumerate(arg[1:], start=1):
-                if letter == "d":
-                    delete_mode = True
-                elif letter == "o":
-                    if position == len(arg) - 1:
-                        index += 1
-                    break
-            continue
-        name, has_value, _value = arg.partition("=")
-        option = _canonical_push_option(name)
-        if option is None or option == "--repo":
-            verdict = _worse_push_verdict(verdict, PushVerdict("block_unreadable", shown))
-            if option == "--repo" and not has_value:
-                index += 1
-        elif has_value:
-            if option not in _PUSH_OPTS_WITH_ATTACHED_VALUE:
-                verdict = _worse_push_verdict(verdict, PushVerdict("block_unreadable", shown))
-        elif option in _PUSH_EVERY_BRANCH_OPTS:
-            verdict = _worse_push_verdict(verdict, PushVerdict("block_protected", shown))
-        elif option == "--delete":
-            delete_mode = True
-        elif option in _PUSH_OPTS_WITH_SEPARATE_VALUE:
-            index += 1
+    parsed = _parse_push_args(args)
+    verdict = parsed.option_verdict
+    delete_mode = parsed.delete_mode
+    positionals = parsed.positionals
 
     if positionals and _word_is_unreadable(positionals[0]):
         shown_remote = positionals[0].translate(_UNMARK_LIVE) or "(empty remote)"
@@ -1911,9 +1924,13 @@ def _explicit_push_verdict(args: list[str]) -> tuple[PushVerdict, bool]:
     return verdict, bool(refspecs)
 
 
-def _remote_branch_of(tracking_name: str) -> str:
-    """`origin/main` (or `refs/remotes/origin/main`) gives `main`."""
-    return tracking_name.removeprefix("refs/remotes/").partition("/")[2]
+_PROTECTED_HEAD_REFS = frozenset(f"refs/heads/{branch}" for branch in _PROTECTED_BRANCHES)
+
+# For the current branch: the remote a push goes to, the remote its upstream
+# lives on (`.` for a local branch), and the upstream's ref ON that remote.
+_BRANCH_REMOTES_FORMAT = (
+    "--format=%(push:remotename)%09%(upstream:remotename)%09%(upstream:remoteref)"
+)
 
 
 def _implicit_push_verdict(cwd: str | None, timeout: float) -> PushVerdict:
@@ -1923,12 +1940,17 @@ def _implicit_push_verdict(cwd: str | None, timeout: float) -> PushVerdict:
       1. `push.default` is `matching`, or
       2. any `remote.<name>.push` refspec is configured: unreadable (either can
          push main alongside the current branch);
-      3. `@{push}` resolves: protected iff its branch is main/master;
-      4. otherwise `@{upstream}`: the same test (a branch tracking origin/main
+      3. `@{push}` resolves: protected iff the ref it writes is main/master;
+      4. otherwise the upstream: the same test (a branch tracking origin/main
          pushes there as soon as `push.default` is `upstream`);
       5. a timeout or an OS error in any step: unreadable.
     No upstream at all is allowed: git refuses that push, or pushes the
-    current branch to its own name.
+    current branch to its own name. So is a detached HEAD.
+
+    The destination is compared as a full ref (`refs/heads/main`), never as a
+    short name: `origin/main` is also a legal name for a LOCAL branch, and an
+    upstream can be a local branch (`branch.<name>.remote = .`), where the
+    push writes this repository's own main.
     """
     base = ["git", "-C", cwd] if cwd else ["git"]
 
@@ -1936,19 +1958,47 @@ def _implicit_push_verdict(cwd: str | None, timeout: float) -> PushVerdict:
         return subprocess.run([*base, *args], capture_output=True, text=True, timeout=timeout)
 
     try:
-        if ask("config", "--get", "push.default").stdout.strip().lower() == "matching":
+        push_default = ask("config", "--get", "push.default").stdout.strip().lower()
+        if push_default == "matching":
             return PushVerdict("block_unreadable", "push.default=matching")
         remote_push_keys = ask("config", "--get-regexp", r"^remote\..*\.push$").stdout.split()
         if remote_push_keys:
             return PushVerdict("block_unreadable", remote_push_keys[0])
-        for reference in ("@{push}", "@{upstream}"):
-            answer = ask("rev-parse", "--abbrev-ref", "--symbolic-full-name", reference)
-            if answer.returncode != 0:
-                continue
-            tracking_name = answer.stdout.strip()
-            if _remote_branch_of(tracking_name) in _PROTECTED_BRANCHES:
-                return PushVerdict("block_protected", tracking_name)
+        if push_default == "current":
+            # The branch goes to its own name, whatever it tracks. That is main
+            # only when the current branch is main, which the branch gate blocks.
             return _PUSH_ALLOWED
+        head = ask("symbolic-ref", "-q", "HEAD")
+        current_ref = head.stdout.strip()
+        if head.returncode != 0 or not current_ref:
+            return _PUSH_ALLOWED  # a detached HEAD, or no repository: git refuses the push
+        described = ask("for-each-ref", _BRANCH_REMOTES_FORMAT, current_ref)
+        if described.returncode != 0:
+            return PushVerdict("block_unreadable", "git could not read the branch's upstream")
+        fields = described.stdout.rstrip("\n").split("\t")
+        if len(fields) != 3:
+            if not described.stdout.strip():
+                return _PUSH_ALLOWED  # a branch with no commit yet: nothing to push
+            return PushVerdict("block_unreadable", "git could not read the branch's upstream")
+        push_remote, upstream_remote, upstream_ref = fields
+
+        pushed = ask("rev-parse", "--symbolic-full-name", "@{push}")
+        push_ref = pushed.stdout.strip()
+        if pushed.returncode == 0 and push_ref:
+            if push_ref.startswith("refs/heads/"):
+                # The push goes to this repository itself (the remote is `.`).
+                remote, destination = ".", push_ref
+            else:
+                tracking_prefix = f"refs/remotes/{push_remote}/"
+                if not push_remote or not push_ref.startswith(tracking_prefix):
+                    return PushVerdict("block_unreadable", push_ref)
+                remote = push_remote
+                destination = "refs/heads/" + push_ref.removeprefix(tracking_prefix)
+        else:
+            remote, destination = upstream_remote, upstream_ref
+        if destination in _PROTECTED_HEAD_REFS:
+            branch = destination.removeprefix("refs/heads/")
+            return PushVerdict("block_protected", f"{remote}/{branch}")
         return _PUSH_ALLOWED
     except subprocess.TimeoutExpired:
         return PushVerdict("block_unreadable", "git did not answer in time")
@@ -1992,13 +2042,232 @@ def classify_push(command: str, cwd: str | None, *, timeout: float = 3.0) -> Pus
         verdict = _PUSH_ALLOWED
         destination_from_config = False
         for record in pushes:
-            args = [arg for arg in record["args"] if arg not in _CLOSING_GROUP_TOKENS]
-            explicit, names_a_refspec = _explicit_push_verdict(args)
+            explicit, names_a_refspec = _explicit_push_verdict(_record_args(record))
             verdict = _worse_push_verdict(verdict, explicit)
-            destination_from_config = destination_from_config or not names_a_refspec
+            if names_a_refspec:
+                continue
+            destination_from_config = True
+            config_source = _push_config_from_same_command(
+                record, records, scanned.outer_token_count
+            )
+            if config_source:
+                verdict = _worse_push_verdict(
+                    verdict, PushVerdict("block_unreadable", config_source)
+                )
         if destination_from_config and verdict.action != "block_protected":
             lookup_dir = cwd if isinstance(cwd, str) and cwd else None
             verdict = _worse_push_verdict(verdict, _implicit_push_verdict(lookup_dir, timeout))
         return verdict
     except Exception:  # noqa: BLE001 — fail-safe toward block: the caller only asks about a command that has a push, and an unjudged push must not pass.
         return PushVerdict("block_unreadable", "the push could not be parsed")
+
+
+# Global options that hand git a config value for one invocation only.
+_CONFIG_GLOBAL_OPTS = frozenset({"-c", "--config-env"})
+
+# Subcommands that can rewrite where a push with no refspec goes.
+_PUSH_CONFIG_SUBCOMMANDS = frozenset({"config", "remote"})
+
+
+def _branch_args_change_upstream(args: list[str]) -> bool:
+    """True iff one `git branch` invocation sets or unsets an upstream
+    (`-u`, `--set-upstream-to`, `--unset-upstream`, also abbreviated)."""
+    for arg in args:
+        name = arg.partition("=")[0]
+        if arg.startswith("--"):
+            if len(name) >= 4 and (
+                "--set-upstream-to".startswith(name) or "--unset-upstream".startswith(name)
+            ):
+                return True
+        elif arg.startswith("-") and "u" in arg:
+            return True
+    return False
+
+
+def _push_config_from_same_command(
+    push_record: dict, records: list[dict], ordered_tokens: int
+) -> str:
+    """Say what in the command itself changes where *push_record* pushes, or "".
+
+    A push with no refspec goes where the configuration says. The guard reads
+    that configuration BEFORE the command runs, so its reading is worthless
+    when the push carries its own (`git -c push.default=matching push`) or a
+    `git config`, `git remote` or `git branch -u` runs ahead of it in the same
+    command. *ordered_tokens* is _Scanned.outer_token_count: an invocation at
+    or beyond it has no known place in the order and counts as running first.
+    """
+    for option, value in push_record["globals"]:
+        if option in _CONFIG_GLOBAL_OPTS:
+            return f"{option} {(value or '').translate(_UNMARK_LIVE)}"
+    push_position = push_record["head_index"]
+    for record in records:
+        subcommand = record["subcommand"]
+        if subcommand not in _PUSH_CONFIG_SUBCOMMANDS and not (
+            subcommand == "branch" and _branch_args_change_upstream(_record_args(record))
+        ):
+            continue
+        position = record["head_index"]
+        order_known = position < ordered_tokens and push_position < ordered_tokens
+        if not order_known or position < push_position:
+            return f"`git {subcommand}` earlier in the same command"
+    return ""
+
+
+class _PushArgs(NamedTuple):
+    """One `git push` invocation's args as the push grammar reads them."""
+
+    option_verdict: PushVerdict  # the worst verdict its options alone give
+    delete_mode: bool  # `-d` / `--delete` is in force (a later `--no-delete` cancels it)
+    positionals: tuple[str, ...]  # the remote, then the refspecs; live `$`/backticks marked
+
+
+def _parse_push_args(args: list[str]) -> _PushArgs:
+    """Walk the tokens after `push` once. Every push rule reads this result,
+    so an option's value is never mistaken for a flag or a refspec by one rule
+    and not by another (`-o -d`: the `-d` is the push option's value).
+    """
+    verdict = _PUSH_ALLOWED
+    delete_mode = False
+    positionals: list[str] = []
+    only_positionals = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if only_positionals or arg == "-" or not arg.startswith("-"):
+            positionals.append(arg)
+            continue
+        if arg == "--":
+            only_positionals = True
+            continue
+        unreadable = PushVerdict("block_unreadable", arg.translate(_UNMARK_LIVE))
+        if _has_live_expansion(arg):
+            verdict = _worse_push_verdict(verdict, unreadable)
+            continue
+        if not arg.startswith("--"):
+            # A short cluster: `-d` deletes; `-o` takes a value, attached
+            # (`-oci.skip`) or, when it ends the cluster, the next token.
+            for position, letter in enumerate(arg[1:], start=1):
+                if letter == "d":
+                    delete_mode = True
+                elif letter == "o":
+                    if position == len(arg) - 1:
+                        index += 1
+                    break
+            continue
+        name, has_value, _value = arg.partition("=")
+        negated = name.startswith("--no-")
+        option = _canonical_push_option("--" + name.removeprefix("--no-") if negated else name)
+        if negated:
+            if option is None or has_value:
+                verdict = _worse_push_verdict(verdict, unreadable)
+            elif option == "--delete":
+                delete_mode = False  # the later flag wins
+        elif option is None or option == "--repo":
+            verdict = _worse_push_verdict(verdict, unreadable)
+            if option == "--repo" and not has_value:
+                index += 1
+        elif has_value:
+            if option not in _PUSH_OPTS_WITH_ATTACHED_VALUE:
+                verdict = _worse_push_verdict(verdict, unreadable)
+        elif option in _PUSH_EVERY_BRANCH_OPTS:
+            verdict = _worse_push_verdict(
+                verdict, PushVerdict("block_protected", arg.translate(_UNMARK_LIVE))
+            )
+        elif option == "--delete":
+            delete_mode = True
+        elif option in _PUSH_OPTS_WITH_SEPARATE_VALUE:
+            index += 1
+    return _PushArgs(verdict, delete_mode, tuple(positionals))
+
+
+def _record_args(record: dict) -> list[str]:
+    """One invocation's args without the closing groupers the scan split off."""
+    return [arg for arg in record["args"] if arg not in _CLOSING_GROUP_TOKENS]
+
+
+def _push_args_delete_only(args: list[str]) -> bool:
+    """True iff one push invocation names refspecs and every one is a deletion:
+    delete mode is in force, or each refspec is `:<ref>`."""
+    parsed = _parse_push_args(args)
+    refspecs = parsed.positionals[1:]
+    if not refspecs:
+        return False
+    return parsed.delete_mode or all(refspec.startswith(":") for refspec in refspecs)
+
+
+def is_delete_only_push(command: str) -> bool:
+    """True iff *command* has a push and EVERY push in it only deletes remote refs.
+
+    Read with the same grammar as classify_push, so `git push origin HEAD -o
+    -d` (the `-d` is a push option's value) and `--delete --no-delete` are not
+    deletions. This only says the push sends no commits; whether the deletion
+    is allowed is classify_push's question (`:main` is refused there).
+
+    Never raises — returns False when there is no readable push.
+    """
+    records, _parsed = _marked_records(command)
+    pushes = [record for record in records if record["subcommand"] == "push"]
+    return bool(pushes) and all(_push_args_delete_only(_record_args(record)) for record in pushes)
+
+
+def _record_is_branch_gated(record: dict) -> bool:
+    """True iff one git invocation is an operation the branch gate must judge.
+
+    A commit, merge or rebase; a pull that is not a plain `--ff-only`; a push
+    that is not delete-only. `git pull --ff-only` only moves a branch forward
+    to what the remote already has, and a delete-only push writes no commit.
+    """
+    subcommand = record["subcommand"]
+    if subcommand == "pull":
+        return not _pull_args_are_ff_only(_record_args(record))
+    if subcommand == "push":
+        return not _push_args_delete_only(_record_args(record))
+    return subcommand in BRANCH_GATED_SUBCOMMANDS
+
+
+def branch_gated_operations(command: str) -> set[str]:
+    """The subcommands in *command* that the branch gate must judge (see
+    _record_is_branch_gated), each judged per invocation: one delete-only
+    push does not exempt a second push that sends commits.
+
+    Never raises — returns an empty set when there is no readable git command.
+    """
+    records, _parsed = _marked_records(command)
+    return {record["subcommand"] for record in records if _record_is_branch_gated(record)}
+
+
+def switches_to_protected_branch_before_gated_operation(command: str) -> bool:
+    """True iff *command* switches to main/master (or to an unreadable target)
+    and a gated operation comes AFTER that switch.
+
+    `git checkout main && git merge feature` runs the merge on main although
+    the branch gate read the old branch. `git commit -m x && git checkout
+    main` does not: the commit is made before the switch.
+
+    The order is the order of the tokens on the command line. A command that
+    runs inside a substitution or a heredoc fed to a shell has no known place
+    in that order, and neither has anything in a command that could not be
+    tokenized; such a switch or operation counts as if the order were the
+    dangerous one.
+
+    Never raises.
+    """
+    if not isinstance(command, str):
+        return False
+    records, parsed = _marked_records(command)
+    ordered_tokens = _scan_command(command).outer_token_count if parsed else 0
+    switch_positions: list[int | None] = []
+    gated_positions: list[int | None] = []
+    for record in records:
+        position = record["head_index"] if record["head_index"] < ordered_tokens else None
+        if record["subcommand"] in _SWITCH_SUBCOMMANDS:
+            if not parsed or _switch_args_target_protected(_record_args(record)):
+                switch_positions.append(position)
+        elif _record_is_branch_gated(record):
+            gated_positions.append(position)
+    return any(
+        switch is None or gated is None or switch < gated
+        for switch in switch_positions
+        for gated in gated_positions
+    )

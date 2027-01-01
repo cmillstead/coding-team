@@ -2513,3 +2513,223 @@ class TestBranchCheckTargetWithALiveValue:
         # Assert
         assert ambiguous is False
         assert root.endswith("$literal")
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 15, audit round 1
+# ---------------------------------------------------------------------------
+
+class TestSwitchOptionClusters:
+    @pytest.mark.parametrize("command,expected", [
+        ("git checkout -Bmain", True),
+        ("git switch -Cmain", True),
+        ("git checkout -qBmain", True),
+        ("git checkout -Bmain origin/main", True),
+        ("git checkout -qB main", True),
+        ("git checkout --detach --no-detach main", True),
+        ("git checkout -bfix main", False),
+        ("git checkout -qb x main", False),
+        ("git switch -qcfix main", False),
+        ("git checkout --no-detach --detach main", False),
+        ("git switch -qd main", False),
+        ("git checkout -q feature", False),
+        ("git checkout -q main", True),
+    ])
+    def test_truth_table(self, command, expected):
+        assert _git_lib(f"git.switches_to_protected_branch({command!r})") is expected
+
+
+class TestSwitchBeforeAGatedOperation:
+    @pytest.mark.parametrize("command,expected", [
+        ("git checkout main && git merge feature", True),
+        ("git checkout main\ngit commit -m x", True),
+        ("git commit -m x && git checkout main && git push", True),
+        ("git checkout main && git pull", True),
+        ("if git checkout main; then git merge feature; fi", True),
+        # Inside a substitution the order is not known.
+        ('git merge other && echo "$(git checkout main)"', True),
+        ('git checkout main && echo "$(git merge other)"', True),
+        ("git push -u origin HEAD && git checkout main", False),
+        ("git commit -m x && git checkout main", False),
+        ("git merge other; git checkout main", False),
+        ("git checkout main", False),
+        ("git checkout main && git pull --ff-only", False),
+        ("git checkout main && git push origin -d old-feature", False),
+        ("git checkout main && git status", False),
+        ("git checkout feature && git commit -m x", False),
+        ("git commit -m x", False),
+        ("", False),
+    ])
+    def test_truth_table(self, command, expected):
+        assert _git_lib(
+            f"git.switches_to_protected_branch_before_gated_operation({command!r})"
+        ) is expected
+
+    @pytest.mark.parametrize("expression", [
+        "git.switches_to_protected_branch_before_gated_operation(None)",
+        "git.switches_to_protected_branch_before_gated_operation(['git'])",
+        "git.switches_to_protected_branch_before_gated_operation('git checkout main && ' + 'x ' * 50000)",
+    ])
+    def test_odd_input_is_false(self, expression):
+        assert _git_lib(expression) is False
+
+
+class TestBranchGatedOperations:
+    @pytest.mark.parametrize("command,expected", [
+        ("git commit -m x", ["commit"]),
+        ("git add f && git commit -m x && git push", ["commit", "push"]),
+        ("git pull", ["pull"]),
+        ("git pull --ff-only", []),
+        ("git pull --ff-only -s ours", ["pull"]),
+        ("git pull --ff-only --strategy=ours", ["pull"]),
+        ("git pull --ff-only --strategy ours . feature", ["pull"]),
+        ("git pull --ff-only --stat", []),
+        ("git rebase main", ["rebase"]),
+        ("git merge feature", ["merge"]),
+        ("git push origin :old", []),
+        ("git push origin :old && git push origin feature", ["push"]),
+        ("git status", []),
+        ("", []),
+    ])
+    def test_operations(self, command, expected):
+        assert _git_lib(f"sorted(git.branch_gated_operations({command!r}))") == expected
+
+    def test_non_string_has_none(self):
+        assert _git_lib("sorted(git.branch_gated_operations(None))") == []
+
+
+class TestIsDeleteOnlyPush:
+    @pytest.mark.parametrize("command,expected", [
+        ("git push origin --delete old", True),
+        ("git push origin -d old", True),
+        ("git push -d origin old other", True),
+        ("git push origin :old", True),
+        ("git push origin :old :other 2>&1", True),
+        ("git push -fd origin old", True),
+        ("(git push origin :old)", True),
+        ("git push origin --del old", True),
+        ("git push origin HEAD --delete --no-delete", False),
+        ("git push --delete --no-delete origin HEAD", False),
+        ("git push -d --no-delete -u origin HEAD", False),
+        ("git push origin HEAD -o -d", False),
+        ("git push --push-option -d origin HEAD", False),
+        ("git push origin :old feature", False),
+        ("git push origin feature", False),
+        ("git push origin -d", False),
+        ("git push", False),
+        ("git push origin :old && git push origin feature", False),
+        ("git status", False),
+        ("", False),
+    ])
+    def test_truth_table(self, command, expected):
+        assert _git_lib(f"git.is_delete_only_push({command!r})") is expected
+
+    def test_non_string_is_false(self):
+        assert _git_lib("git.is_delete_only_push(None)") is False
+
+
+class TestClassifyPushWithConfigFromTheSameCommand:
+    @pytest.mark.parametrize("command,detail", [
+        ("git -c push.default=matching push", "-c push.default=matching"),
+        ("git -c remote.origin.push=refs/heads/feature:refs/heads/main push origin",
+         "-c remote.origin.push=refs/heads/feature:refs/heads/main"),
+        ("git --config-env=push.default=MODE push", "--config-env push.default=MODE"),
+        ("git config push.default matching && git push", "`git config` earlier in the same command"),
+        ("git branch -u origin/main && git push", "`git branch` earlier in the same command"),
+        ("git branch --set-upstream-to origin/main; git push",
+         "`git branch` earlier in the same command"),
+        ("git remote add other ../x.git\ngit push", "`git remote` earlier in the same command"),
+        ('echo "$(git config push.default matching)" && git push',
+         "`git config` earlier in the same command"),
+    ])
+    def test_no_refspec_push_is_unreadable(self, command, detail, clone_tracking_own):
+        # Act
+        verdict = _git_lib(f"git.classify_push({command!r}, {str(clone_tracking_own)!r})")
+        # Assert
+        assert verdict == ["block_unreadable", detail]
+
+    @pytest.mark.parametrize("command", [
+        "git -c x.y=z push -u origin HEAD",
+        "git config user.name x && git push origin feature",
+        "git push && git config user.name x",
+        "git branch -d old && git push",
+        "git branch && git push",
+        "git -c core.pager=cat log && git push",
+    ])
+    def test_other_commands_are_allowed(self, command, clone_tracking_own):
+        # Act
+        verdict = _git_lib(f"git.classify_push({command!r}, {str(clone_tracking_own)!r})")
+        # Assert
+        assert verdict == ["allow", ""]
+
+
+class TestImplicitPushDestinationIsReadExactly:
+    def test_local_branch_named_like_the_tracking_ref(self, tmp_path):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "shadow", "feature-a", "main")
+        _run_git(["config", "push.default", "upstream"], clone)
+        _run_git(["branch", "origin/main"], clone)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["block_protected", "origin/main"]
+
+    @pytest.mark.parametrize("push_default", ["upstream", "simple"])
+    def test_branch_tracking_local_main(self, push_default, tmp_path):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "local", "feature-l", None)
+        _run_git(["branch", "--set-upstream-to=main"], clone)
+        _run_git(["config", "push.default", push_default], clone)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["block_protected", "./main"]
+
+    def test_branch_tracking_origin_main_with_push_default_current_goes_to_its_own_name(
+        self, tmp_path
+    ):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "current", "feature-a", "main")
+        _run_git(["config", "push.default", "current"], clone)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["allow", ""]
+
+    def test_no_upstream_with_push_default_current_is_allowed(self, tmp_path):
+        # Arrange
+        clone = _clone_on_branch(tmp_path / "current-no-upstream", "feature-b", None)
+        _run_git(["config", "push.default", "current"], clone)
+        # Act
+        verdict = _git_lib(f"git.classify_push('git push', {str(clone)!r})")
+        # Assert
+        assert verdict == ["allow", ""]
+
+    def test_directory_that_is_not_a_repository_is_allowed(self):
+        # Act: git refuses the push there itself.
+        verdict = _git_lib("git.classify_push('git push', '/')")
+        # Assert
+        assert verdict == ["allow", ""]
+
+
+class TestShellKeywordsAndPrefixCommands:
+    @pytest.mark.parametrize("command,expected", [
+        ("if git commit -m x; then echo ok; fi", [["commit", ["-m", "x"]]]),
+        ("while git pull; do :; done", [["pull", []]]),
+        ("until git pull; do sleep 1; done", [["pull", []]]),
+        ("if false; then :; elif git merge f; then :; fi", [["merge", ["f"]]]),
+        ("if ! git merge f; then :; fi", [["merge", ["f"]]]),
+        ("if env -i git commit -m x; then :; fi", [["commit", ["-m", "x"]]]),
+        ("case x in x) git commit -m y;; esac", [["commit", ["-m", "y"]]]),
+        ("case x in a) echo hi;; b) git add -A;; esac", [["add", ["-A"]]]),
+        ("rtk git push origin main", [["push", ["origin", "main"]]]),
+        ("noglob git commit -m x", [["commit", ["-m", "x"]]]),
+        ("nocorrect git commit -m x", [["commit", ["-m", "x"]]]),
+        # A keyword in argument position is a word.
+        ("echo if git push origin main", []),
+        ("echo while git commit -m x", []),
+        ("grep until git commit f", []),
+        ('case "$x" in a) echo hi;; esac', []),
+    ])
+    def test_invocations(self, command, expected):
+        assert _git_lib(f"git.git_invocations({command!r})") == expected

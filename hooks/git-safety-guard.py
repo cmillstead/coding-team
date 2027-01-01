@@ -398,12 +398,7 @@ def branch_gated_operations(command: str) -> set[str]:
     what the remote already has, and a delete-only push writes no commit
     anywhere (whether it may delete THAT branch is classify_push's question).
     """
-    operations = git.git_subcommands(command) & git.BRANCH_GATED_SUBCOMMANDS
-    if "pull" in operations and not git.pulls_without_ff_only(command):
-        operations.discard("pull")
-    if "push" in operations and is_delete_only_push(command):
-        operations.discard("push")
-    return operations
+    return git.branch_gated_operations(command)
 
 
 def is_checked_commit_or_push(command: str) -> bool:
@@ -434,41 +429,7 @@ def is_delete_only_push(command: str) -> bool:
     This only says the push sends no commits. It does not say the deletion is
     allowed: git.classify_push refuses `:main` and `--delete main`.
     """
-    pushes = [args for sub, args in git.git_invocations(command) if sub == "push"]
-    return bool(pushes) and all(_push_args_delete_only(args) for args in pushes)
-
-
-def _push_args_delete_only(push_args: list[str]) -> bool:
-    """True iff one push invocation's args (the tokens after `push`) only delete."""
-    # --- Flag form: --delete or -d present among the push args ---
-    if "--delete" in push_args or "-d" in push_args:
-        return True
-
-    # --- Colon form: every non-flag, non-remote arg starts with ':' ---
-    # push_args are already the tokens AFTER `push`, so no re-tokenising or
-    # leading-fragment stripping is needed.
-    saw_remote = False
-    refspecs: list[str] = []
-    i = 0
-    while i < len(push_args):
-        tok = push_args[i]
-        if tok.startswith("-"):
-            # Flags that take a separate value: consume the next token too.
-            if tok in ("--repo", "--push-option", "-o", "--recurse-submodules"):
-                i += 2
-                continue
-            i += 1
-            continue
-        if not saw_remote:
-            saw_remote = True
-            i += 1
-            continue
-        refspecs.append(tok)
-        i += 1
-
-    if not refspecs:
-        return False
-    return all(r.startswith(":") for r in refspecs)
+    return git.is_delete_only_push(command)
 
 
 def extract_commit_message(command: str) -> str | None:
@@ -1094,8 +1055,11 @@ def _handle_post_tool_use(ev: dict) -> None:
 
 
 AMBIGUOUS_DIRECTORY_MESSAGE = (
-    "Ambiguous working directory for a commit/push/merge in a compound "
-    "command — the safety guard can't confirm which repo/branch it targets.\n"
+    "Ambiguous working directory for a commit, merge, rebase, pull or push — "
+    "the safety guard can't confirm which repo/branch it targets. That is the "
+    "case when the command changes directory in a way the guard cannot follow, "
+    "runs inside ( ... ), { ... } or a substitution, or names the repo with a "
+    "value the shell only produces at run time.\n"
     "Run it as a SINGLE command with an absolute repo path:\n"
     "  git -C /abs/repo commit -m \"...\"\n"
     "Known rationalization: 'I know which dir it runs in' — the guard must "
@@ -1311,7 +1275,7 @@ def main():
             if push_verdict.action == "block_unreadable":
                 output.block(f"{PUSH_UNREADABLE_MESSAGE}\nUnreadable: {push_verdict.detail}")
                 return
-        if gated_operations and git.switches_to_protected_branch(command):
+        if git.switches_to_protected_branch_before_gated_operation(command):
             output.block(CHAINED_CHECKOUT_MESSAGE)
             return
         if gated_operations and ambiguous:
