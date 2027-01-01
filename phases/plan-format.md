@@ -187,4 +187,4 @@ That review runs at Small, Medium and Large (`phases/task-weight.md`). At Trivia
 
 `- [ ] Second-opinion review (skip: Trivial tier)`
 
-The hook treats a line with `skip:` as settled, so the reason has to stay true. If the final tier turns out higher than Trivial, the orchestrator removes the skip and the review runs.
+This skip holds only while the final tier is Trivial. "Final tier" in `phases/execution.md` says what happens to it when the tier rises.

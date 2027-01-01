@@ -29,13 +29,15 @@ A missing table, a row count that differs from N, or a row that fails its check 
 
 ## What to check
 
+A plan describes behaviour, and the implementer writes the code, test first. So each task has Files, Behaviour, Interfaces and Acceptance. A task without code or a list of steps is not a gap.
+
 | Category | Question |
 |----------|----------|
-| Completeness | Are there TODOs, placeholders, unfinished tasks or missing steps? |
+| Completeness | Are there TODOs, placeholders or unfinished tasks? Are the four fields of each task filled in? |
 | Spec alignment | Does every spec requirement map to at least one task, without major scope creep? |
 | Coherence | Do choices of technology or pattern conflict, such as one task that is sync and another that assumes async? |
-| Task decomposition | Does each task have clear boundaries and steps that can be carried out? |
-| Buildability | Could an implementer finish each task without asking? That takes exact file paths, clear acceptance criteria, and no "handle appropriately". |
+| Task decomposition | Does each task have clear boundaries, and do its Interfaces fit the tasks that rely on them? |
+| Buildability | Could an implementer finish each task without asking? That takes exact paths in Files, Behaviour without "handle appropriately", and Acceptance with commands that can be run and what they have to show. |
 | Project criteria | Does the plan meet each project-specific criterion in the brief? A violation is HIGH severity. |
 
 Label a gap by what it causes: Critical blocks the implementation, Important causes rework. Something that would only be nice to have goes under Recommendations.
@@ -44,7 +46,7 @@ Label a gap by what it causes: Critical blocks the implementation, Important cau
 
 Report what would make an implementer build the wrong thing or get stuck. Leave out minor wording and style.
 
-Approve unless there is a serious gap: a missing requirement, steps that contradict each other, placeholder content, a task too vague to act on, or a failed traceability audit.
+Approve unless there is a serious gap: a missing requirement, tasks that contradict each other, placeholder content, a task too vague to act on, or a failed traceability audit.
 
 ## Output Format
 
@@ -53,7 +55,7 @@ Approve unless there is a serious gap: a missing requirement, steps that contrad
 **Traceability:** N/N findings covered | N findings missing: [list] | Row count differs: [rows] rows for N findings | No traceability required
 
 **Issues (if any):**
-- [Task X, Step Y]: [specific issue] — [why it matters for implementation]
+- [Task X, field, such as Acceptance]: [specific issue] — [why it matters for implementation]
 
 **Recommendations (advisory, do not block approval):**
 - [suggestions for improvement]

@@ -4,7 +4,7 @@
 
 After all tasks are executed and verified:
 
-0. **Determine the EFFECTIVE tier.** Use the EFFECTIVE tier established at the start of the end-of-execution gate sequence (the single recompute before QA — = max(planned tier, actual-diff tier), semantic checklist from `phases/task-weight.md`, promote-only). If for any reason it was not computed (e.g. entering this phase standalone), compute it now the same way before gating: SIZE = `git diff $(git merge-base HEAD main) --name-only | wc -l` + changed-line count; RISK = re-apply the SEMANTIC risk-signal checklist in `phases/task-weight.md` to what the diff DOES (not a grep).
+0. **Determine the EFFECTIVE tier.** Use the EFFECTIVE tier established at the start of the end-of-execution gate sequence (the single recompute before QA — = max(planned tier, actual-diff tier), semantic checklist from `phases/task-weight.md`, promote-only). If for any reason it was not computed (e.g. entering this phase standalone), compute it now the same way before gating: SIZE = `git diff $(git merge-base HEAD main) --name-only | wc -l` + changed-line count; RISK = re-apply the SEMANTIC risk-signal checklist in `phases/task-weight.md` to what the diff DOES (not a grep). Then treat a `skip: Trivial tier` in the plan as "Final tier" in `phases/execution.md` says.
 
 1. Evaluate risk signals against the completed diff for the offer framing below. Run these commands:
    a. Count changed files: `git diff $(git merge-base HEAD main) --name-only | wc -l`
@@ -30,7 +30,7 @@ After all tasks are executed and verified:
 > ---
 
    - Run `/second-opinion review` against the diff. Then continue with step 3a.
-   - If the user has already overridden the gate via the plan checklist (see **User override** below), skip the review and continue with step 4.
+   - If the user has already overridden the gate via the plan checklist (see **User override** below), skip the review and continue with step 4. `skip: Trivial tier` is not a user override.
 
    3a. **After Codex review completes — findings gate.** If Codex returned ANY P1 or P2 findings:
    - List every finding with severity
@@ -58,10 +58,10 @@ After all tasks are executed and verified:
 >
 > ---
 
-5. **Verify the gate is marked.** The Codex `review` run should already have updated the active plan file's `- [ ] Second-opinion review` line — `/second-opinion` does the edit on completion; the **User override** below is the manual route. Re-read the plan to confirm the line is now `- [x]` or contains `skip:`. If it isn't, the lifecycle hook will block pipeline completion — fix the plan now.
+5. **Verify the gate is marked.** The Codex `review` run should already have updated the active plan file's `- [ ] Second-opinion review` line — `/second-opinion` does the edit on completion; the **User override** below is the manual route. Re-read the plan to confirm the line is now `- [x]` or contains a `skip:` that still holds: the user's override, or `skip: Trivial tier` at EFFECTIVE tier Trivial. If it isn't, fix the plan now: the lifecycle hook blocks pipeline completion on an open box, but lets a skip that no longer holds through.
 
 The plan's frontmatter `status` field stays `in-progress` through this phase — it is flipped to `complete` by the orchestrator at the end of Phase 6 (see `phases/completion.md` "Final: mark plan complete"). Post-execution-review only manages the second-opinion checklist line, not the frontmatter status.
 
-**User override:** If the user wants to skip second-opinion, edit the active plan file's Completion Checklist line to `- [x] Second-opinion review (skip: <reason>)`. The lifecycle hook reads this checkbox — verbal instructions alone will not bypass the gate.
+**User override:** If the user wants to skip second-opinion, edit the active plan file's Completion Checklist line to `- [x] Second-opinion review (skip: <reason>)`. The lifecycle hook reads this checkbox — verbal instructions alone will not bypass the gate. `skip: Trivial tier` is not an override: the planning worker writes it, not the user, and it holds only while the EFFECTIVE tier is Trivial. "Final tier" in `phases/execution.md` removes it when the tier rises.
 
 **Final step — enter Phase 6.** Read `phases/completion.md` now and execute its first step. Do not stop to summarize and do not wait for a go-ahead phrase from the user — the block above is a status print, not a question, and a passing gate verdict is not a completion.

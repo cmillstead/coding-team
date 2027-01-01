@@ -67,7 +67,7 @@ Use the template in `~/.claude/skills/coding-team/phases/plan-format.md`, with i
 
 **Security-sensitive tasks.** If a task changes code for authentication, payment, encryption or data deletion, add this line to it, whatever its advisory skills are: `**After the build (orchestrator, not the implementer):** /second-opinion challenge on the finished diff`. The orchestrator runs it once all tasks are built, as `phases/task-weight.md` says. The implementer does not run it.
 
-**What certain plans also need.** The reasons are in `~/.claude/skills/coding-team/reference/process-rules-enforcement-design.md`. A change to a single file of 20 lines or fewer is exempt.
+**What certain plans also need.** The reasons are in `~/.claude/skills/coding-team/reference/process-rules-enforcement-design.md`. Only a Trivial change is exempt: one file, 20 lines or fewer, and no risk signal (`phases/task-weight.md`).
 
 | If the plan | It also has |
 |---|---|

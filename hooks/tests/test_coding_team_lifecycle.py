@@ -12,6 +12,7 @@ so we never touch real plan directories.
 
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -22,6 +23,7 @@ import pytest
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent  # tests/ -> hooks/
 HOOK_PATH = HOOKS_DIR / "coding-team-lifecycle.py"
+PLAN_FORMAT_PATH = HOOKS_DIR.parent / "phases" / "plan-format.md"
 
 ACTIVE_FRONTMATTER = "---\nstatus: in-progress\n---\n\n"
 
@@ -505,3 +507,46 @@ def test_unchecked_block_reason_includes_stale_plan_remedy(repo: Path):
     reason = parsed.get("reason", "")
     assert "second-opinion" in reason.lower()
     assert "status: complete" in reason
+
+
+# ---------------------------------------------------------------------------
+# The plan template carries the line this hook reads
+# ---------------------------------------------------------------------------
+
+
+def test_plan_template_arms_the_gate(repo: Path):
+    """A plan copied from phases/plan-format.md is gated once it is in progress.
+
+    The hook allows a plan without the checklist line, so a template that
+    loses the line or its heading would switch the gate off silently.
+    """
+    plan_format = PLAN_FORMAT_PATH.read_text(encoding="utf-8")
+    template = re.search(r"^```markdown\n(.*?)^```$", plan_format, re.MULTILINE | re.DOTALL)
+    assert template is not None, "no ```markdown template block in plan-format.md"
+    planned = template[1]
+    assert planned.startswith("---\nstatus: planned\n---\n"), planned[:60]
+    armed = planned.replace("status: planned", "status: in-progress", 1)
+
+    _write_plan(repo, "plan.md", armed)
+    result = _run_hook(_post_event(), cwd=repo)
+    assert result.returncode == 0, result.stderr
+    parsed = _parse_or_none(result.stdout)
+    assert parsed is not None, f"open box in the template did not block, got {result.stdout!r}"
+    assert parsed.get("decision") == "block"
+    assert "second-opinion gate" in parsed.get("reason", "").lower()
+
+    # The hook also accepts variants of both lines; the template keeps the exact form.
+    open_box = "- [ ] Second-opinion review"
+    assert armed.splitlines().count("## Completion Checklist") == 1
+    assert armed.splitlines().count(open_box) == 1
+
+    trivial_skip = re.search(
+        r"^`(- \[ \] Second-opinion review \(skip:[^`]+\))`$", plan_format, re.MULTILINE
+    )
+    assert trivial_skip is not None, "no Trivial skip line in plan-format.md"
+    for settled in ("- [x] Second-opinion review", trivial_skip[1]):
+        _write_plan(repo, "plan.md", armed.replace(f"\n{open_box}\n", f"\n{settled}\n"))
+        result = _run_hook(_post_event(), cwd=repo)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.strip() == ""  # a crashed hook also allows, but says so here
+        assert result.stdout.strip() == "", f"{settled!r} should allow, got {result.stdout!r}"

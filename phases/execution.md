@@ -62,7 +62,7 @@ Keep each `agentId`. `phases/completion.md` uses it to stop an agent that is sti
 - **Edit and Write**, for these files only:
   - `~/Documents/obsidian-vault/`
   - `memory/`, unless the file is itself a behavioral instruction file
-  - the `status:` line of the plan's frontmatter
+  - the `status:` line of the plan's frontmatter, and the `Second-opinion review` line in its Completion Checklist
   - scratch files outside any armed repo. The guard looks at the repo a file really belongs to, so a path under `/tmp` that is part of an armed repo, also through a linked worktree or a symlink, is guarded like any other file in it.
   - source code of ≤20 lines in 1 file, where a review would add little
 
@@ -161,6 +161,8 @@ These steps come before Phase 6, in this order. They catch what a review of one 
 ### 2. Final tier
 
 Work out the effective tier once, here, as `phases/task-weight.md` describes: effective tier = max(planned tier, actual-diff tier). Size comes from the diff (`git diff $(git merge-base HEAD main) --name-only | wc -l`, plus the changed lines). Risk comes from applying the semantic risk checklist in that file to what the diff does, not from searching file names. The tier only ever moves up. Every later gate uses this tier: QA, doc-drift scan, Codex review and Phase 6.
+
+A plan written as Trivial carries `(skip: Trivial tier)` on the `Second-opinion review` line of its Completion Checklist. If the effective tier is above Trivial, set that line back to `- [ ] Second-opinion review` now, before the gates below. The lifecycle hook and `/release` take any `skip:` as settled, so a skip left there lets the job end without the Codex review it now needs. A skip with the user's own reason stays.
 
 ### 3. Full suite and linter
 
