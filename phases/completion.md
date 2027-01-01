@@ -109,39 +109,64 @@ Recurring patterns are the signal — if the same finding type appears across mu
 
 ## Harness Metrics Capture
 
-After producing the completion summary, append a structured metrics line to `~/.claude/harness-metrics.jsonl` via Bash:
+After the completion summary, add one record of this run to `~/.claude/harness-metrics.jsonl`. `/harness-pulse` reads that file, so that changes to the pipeline rest on what happened in real runs and not on impressions. `findings_by_source` shows which reviewer earns its time.
 
-```bash
-echo '{"date":"YYYY-MM-DD","project":"<repo-name>","task":"<feature-slug>","phases_used":["design","plan","execute","audit","complete"],"agents_dispatched":{"builder":N,"reviewer":N,"qa":N,"harden":N,"simplify":N,"prompt":N},"audit_rounds":N,"audit_exit":"clean|low-only|cap","findings_total":N,"findings_fixed":N,"findings_deferred":N,"rework_iterations":N,"test_pass_first_try":true|false,"ci_pass_first_push":true|false,"second_opinion":"ran|skipped|unavailable","second_opinion_outcome":"completed-with-changes|completed-no-changes|declined|n/a","elapsed_phases":{"design":"Nm","plan":"Nm","execute":"Nm","audit":"Nm"}}' >> ~/.claude/harness-metrics.jsonl
-```
+1. With the Write tool, save the record as a JSON file outside the repo, where it does not make the worktree dirty:
 
-Emit the template VERBATIM: `phases_used` is a JSON ARRAY of phase names and `elapsed_phases` a JSON OBJECT keyed by phase. Do NOT hand-compose `phases_used` as a count (an int) or `elapsed_phases` as a string — that record renders zero phase-heat on the harness-map dashboard (TRK-016), and the "I'll just summarize the phase count as a number" shortcut is exactly the rationalization that produces it.
+   ```json
+   {
+     "date": "2027-01-31",
+     "project": "my-repo",
+     "task": "my-feature",
+     "phases_used": ["design", "plan", "execute", "audit", "complete"],
+     "agents_dispatched": {"builder": 5, "reviewer": 5, "qa": 1},
+     "findings_by_source": {
+       "reviewer": {"real_defect": 2, "hardening_or_older": 3, "nit": 4, "false": 1},
+       "fix_look": {"real_defect": 0, "hardening_or_older": 0, "nit": 1, "false": 0},
+       "qa": {"real_defect": 1, "hardening_or_older": 0, "nit": 0, "false": 0},
+       "codex": "not_run"
+     },
+     "rework_iterations": 2,
+     "build_minutes": 24,
+     "review_loop_minutes": null,
+     "lines_added_build": 614,
+     "lines_added_fixes": 80,
+     "test_pass_first_try": true,
+     "ci_pass_first_push": null,
+     "second_opinion": "unavailable",
+     "second_opinion_outcome": "n/a",
+     "elapsed_phases": {"design": "20m", "plan": "30m", "execute": "64m", "audit": null}
+   }
+   ```
 
-After appending, run this validation guard — a non-zero exit means the record just written violates the field-type contract and must be corrected (or removed and re-emitted from the template) before completion finishes:
+2. Run `python3 ~/.claude/skills/coding-team/scripts/log-run.py <file>`. It checks the record, works out the totals, adds the line and prints it.
+3. If it exits 1, nothing was written. Correct the fields it names and run it again. Completion is finished when the record is in the log.
 
-```bash
-# Validate the record just appended (TRK-016 — a hand-composed record with wrong
-# field types silently under-reports phase heat on the harness-map dashboard).
-python3 -c '
-import json, os, sys
-p = os.path.expanduser("~/.claude/harness-metrics.jsonl")
-rec = json.loads(open(p, encoding="utf-8").read().splitlines()[-1])
-errs = []
-if not isinstance(rec.get("phases_used"), list):
-    errs.append("phases_used must be a JSON array of phase names, got %r" % (rec.get("phases_used"),))
-if not isinstance(rec.get("elapsed_phases"), dict):
-    errs.append("elapsed_phases must be a JSON object keyed by phase, got %r" % (rec.get("elapsed_phases"),))
-if errs:
-    sys.exit("METRICS RECORD INVALID — fix the last line of harness-metrics.jsonl before continuing:\n  " + "\n  ".join(errs))
-print("metrics record valid")
-'
-```
+Every field is needed. Fill them from this session. An unknown value is `null`, not an estimate: a guess cannot be told from a measurement later.
 
-Fill values from this session's actual data. Use `null` for values you can't determine. Do NOT fabricate — `null` is better than a guess.
+| Field | Where it comes from |
+|---|---|
+| `phases_used` | An array with the names of the phases that ran |
+| `elapsed_phases` | An object keyed by phase, with the time each took as text, or `null` |
+| `agents_dispatched` | `builder`: every time an implementer was sent, to build or to fix. `reviewer`: task reviews plus fix looks. `qa`: QA reviews. The script adds `harden`, `simplify` and `prompt` as 0, because those agents no longer run |
+| `findings_by_source` | The triage decisions of this run, by the table in `phases/audit-loop.md`. `false` counts the findings that turned out to be wrong. `fix_look` covers every fix look, also the one after QA. Count a finding once, under the source that raised it first |
+| `rework_iterations` | The number of times an implementer was sent to fix |
+| `build_minutes` | From sending the implementer to its first report, added up over the tasks |
+| `review_loop_minutes` | From that report to the end of the task, added up over the tasks |
+| `lines_added_build`, `lines_added_fixes` | Insertions in `git diff --shortstat <range>`, added up over the build ranges and over the fix ranges |
+| `test_pass_first_try`, `ci_pass_first_push` | `true` or `false`. `null` if it is not known, such as CI before a push |
+| `second_opinion` | `ran`, `skipped` or `unavailable` |
+| `second_opinion_outcome` | After `ran`: `completed-with-changes` (fixes applied), `completed-no-changes` (none needed) or `declined` (the user stopped it). After `skipped` or `unavailable`: `n/a`. It is always present, because a missing value reads as "unknown" later |
 
-When `second_opinion` is `"ran"`, ALSO set `second_opinion_outcome` to the terminal state: `completed-with-changes` (fixes applied), `completed-no-changes` (no fixes needed), or `declined` (user stopped it). When `second_opinion` is `"skipped"` or `"unavailable"`, set `second_opinion_outcome` to `"n/a"` — the catch-all. Always emit `second_opinion_outcome`; never leave it absent, because an absent value reads downstream as "unknown".
+`phases_used` as a number or `elapsed_phases` as a string shows up as no phase activity on the harness-map dashboard (TRK-016), so the script refuses both.
 
-**Why:** This data feeds `/harness-pulse` for evidence-based pipeline optimization. See Meta-Harness (arXiv:2603.28052) — raw execution data enables causal reasoning about harness failures. Summaries don't.
+A source in `findings_by_source` has one of three forms:
+
+- **It ran:** the four counts. All zeros means that it raised nothing.
+- **It did not run:** `"not_run"`. It adds nothing to the totals.
+- **Unknown:** `null`, for the whole source or for one count. Each total that needs the unknown part becomes `null`.
+
+Leave out `findings_total`, `findings_fixed`, `findings_deferred`, `audit_rounds` and `audit_exit`. The script works them out from `findings_by_source`, so that they always agree with it, and refuses a record that brings its own.
 
 ## Wiki Article Generation
 
