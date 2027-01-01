@@ -4793,3 +4793,171 @@ class TestAmbiguousDirectoryMessageNamesWhatItFiresFor:
         assert reason.startswith(_AMBIGUOUS_DIR_RULE), reason
         assert "commit, merge, rebase, pull or push" in reason, reason
         assert "commit/push/merge in a compound" not in reason, reason
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 15, audit round 2: narrow three rules that blocked harmless commands
+# ---------------------------------------------------------------------------
+
+class TestOnlyDestinationChangingConfigMakesAPushUnreadable:
+    @pytest.mark.parametrize("command", [
+        "git config --get x && git push",
+        'git config user.email a@b.c && git commit -m "fix: x" && git push',
+        "git config --global --get user.name; git push",
+        "git config core.hooksPath .githooks && git push",
+        "git remote -v && git push",
+        "git remote && git push",
+        "git remote get-url origin && git push",
+        "git remote show origin && git push",
+        "git config --list && git push",
+        "git config -l && git push",
+        "git config get push.default && git push",
+        "git config set user.name x && git push",
+        "git config --type bool core.bare false && git push",
+    ])
+    def test_harmless_config_or_remote_before_a_push_is_silent(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git config push.default matching && git push",
+        "git config remote.origin.push HEAD:main && git push",
+        "git branch -u origin/main && git config push.default upstream && git push",
+        "git branch -u origin/feature && git push",
+        "git remote set-url origin x && git push",
+        "git remote add other ../x.git && git push",
+        'git config "$KEY" v && git push',
+        "git config --file other.cfg user.name x && git push",
+        "git config -e && git push",
+        "git config --unset-all && git push",
+        "git config Branch.feature.merge refs/heads/main && git push",
+        "git config --global url.x.insteadOf y && git push",
+        "git config includeIf.gitdir:x.path p && git push",
+        "git config set push.default matching && git push",
+        "git config unset branch.feature.merge && git push",
+        "git config --unset branch.feature.merge && git push",
+        "git config edit && git push",
+    ])
+    def test_destination_changing_config_before_a_push_is_blocked(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), f"{command!r}: {reason!r}"
+
+
+class TestOnlyDestinationKeysOnThePushItselfMakeItUnreadable:
+    @pytest.mark.parametrize("command", [
+        "git -c core.pager=cat push",
+        "git -c http.extraHeader=x push",
+        "git -c credential.helper= push",
+        'git -c core.sshCommand="ssh -i k" push',
+        'git -c core.sshCommand="ssh -i $KEYFILE" push',
+    ])
+    def test_unrelated_key_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git -c remote.origin.push=refs/heads/feature:refs/heads/main push",
+        "git -c push.default=matching push",
+        "git -c push.default=upstream push",
+        "git -c branch.feature.merge=refs/heads/main -c push.default=upstream push",
+        "git -c core.pager=cat -c push.default=upstream push",
+        "git -c remote.pushDefault=x push",
+        "git -c PUSH.default=matching push",
+        "git --config-env=a.b=X push",
+        "git --config-env a.b=X push",
+        'git -c "$X" push',
+    ])
+    def test_destination_key_or_unreadable_key_is_blocked(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_UNREADABLE_RULE), f"{command!r}: {reason!r}"
+
+
+class TestProxyWrappersRunOnlyTheirFirstWord:
+    @pytest.mark.parametrize("command", ["rtk grep git commit f", "rtk rg -n git merge docs/"])
+    def test_git_as_an_argument_is_silent_on_main(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "noglob echo git push origin main",
+        "rtk echo git add -A",
+        "rtk grep -c git add .",
+        "rtk wc -l git push origin main",
+        "echo rtk git push origin main",
+    ])
+    def test_git_as_an_argument_is_silent_on_a_feature_branch(
+        self, command, make_event, clone_on_feature
+    ):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "rtk git push origin main",
+        "noglob git push origin main",
+        "nocorrect git push origin main",
+        "rtk proxy git push origin main",
+        "if rtk git push origin main; then :; fi",
+        "sudo rtk git push origin main",
+    ])
+    def test_wrapped_push_to_main_is_blocked(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_PUSH_TO_MAIN_RULE), f"{command!r}: {reason!r}"
+
+    def test_wrapped_broad_add_is_blocked(self, make_event, staging_repo):
+        # Act
+        reason = _guard_reason("rtk git add -A", staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, reason
+
+    @pytest.mark.parametrize("command", [
+        "rtk git commit -m 'fix: x'",
+        "rtk git push",
+        # The older wrappers still run a git that follows their own options.
+        "sudo -u bob git commit -m 'fix: x'",
+        "env -i git commit -m 'fix: x'",
+    ])
+    def test_wrapped_gated_operation_on_main_is_blocked(self, command, make_event, clone_on_main):
+        # Act
+        reason = _guard_reason(command, clone_on_main, make_event)
+        # Assert
+        assert reason.startswith(_ON_MAIN_RULE), f"{command!r}: {reason!r}"
+
+
+class TestBackgroundOperatorMakesTheOrderUnknown:
+    def test_switch_after_a_backgrounded_commit_is_blocked(self, make_event, clone_on_feature):
+        # Arrange
+        command = "sleep 2 && git commit -m 'fix: x' & git checkout main; wait"
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason.startswith(_CHAINED_CHECKOUT_RULE), reason
+
+    @pytest.mark.parametrize("command", [
+        "git push -u origin HEAD && git checkout main",
+        'git commit -m "fix: x" 2>&1 && git checkout main',
+        'git commit -m "fix: x" &>/dev/null && git checkout main',
+        'git commit -m "a & b" && git checkout main',
+    ])
+    def test_switch_after_a_foreground_operation_is_silent(self, command, make_event, clone_on_feature):
+        # Act
+        reason = _guard_reason(command, clone_on_feature, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"

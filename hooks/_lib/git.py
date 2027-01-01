@@ -62,9 +62,6 @@ _CONDITION_KEYWORDS = frozenset({"if", "while", "until", "elif"})
 _EXEC_WRAPPERS = frozenset({
     "env", "sudo", "time", "command", "exec", "nohup",
     "nice", "ionice", "stdbuf", "xargs", "timeout", "builtin",
-    # `rtk` proxies the command it is given; `noglob` / `nocorrect` are zsh
-    # precommand modifiers.
-    "rtk", "noglob", "nocorrect",
 })
 
 
@@ -78,6 +75,38 @@ def _follows_condition_keyword(tokens: list[str], index: int) -> bool:
     if index < 1 or tokens[index - 1] not in _CONDITION_KEYWORDS:
         return False
     return _git_token_is_head(tokens[index - 2] if index >= 2 else None)
+
+
+# Prefix commands that run the command named right after them: `rtk` (also as
+# `rtk proxy`), and the zsh precommand modifiers `noglob` / `nocorrect`. Only
+# the FIRST word after one is a command. They are not in _EXEC_WRAPPERS: that
+# list makes every later git token in the segment an invocation (right for
+# `sudo -u bob git commit`), which would read `rtk grep git commit f` as a commit.
+_FIRST_WORD_WRAPPERS = frozenset({"rtk", "noglob", "nocorrect"})
+
+
+def _at_command_position(tokens: list[str], index: int) -> bool:
+    """True iff tokens[index] stands where a command can start."""
+    prev = tokens[index - 1] if index > 0 else None
+    return (
+        _git_token_is_head(prev)
+        or _follows_condition_keyword(tokens, index)
+        or _follows_first_word_wrapper(tokens, index)
+    )
+
+
+def _follows_first_word_wrapper(tokens: list[str], index: int) -> bool:
+    """True iff tokens[index] is the command a first-word wrapper runs:
+    `rtk git push`, `rtk proxy git push`, `noglob git commit`. The wrapper must
+    itself be at command position (`echo rtk git push` is an echo)."""
+    if index < 1:
+        return False
+    wrapper_index = index - 1
+    if index >= 2 and tokens[wrapper_index] == "proxy" and tokens[index - 2] == "rtk":
+        wrapper_index = index - 2
+    if tokens[wrapper_index] not in _FIRST_WORD_WRAPPERS:
+        return False
+    return _at_command_position(tokens, wrapper_index)
 
 # Leading `NAME=value` environment assignment, e.g. `FOO=1 git commit`.
 _ASSIGN_RE = re.compile(r"^[A-Za-z_]\w*=")
@@ -911,6 +940,7 @@ def _parse_invocations(tokens: list[str]) -> list[dict]:
         is_head = (
             _git_token_is_head(prev, heads[index])
             or _follows_condition_keyword(tokens, index)
+            or _follows_first_word_wrapper(tokens, index)
         )
         if not opener and not is_head:
             # A git token in argument position (`echo git commit`, `grep git
@@ -2062,11 +2092,111 @@ def classify_push(command: str, cwd: str | None, *, timeout: float = 3.0) -> Pus
         return PushVerdict("block_unreadable", "the push could not be parsed")
 
 
-# Global options that hand git a config value for one invocation only.
-_CONFIG_GLOBAL_OPTS = frozenset({"-c", "--config-env"})
+# Config sections that decide where a push with no refspec goes: `push.default`,
+# `remote.<name>.push` / `remote.pushDefault`, `branch.<name>.merge|remote|
+# pushRemote`, `url.<base>.pushInsteadOf`, and `include` / `includeIf`, which
+# pull in a file that may set any of them. Section names are case-insensitive.
+_PUSH_DESTINATION_KEY_PREFIXES = ("push.", "remote.", "branch.", "include.", "includeif.", "url.")
 
-# Subcommands that can rewrite where a push with no refspec goes.
-_PUSH_CONFIG_SUBCOMMANDS = frozenset({"config", "remote"})
+# `git config` options that only read.
+_CONFIG_READ_ONLY_FLAGS = frozenset({
+    "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color",
+    "--get-colorbool", "--list", "-l",
+})
+
+# `git config` options after which the guard cannot name the key being written:
+# another file, an editor session, a whole section.
+_CONFIG_UNREADABLE_FLAGS = frozenset({
+    "--file", "-f", "--blob", "--edit", "-e", "--rename-section", "--remove-section",
+})
+
+# `git config` options whose NEXT token is their value, not the key.
+_CONFIG_OPTS_WITH_VALUE = frozenset({"--type", "-t", "--default", "--comment", "--value"})
+
+# `git config <verb> ...` (the subcommand spelling): verbs that only read, and
+# verbs followed by the key they write.
+_CONFIG_READ_ONLY_VERBS = frozenset({"get", "list"})
+_CONFIG_KEYED_WRITE_VERBS = frozenset({"set", "unset"})
+
+# `git remote <verb>` forms that only read.
+_REMOTE_READ_ONLY_VERBS = frozenset({"get-url", "show"})
+
+
+def _config_key_affects_push(marked_key: str) -> bool:
+    """True iff a config key can change a push destination, or cannot be read
+    (empty, or produced by the shell at run time)."""
+    if not marked_key or _has_live_expansion(marked_key):
+        return True
+    return marked_key.lower().startswith(_PUSH_DESTINATION_KEY_PREFIXES)
+
+
+def _config_args_may_change_push(args: list[str]) -> bool:
+    """True iff one `git config` invocation may change where a push goes.
+
+    A read (`--get`, `--list`, `git config get ...`) never does. A write does
+    when its key is under one of _PUSH_DESTINATION_KEY_PREFIXES, and also when
+    the guard cannot find the key at all (`--file`, `--edit`, a key from a
+    variable, no key): what cannot be read is not assumed harmless.
+    """
+    option_names = [arg.partition("=")[0] for arg in args if arg.startswith("-")]
+    if any(name in _CONFIG_READ_ONLY_FLAGS for name in option_names):
+        return False
+    if any(name in _CONFIG_UNREADABLE_FLAGS or _has_live_expansion(name) for name in option_names):
+        return True
+    positionals: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if not arg.startswith("-"):
+            positionals.append(arg)
+        elif arg in _CONFIG_OPTS_WITH_VALUE:
+            index += 1
+    if not positionals:
+        return True
+    key = positionals[0]
+    if "." not in key and not _has_live_expansion(key):
+        # No dot: not a key but a verb (`git config set <key> <value>`).
+        if key in _CONFIG_READ_ONLY_VERBS:
+            return False
+        if key not in _CONFIG_KEYED_WRITE_VERBS or len(positionals) < 2:
+            return True
+        key = positionals[1]
+    return _config_key_affects_push(key)
+
+
+def _remote_args_may_change_push(args: list[str]) -> bool:
+    """True iff one `git remote` invocation is anything but a read (`git
+    remote`, `git remote -v`, `get-url`, `show`)."""
+    positionals = [arg for arg in args if not arg.startswith("-")]
+    return bool(positionals) and positionals[0] not in _REMOTE_READ_ONLY_VERBS
+
+
+def _record_may_change_push_destination(record: dict) -> bool:
+    """True iff one git invocation can change where a later no-refspec push goes."""
+    subcommand = record["subcommand"]
+    args = _record_args(record)
+    if subcommand == "config":
+        return _config_args_may_change_push(args)
+    if subcommand == "remote":
+        return _remote_args_may_change_push(args)
+    return subcommand == "branch" and _branch_args_change_upstream(args)
+
+
+def _push_own_config_source(push_record: dict) -> str:
+    """Name the `-c` / `--config-env` on a push that can change its destination, or "".
+
+    `-c core.pager=cat` cannot. `-c push.default=matching` can, and so can a
+    `-c` whose key the guard cannot read. `--config-env` takes its value from
+    the environment, which the guard never sees.
+    """
+    for option, value in push_record["globals"]:
+        marked_value = value or ""
+        if option == "--config-env" or (
+            option == "-c" and _config_key_affects_push(marked_value.partition("=")[0])
+        ):
+            return f"{option} {marked_value.translate(_UNMARK_LIVE)}"
+    return ""
 
 
 def _branch_args_change_upstream(args: list[str]) -> bool:
@@ -2096,20 +2226,17 @@ def _push_config_from_same_command(
     command. *ordered_tokens* is _Scanned.outer_token_count: an invocation at
     or beyond it has no known place in the order and counts as running first.
     """
-    for option, value in push_record["globals"]:
-        if option in _CONFIG_GLOBAL_OPTS:
-            return f"{option} {(value or '').translate(_UNMARK_LIVE)}"
+    own_config = _push_own_config_source(push_record)
+    if own_config:
+        return own_config
     push_position = push_record["head_index"]
     for record in records:
-        subcommand = record["subcommand"]
-        if subcommand not in _PUSH_CONFIG_SUBCOMMANDS and not (
-            subcommand == "branch" and _branch_args_change_upstream(_record_args(record))
-        ):
+        if not _record_may_change_push_destination(record):
             continue
         position = record["head_index"]
         order_known = position < ordered_tokens and push_position < ordered_tokens
         if not order_known or position < push_position:
-            return f"`git {subcommand}` earlier in the same command"
+            return f"`git {record['subcommand']}` earlier in the same command"
     return ""
 
 
@@ -2256,7 +2383,13 @@ def switches_to_protected_branch_before_gated_operation(command: str) -> bool:
     if not isinstance(command, str):
         return False
     records, parsed = _marked_records(command)
-    ordered_tokens = _scan_command(command).outer_token_count if parsed else 0
+    scanned = _scan_command(command)
+    # A bare `&` puts what is in front of it in the background: it may still
+    # be running when the commands after it start, so the token order says
+    # nothing. (`&&`, `|&` and the `&` of a redirection are other tokens, or
+    # none; a quoted "&" argument is read as the operator, toward block.)
+    runs_in_background = "&" in scanned.tokens
+    ordered_tokens = scanned.outer_token_count if parsed and not runs_in_background else 0
     switch_positions: list[int | None] = []
     gated_positions: list[int | None] = []
     for record in records:

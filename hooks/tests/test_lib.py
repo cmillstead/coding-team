@@ -2733,3 +2733,72 @@ class TestShellKeywordsAndPrefixCommands:
     ])
     def test_invocations(self, command, expected):
         assert _git_lib(f"git.git_invocations({command!r})") == expected
+
+
+# ---------------------------------------------------------------------------
+# Plan Task 15, audit round 2
+# ---------------------------------------------------------------------------
+
+class TestNarrowedPushConfigRule:
+    @pytest.mark.parametrize("command", [
+        "git config --get x && git push",
+        "git config user.email a@b.c && git push",
+        "git config --list && git push",
+        "git remote -v && git push",
+        "git remote get-url origin && git push",
+        "git remote show origin && git push",
+        "git -c core.pager=cat push",
+        "git -c credential.helper= push",
+    ])
+    def test_allowed(self, command, clone_tracking_own):
+        assert _git_lib(f"git.classify_push({command!r}, {str(clone_tracking_own)!r})") == ["allow", ""]
+
+    @pytest.mark.parametrize("command,detail", [
+        ("git config push.default matching && git push", "`git config` earlier in the same command"),
+        ('git config "$KEY" v && git push', "`git config` earlier in the same command"),
+        ("git config --file f user.name x && git push", "`git config` earlier in the same command"),
+        ("git remote set-url origin x && git push", "`git remote` earlier in the same command"),
+        ("git -c push.default=upstream push", "-c push.default=upstream"),
+        ("git -c core.pager=cat -c remote.pushDefault=x push", "-c remote.pushDefault=x"),
+        ('git -c "$X" push', "-c $X"),
+        ("git --config-env=a.b=X push", "--config-env a.b=X"),
+    ])
+    def test_unreadable(self, command, detail, clone_tracking_own):
+        assert _git_lib(f"git.classify_push({command!r}, {str(clone_tracking_own)!r})") == [
+            "block_unreadable", detail,
+        ]
+
+
+class TestProxyWrapperFirstWord:
+    @pytest.mark.parametrize("command,expected", [
+        ("rtk git push origin main", [["push", ["origin", "main"]]]),
+        ("rtk proxy git push origin main", [["push", ["origin", "main"]]]),
+        ("noglob git add -A", [["add", ["-A"]]]),
+        ("if nocorrect git commit -m x; then :; fi", [["commit", ["-m", "x"]]]),
+        ("rtk grep git commit f", []),
+        ("rtk grep -c git add .", []),
+        ("rtk wc -l git push origin main", []),
+        ("noglob echo git push origin main", []),
+        ("echo rtk git push origin main", []),
+        ("echo proxy git push", []),
+        # The older wrappers are unchanged.
+        ("sudo -u bob git commit -m x", [["commit", ["-m", "x"]]]),
+        ("nice -n 10 git commit -m x", [["commit", ["-m", "x"]]]),
+    ])
+    def test_invocations(self, command, expected):
+        assert _git_lib(f"git.git_invocations({command!r})") == expected
+
+
+class TestBackgroundOperatorOrder:
+    @pytest.mark.parametrize("command,expected", [
+        ("sleep 2 && git commit -m x & git checkout main; wait", True),
+        ("git commit -m x & git checkout main", True),
+        ("git commit -m x && git checkout main", False),
+        ("git commit -m x 2>&1 && git checkout main", False),
+        ("git commit -m x &>/dev/null && git checkout main", False),
+        ("git commit -m x |& cat && git checkout main", False),
+    ])
+    def test_truth_table(self, command, expected):
+        assert _git_lib(
+            f"git.switches_to_protected_branch_before_gated_operation({command!r})"
+        ) is expected
