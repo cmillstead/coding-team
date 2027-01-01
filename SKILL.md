@@ -5,7 +5,7 @@ description: Use when starting any code task — new features, refactors, signif
 
 # /coding-team — Specialist Agent Team for Code Tasks
 
-End-to-end skill for code work: design, plan, execute, verify, ship. A specialist team collaboratively designs your feature, a planning worker produces an implementation plan, then execution runs task-by-task with two-stage review.
+End-to-end skill for code work: design, plan, execute, verify, ship. A specialist team collaboratively designs your feature, a planning worker produces an implementation plan, then execution runs task by task, with one fresh review per task and one QA review of the whole diff.
 
 ---
 
@@ -120,9 +120,9 @@ Each phase reads its detail file on entry. Do not read ahead — load only the a
 **Exit gate:** Plan passes automated review. Plan Codex `review`: Trivial/Small: skip — quantified per gate matrix in `phases/task-weight.md`, not optional. Medium/Large: RUN (required).
 
 ### Phase 5: Execution
-**Purpose:** Task-by-task implementation with audit loops.
+**Purpose:** Task-by-task implementation, each task reviewed once (`phases/audit-loop.md`).
 **Input:** Approved plan from Phase 4.
-**Output:** Implemented, tested, audited code on feature branch.
+**Output:** Implemented, tested, reviewed code on feature branch.
 **Detail:** Read `phases/execution.md`
 **Exit gate (all 4 blocking — do NOT proceed to Phase 6 until complete):**
 1. Full-suite test + lint (fresh output, not per-task). 2. `ct-qa-reviewer` via Agent tool: Trivial (1 file, ≤20 lines, no risk signals per `phases/task-weight.md`): skip. Small/Medium/Large: RUN. 3. Doc-drift scan (`phases/doc-drift-scan.md`). 4. Post-exec Codex `review` (`phases/post-execution-review.md`): Trivial: skip. Small/Medium/Large: RUN (required).
@@ -141,8 +141,8 @@ Known rationalization: "All tasks passed individually" — these 4 steps catch c
 
 **Never:**
 - Start implementation on main/master without explicit user consent
-- Skip reviews (spec compliance OR code quality)
-- Proceed with unfixed review issues
+- Skip a task's review (`phases/audit-loop.md`)
+- Proceed with a real defect unfixed. The triage table in `phases/audit-loop.md` says which findings are real defects and what happens to the others
 - Dispatch multiple task teams in parallel on same files (conflicts)
 - Make implementer read plan file (provide full text)
 - Trust agent team reports without independent verification
@@ -150,9 +150,10 @@ Known rationalization: "All tasks passed individually" — these 4 steps catch c
 - Fix bugs without root cause investigation
 - Retry the same failed approach more than 3 times
 - Performatively agree with review feedback without verifying
-- Dismiss pre-existing failures or findings — fix them or escalate, never ignore. "Pre-existing" and "not a regression" are NOT valid reasons to skip. A bug is a bug regardless of when it was introduced.
-- Silently drop findings — every scan finding, review comment, or enumerated issue must be planned (fix, defer with rationale, or false positive) and every planned task must be executed
-- When the user asks you to FIX or remediate findings: fix every finding — no agent-driven selective-fix. "Let's focus on the critical ones first" means severity sets execution ORDER (P1 → P2 → P3), not scope. Deferral is the user's decision, not the agent's. When the user asks only to SCAN, REPORT, or TRIAGE: surface all findings with severity and evidence; the user sets scope. User scoping at request time ("just P1s", "auth paths only") is NOT agent-deferral — honor it.
+- Leave a failing test because it is old — it is fixed or taken to the user
+- Leave a defect out of a report because it was there before — report every defect and label whether it is old; the triage table decides what happens to it
+- Lose a finding — one from a task review, fix look or QA gets an outcome from the triage table; one from a scan or a list the user gave you is planned (fix, defer with rationale, or false positive). Every planned task is executed
+- When the user asks you to FIX or remediate findings (a list from the user or a scan, not the pipeline's own review findings): fix every finding — no agent-driven selective-fix. "Let's focus on the critical ones first" means severity sets execution ORDER (P1 → P2 → P3), not scope. Deferral is the user's decision, not the agent's. When the user asks only to SCAN, REPORT, or TRIAGE: surface all findings with severity and evidence; the user sets scope. User scoping at request time ("just P1s", "auth paths only") is NOT agent-deferral — honor it.
 - Present findings with dispositions (fix/defer/false-positive), not tiered options or "what I'd skip" lists. "Here are three tiers of what I'd recommend" is advisor-mode: it substitutes consultancy for action. On a fix/remediation request, route all in-scope findings through agents. Known rationalization: "Here are the high-priority ones to start" — present all; let the user scope down if needed, not up.
 - Edit **instruction files** directly during Phase 5, or edit them without the active plan's frontmatter declaring the exact path under `instruction_files:` — agent definitions (`agents/`), phase files (`phases/`), prompt templates (`prompts/`), skills (`skills/`), `CLAUDE.md`, and hooks (`hooks/`) ALWAYS go through the Agent tool regardless of change size, but the Agent tool alone does not satisfy `hooks/write-guard.py` — only the plan declaration does. These control agent behavior — a 1-line change can cascade. Small source code edits (≤20 lines, 1 file) may be made directly when audit value is low. See "Phase 5 Edit Routing" table for the full routing policy. Known rationalizations: "This instruction file change is trivial" — impact surface determines routing, not perceived complexity. "These are doc-level edits, not code" — file extension does not determine delegation. "Just set the env var" — `WRITE_GUARD_ALLOW_INSTRUCTION_EDIT` is an emergency/wedge-recovery override that disarms the whole session; declaring the file in the plan's `instruction_files:` is the routine path, scoped to the named files.
 - Bypass or work around a hook that blocks or errors — hooks are structural constraints, not suggestions. If a hook blocks your action, that IS the correct behavior — comply. If a hook errors, STOP and report the error to the user. Known rationalizations: "The hook is broken/buggy, let me try a different approach" — a broken hook means the constraint system needs fixing, not bypassing. "The hook doesn't handle this case correctly" — then the hook needs updating, not circumventing. Escalate to the user, don't work around it.

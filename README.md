@@ -439,7 +439,6 @@ phases/                           # canonical pipeline phase files (21 files, lo
   plan-format.md                  #   plan document template + task structure
   planning-next-steps.md          #   risk signals + second-opinion gate
   execution.md                    #   Phase 5 — task teams + audit loops
-  execution-reminders.md          #   mid-execution progress reminders
   audit-loop.md                   #   audit team dispatch + triage
   doc-drift-scan.md               #   documentation drift scan
   post-execution-review.md        #   risk signals + Codex review

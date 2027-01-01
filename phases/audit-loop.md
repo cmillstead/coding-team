@@ -1,77 +1,61 @@
-# Audit Loop
+# Review Loop
 
-## Audit Team Dispatch
+> Loaded from `phases/execution.md` once per task. When the task has ended here, go back to the "Close the task" step there.
 
-After the completeness check passes and implementer reports DONE or DONE_WITH_CONCERNS:
+Every task gets one fresh review, whatever its tier: one round, then triage, one fix, and one look at the fix diff. More rounds cost more than they find. In the job that led to this design, later rounds mostly raised hardening and nits, and the fix rounds created almost as many defects as the first builds had.
 
-1. Record HEAD_SHA, collect modified files list (git diff --name-only BASE..HEAD).
-   Also run `mcp__codesight__query` with operation `get-changes` and params `{repoPath: "<working directory>", gitRef: "BASE..HEAD", includeImpact: true}` to get a symbol-level diff with downstream impact analysis. Pass BOTH the file list AND the symbol-level changes to each auditor.
-   After recording changes, run `mcp__codesight__query` with operation `invalidate-cache` for the repo so auditors see fresh symbol data reflecting the implementer's commits.
-   **Pre-compute for spec reviewer:** Run `git log --oneline BASE..HEAD` and include the output in the spec reviewer's `## Git History` section. The spec reviewer has no Bash tool — it cannot run git commands itself.
-   Also paste the implementer's DONE report verbatim into the spec reviewer's `## What Implementer Claims They Built` section, including its `Pre-fix RED evidence` field in full. An empty or missing section makes the spec reviewer FAIL every task, since it has nothing to check TDD discipline against.
-2. Dispatch audit agents IN PARALLEL via Agent tool (spec reviewer and simplify auditor as read-only Explore; harden auditor and harness engineer as general-purpose to allow Bash tool access). Each auditor is dispatched backgrounded (default); record the `agentId` returned by each dispatch — step 3 uses it to reap:
-   a. Spec reviewer (see ~/.claude/agents/ct-spec-reviewer.md) — "does it match the spec? was TDD followed? is the pre-fix RED evidence present and sound?"
-   b. Simplify auditor (see ~/.claude/agents/ct-simplify-auditor.md) — "is there a simpler way?"
-   c. Harden auditor (see ~/.claude/agents/ct-harden-auditor.md) — "what would an attacker try?"
-   d. Prompt-craft auditor (see ~/.claude/agents/ct-prompt-craft-auditor.md) — triggers when BOTH:
-      (i) Task has PROMPT_CRAFT_ADVISORY annotation, AND
-      (ii) Modified files include at least 1 file matching: `phases/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `SKILL.md`, `CLAUDE.md`, `memory/*.md`
-      Both conditions required (belt and suspenders). If either is missing, skip this auditor.
-   e. Harness engineer (see ~/.claude/agents/ct-harness-engineer.md) — triggers when modified files include at least 1 file matching: `settings.json`, `hooks/*`, `rules/*`, `*.claude/CLAUDE.md`, `agents/*.md`
-      Dispatch as general-purpose (needs Bash for hook inspection). If no harness files in the diff, skip.
-3. **Reap this round's auditors (before triage).** Once every auditor dispatched this round has reported its findings (completed or gone idle), `TaskStop` each one by the `agentId` returned in its dispatch result (`TaskStop` accepts a backgrounded subagent's `agentId`, not only agent-team teammates). Auditors are read-only — their work is done the moment findings are in hand, so stopping them here prevents finished audit subagents from accumulating across rounds and across tasks (the finished-agents-block-session-exit bug). Auditors stay backgrounded and parallel during the round; only this post-collection reap is added. Applies the same collect-then-`TaskStop` shutdown intent used in team mode by `skills/parallel-fix/SKILL.md`, `skills/debug/SKILL.md`, and `phases/design-team-lifecycle.md`, here to backgrounded subagents. `TaskStop` on an already-finished agent is a safe no-op.
-4. Triage findings (see Audit Triage below)
-5. If findings to fix → dispatch new implementer to fix → re-audit (max 3 rounds)
-   Fresh audit agents each round — don't reuse. Each re-audit round reaps its own auditors the same way (step 3) once its findings are collected, so the loop doesn't reintroduce accumulation.
-   After the implementer applies audit fixes: re-run tests to verify fixes didn't introduce regressions. This is mandatory.
+## The loop
 
-   **Before patching a finding (construction over policing):** can the possibility be deleted instead — a structure change, not a detector? Patch-the-instance is the fallback, not the default. (see `reference/process-rules-enforcement-design.md`)
-   **A frozen rule that proves unbuildable (purpose over letter):** satisfy its purpose by other mechanical means and log the amendment — never waive it, never quietly patch the letter. (see `reference/process-rules-enforcement-design.md`)
+1. **Build.** Record the base commit (`git rev-parse HEAD`) and dispatch the implementer (`phases/execution.md`).
+2. **Check the report.** Every listed item is done, the work is committed, and no worktree has new dirt. `phases/execution.md` says how to check each of these.
+3. **Dispatch one fresh reviewer**, `subagent_type: "Coding Team Spec Reviewer"`. First run `mcp__codesight__query` with operation `invalidate-cache` for the repo, so that the reviewer sees the new symbols. The brief carries:
+   - the full task text
+   - the implementer's report, verbatim, including its `Pre-fix RED evidence`. Without it the reviewer cannot tell missing evidence from a missing attachment.
+   - the repo path and the commit range, `BASE..HEAD`
+   - the plan's context brief and its project-specific criteria
+   - a scratch path: a new, empty directory outside the repo, given as an absolute path
+4. **The reviewer works** in the scratch path: it checks the spec, whether the tests can fail, and safety, and it runs the code to see what it writes. When it is done, HEAD and `git status` in the repo are what they were before. If they are not, stop and find out what changed.
+5. **Triage** every finding with the table below.
+6. **Fix.** If anything was accepted, dispatch one implementer with only those items. Afterwards re-run the tests, because a fix can break something else. If nothing was accepted, the task ends here.
+7. **Look at the fix diff once.** Dispatch a fresh reviewer of the same type. Its brief holds the accepted items, the fixer's report, the commit range of the fix alone, and a new scratch path, and says that this is a fix look. Triage what it raises with the same table. The task then ends. A real defect seen in this look is corrected (by an implementer, or by you within the edit limits in `phases/execution.md`), you check the correction yourself and re-run the tests, and the item is named in the final QA brief. No further review round opens.
 
-   **Same-class sweep (after any generating class is named in triage):** When triage names a generating class (or an implementer fixes a security finding — a special case of a named class), dispatch a follow-up search before re-audit:
-   - Use `mcp__codesight__query` with operation `search-references` or `search-text` to find all analogous call sites
-   - If the fix created a shared utility (sanitizer, validator), verify it's called at ALL expected sites
-   - Flag unprotected sites as new findings for the next fix round
-   This prevents the Case 23 pattern: fixing 1 of N instances while N-1 remain vulnerable.
+## Triage
 
-**Audit agents MUST be read-only (Explore) — except harden auditor which needs Bash for dependency audit commands.** This prevents reviewers from silently "fixing" things instead of flagging them. The separation between finding and fixing is the whole point.
+Check a finding against the code before you accept it. One that turns out to be wrong is recorded as false, with what you checked, and goes no further.
 
-**Fresh audit teammates each round.** Don't reuse auditors — carried context biases toward "already checked" areas.
+| Outcome | Meaning | Action |
+|---|---|---|
+| Real defect | Wrong behaviour on a realistic input in what this task built or changed; a missed requirement; or a test that cannot fail for a behaviour this task changed | Fix now |
+| Hardening, or a problem that was there before and is outside the task | Needs an input that does not occur in normal use, or is not this task's work | Tracker item. If it can lose data or open a security hole, also tell the user now |
+| Nit | Wording or tidiness, no behaviour change | Drop |
 
-**Zero-findings scrutiny:** If any auditor reports zero findings on a diff
-touching 5+ files or 200+ changed lines, verify the auditor actually
-read the files (check for file:line references in methodology). "Zero
-findings" on a large diff may indicate the auditor ran but didn't engage.
-Re-dispatch once with: "Your previous review found zero findings on a
-N-file/N-line diff. Confirm by citing specific code sections you reviewed."
+The reviewer suggests an outcome; you decide it. A failing test is not a matter for this table: it is fixed or taken to the user, however old it is.
 
-## Audit Triage
+**Same shape twice.** When a second finding has the same shape as an earlier one, name the class before fixing either, then look for its siblings with `mcp__codesight__query` (`search-references` or `search-text`). Do the same after a single security fix; if that fix added a shared validator or sanitizer, check that every place that needs it calls it. Siblings go through the same table.
 
-Read ~/.claude/reference/user-facing-translation.md before writing any of the user-facing reports in this section.
+**Prefer removing the possibility over detecting it.** Before a finding is patched, ask whether a change of structure makes the mistake impossible. A check that catches it is the second choice.
 
-After collecting findings from all auditors:
+**A rule that cannot be built** is met by its purpose, through other mechanical means, and the change is logged. It is not waived, and its wording is not quietly altered.
 
-**Generator trigger (before any fix is dispatched):** the second finding that rhymes with a prior one (same shape, different site) STOPS instance-fixing — name the generating class first, then run the same-class sweep (Audit Team Dispatch, step 5) to find every instance of that class. Fires on ANY repeated finding type, not only security. Naming the class is the trigger; the sweep is its execution — two halves of one mechanism, not a sibling rule. (see `reference/process-rules-enforcement-design.md`)
+The reasoning behind these three is in `reference/process-rules-enforcement-design.md`.
 
-**Decision-memo for user rulings:** when surfacing a finding, defer, or scope question to the user for a ruling (the budget check, BLOCKED auditors, and loop-cap escalation below are all such surfaces), write it as a decision memo — options, recommendation, verified evidence (checked against code, not memory), and what was already ruled; format: `reference/process-rules-enforcement-design.md`.
+## When to go to the user
 
-**Refactor gate:** For any finding categorized as "refactor" (not a bug or security issue), apply this bar: *"Would a senior engineer say this is clearly wrong, not just imperfect?"* Reject style preferences and marginal improvements.
+Read `~/.claude/reference/user-facing-translation.md` before writing to the user. Ask for a ruling as a decision memo: the options, a recommendation, evidence checked against the code, and what was already ruled (format in `reference/process-rules-enforcement-design.md`).
 
-**Severity routing:**
-- **Critical/High** — implementer fixes immediately, re-audit
-- **Medium** — include in next fix round
-- **Low/Cosmetic** — fix inline if trivial, otherwise note in completion summary and skip
+- **The fixes grow.** If they add 30% or more to the original diff, ask the user whether to go on or to move some items to the tracker.
+- **The reviewer reports `Status: BLOCKED`.** Give it the missing context and send it again. That is not a second round. If it is still blocked after 2 retries, take its reason to the user.
 
-**Budget check:** If fix rounds add 30%+ to the original implementation diff, surface this to the user: "Fix rounds have grown to N% of the original diff. All findings are still planned. Want to defer any medium/low findings to a follow-up?" The user decides what to defer — the agent does not auto-skip. Known rationalization: "tighten scope" — scope tightening is the user's decision, not an automatic budget optimization.
+## Review runs on this repo's own hooks
 
-**Drift check (between audit rounds):** Before spawning the next audit round, re-read the original task description. If findings are pulling into unrelated areas or scope has expanded beyond the task, re-scope or exit the audit loop.
+This section applies to every run by the reviewer, the fix look or QA when the code under review is the hooks of the coding-team repo itself. Those hooks write to fixed places outside the scratch directory, and a test run has written to real logs before. On top of the scratch `HOME` and `TMPDIR` that every review run uses:
 
-**BLOCKED auditors:** If any auditor reports Status: BLOCKED, do NOT proceed to the fix round. Investigate the blocker — usually missing files, empty file list, or insufficient context. Re-dispatch the blocked auditor with additional context (e.g., read the missing files and include their contents). If the blocker persists after 2 retries, surface to the user with the BLOCKED reason.
+1. The scratch `HOME` holds a copy of the hooks at `.claude/hooks`, made with `git archive`. Some tests load a hook from there and others from the scratch repo, so apply a mutation to both copies.
+2. Each run has a new session id that no live session uses, set in `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID` and `SESSION_ID`. `hooks/_lib/state.py` reads all three; check there that the list is still complete.
+3. Set `CT_CI_WATCH_DISABLE=1`.
+4. Leave out `hooks/tests/test_prompt_dispatcher.py`. It has fixed real paths.
+5. Before and after the run, record the names, sizes and change times in `~/.claude/ci-watch/`, `~/.claude/security/`, `~/.claude/logs/`, `~/.config/codesight-mcp/`, `~/.claude/harness-metrics.jsonl` and `/tmp`, including `/tmp/ci-watch-failures-*`. These are the real paths, not the ones under the scratch `HOME`.
 
-## Audit Loop Exit
+Other open sessions write to the same places, so a change alone proves nothing. Look for the run's session id or its scratch paths in the added lines. State files in `/tmp` carry the first 12 hex digits of the SHA-256 of the session id in their name, not the id itself.
 
-Exit when ANY are true:
-1. **Clean audit** — all auditors report zero findings
-2. **Low-only round** — all remaining findings are low severity, fix inline
-3. **Loop cap reached** — 3 audit rounds completed. Fix remaining critical/high inline, log unresolved medium/low in completion summary.
-   **Cross-model escalation:** If medium+ findings remain unresolved AND `command -v codex >/dev/null 2>&1` succeeds, run a Codex `challenge` on the diff and triage any new findings. See `phases/task-weight.md` for the canonical Codex challenge principle. If Codex is unavailable, proceed.
+Stop and tell the user if the run made a change, if a file under `ci-watch` is gone, or if a change cannot be explained. A reviewer does this by ending its runs and putting it at the top of its report; the orchestrator then tells the user. Delete nothing in `/tmp` that the run did not create.

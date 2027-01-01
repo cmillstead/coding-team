@@ -30,7 +30,7 @@ Read ~/.claude/reference/user-facing-translation.md before writing this report t
 | All tests pass | Fresh test run output in this message | Run tests now |
 | Linter clean | Fresh lint output in this message | Run linter now |
 | Plan tasks complete | All tasks in plan have commits or explicit skip rationale | List gaps |
-| All worktrees clean | For EVERY worktree (`git worktree list --porcelain`, not just the current checkout — a big feature may have built in a linked worktree while the plan lives in the main one), `git -C <worktree> status --porcelain --untracked-files=all` is clean — excluding the active plan file ONLY in the worktree that physically holds it; a `docs/plans/<same-name>.md` dirty in any OTHER worktree is a different physical file and is real work (`--untracked-files=all` REQUIRED — default collapses an untracked dir to `?? docs/` and can hide the plan) | Commit or discard uncommitted work in the named worktree before marking the plan complete |
+| All worktrees clean | For EVERY worktree (`git worktree list --porcelain`, not just the current checkout — a big feature may have built in a linked worktree while the plan lives in the main one), `git -C <worktree> status --porcelain --untracked-files=all` shows nothing new since the plan was armed, by the rules in `phases/execution.md` step 4 "Check the report": paths that were already dirty then do not count, and the active plan file is excluded only in the worktree that physically holds it | Commit or discard the new work in the named worktree before marking the plan complete |
 | Feature branch exists | Not on main/master | Cannot proceed — create branch first |
 
 Produce any missing deliverables before opening the gate. Max 2 attempts per missing item, then warn the user and proceed anyway.
@@ -55,7 +55,7 @@ Which option?
    - **Keep as-is:** report branch name and worktree path, done
    - **Discard:** require user to type "discard" to confirm -> delete branch -> cleanup worktree
 
-**Never** proceed with failing tests, merge without verifying, delete work without confirmation, or dismiss failures/findings as "pre-existing" or "not our problem." A bug is a bug regardless of when it was introduced.
+**Never** proceed with failing tests, merge without verifying, or delete work without confirmation. A failing test is fixed or taken to the user, however old it is. Every review finding has an outcome from the triage table in `phases/audit-loop.md`; an old one is tracked, not left out.
 
 7. **Final: mark plan complete.** After the user has selected and executed a completion option (merge/PR/keep/discard), edit the active plan file's frontmatter using the Edit tool: change `status: in-progress` to `status: complete`. This deactivates the write-guard and lifecycle gates for any future Phase 5 work in this repo.
 
@@ -81,29 +81,29 @@ When CI fails, read `phases/ci-fix-protocol.md` and follow its instructions. Key
 - **Effective Trivial:** SKIP the completion summary. The matrix specifies "SKIP at Trivial" — do not produce a summary file.
 - **Effective Small/Medium/Large:** Produce the summary below.
 
-After all tasks, produce a summary that includes audit findings across all rounds:
+After all tasks, produce a summary that covers the findings of every review (per task, fix looks, QA):
 
 ```
 ## Completion Summary
 
-**Audit rounds:** N of 3 max
-**Exit reason:** clean audit | low-only round | loop cap
+**Tasks reviewed:** N of N
+**Real defects fixed:** N
 
 ### Recurring patterns
-- [pattern]: appeared N times across rounds, severity, resolution
+- [pattern]: appeared N times across tasks, resolution
 - [pattern]: ...
 
-### Unresolved (low severity, deferred)
-- [finding]: reason deferred
+### Tracker items opened (hardening, and problems that were there before)
+- [tracker id]: [finding]
 
-### Out-of-scope observations
-- [anything auditors flagged outside the task scope]
+### Corrected after the QA fix look (checked by the orchestrator only)
+- [finding]: [correction]
 
 ### Gates not run
 - [At Trivial/Small:] Codex `challenge` skipped per the matrix — `/second-opinion challenge` runs it on this diff. Report only, never ask (`phases/task-weight.md`).
 ```
 
-Recurring patterns are the signal — if the same finding type appears across multiple tasks or rounds, it indicates a systemic issue worth noting for future work.
+Recurring patterns are the signal — if the same finding type appears across multiple tasks, it indicates a systemic issue worth noting for future work.
 
 **Persistence:** The completion summary is incorporated into the retrospective document when the user runs `/retrospective`. If the user skips the retrospective, save the completion summary as a standalone file: determine `$REPO_ROOT` via `git rev-parse --show-toplevel`, create `$REPO_ROOT/docs/retros/` if needed using Bash tool (`mkdir -p`), and write the summary to `$REPO_ROOT/docs/retros/YYYY-MM-DD-<feature-slug>-completion.md` using the Write tool. Do NOT skip saving — completion summaries contain audit patterns that inform future planning.
 
@@ -163,7 +163,7 @@ Read `phases/completion-reference.md` and follow its Decision Log instructions �
 ## Session Complete
 
 **Before printing the block below, reap any Phase-5 agents still alive** so finished agents don't block session exit (this runs for every tier and every completion option — merge / PR / keep / discard):
-- **Subagent mode (Agent tool):** `TaskStop` each Phase-5 subagent still running or idle — implementer(s), auditors, QA reviewer — by the `agentId` returned in each agent's dispatch result. The per-round auditor reap in `phases/audit-loop.md` handles most auditors; this is the backstop that also catches a lingering implementer or QA reviewer.
+- **Subagent mode (Agent tool):** `TaskStop` each Phase-5 subagent still running or idle — implementers, reviewers, QA reviewer — by the `agentId` returned in each agent's dispatch result.
 - **Agent-team mode:** `TaskStop` each remaining teammate by ID, then lead-only team cleanup, mirroring the shutdown steps in `phases/design-team-lifecycle.md`, `skills/parallel-fix/SKILL.md`, and `skills/debug/SKILL.md`.
 
 `TaskStop` on an already-finished agent is a safe no-op.

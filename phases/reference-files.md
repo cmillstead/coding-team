@@ -47,7 +47,7 @@ Loaded on demand by the skill router. Not needed during active phase work.
 
 | File | Extracted from | Purpose |
 |------|---------------|---------|
-| `phases/audit-loop.md` | execution.md | Audit team dispatch, triage, and loop exit |
+| `phases/audit-loop.md` | execution.md | The review loop: one review per task, triage, one fix, one look at the fix; safeguards for review runs on this repo's hooks |
 | `phases/design-team-lifecycle.md` | design-team.md | Agent teams lifecycle details |
 | `phases/doc-drift-scan.md` | execution.md | Documentation drift scan |
 | `phases/memory-nudge.md` | completion.md | Session learning extraction |
@@ -63,7 +63,7 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | `agents/reference/harness-engineer-reference.md` | ct-harness-engineer.md | Report template, Phase 5 auditor protocol, hook design protocol |
 | `reference/codesight-fallback.md` | ct-spec-reviewer.md, ct-harden-auditor.md, ct-simplify-auditor.md, ct-qa-reviewer.md, ct-harness-engineer.md | codesight MCP retry-once-then-degrade protocol |
 | `reference/finding-integrity.md` | ct-spec-reviewer.md, ct-harden-auditor.md, ct-simplify-auditor.md, ct-qa-reviewer.md, ct-prompt-craft-auditor.md, ct-harness-engineer.md | Finding Integrity + BLOCKED protocol |
-| `reference/mcp-resilience.md` | ct-spec-reviewer.md, ct-harden-auditor.md, ct-simplify-auditor.md, ct-qa-reviewer.md, ct-harness-engineer.md | Repo-wide MCP retry-once-then-degrade rule that codesight-fallback instantiates |
+| `reference/mcp-resilience.md` | ct-harden-auditor.md, ct-simplify-auditor.md, ct-harness-engineer.md | Repo-wide MCP retry-once-then-degrade rule that codesight-fallback instantiates |
 | `reference/test-files.md` | ct-qa-reviewer.md, ct-spec-reviewer.md, SKILL.md, skills/tdd/SKILL.md | Test file rules — real implementations, no mocks |
 | `reference/dark-features.md` | ct-implementer.md | Dark feature detection — verify every new feature is reachable from ≥1 entry point |
 | `reference/engram-cli.md` | global CLAUDE.md | Engram knowledge-graph CLI command reference |
@@ -72,7 +72,6 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | `reference/process-rules-enforcement-design.md` | planning.md, audit-loop.md, execution.md (gate lines) | Bodies of the six M2.0 process rules + purpose-over-letter; decision-memo format; proportionality exemption |
 | `skills/debug/reference.md` | debug/SKILL.md | Pattern-analysis signature table, after-3-failed-fixes detail |
 | `phases/completion-reference.md` | completion.md | Decision Log (tier gate, decision-record template) |
-| `phases/execution-reference.md` | execution.md | Implementer Status Protocol; reminders, gates, and debugging protocol |
 | `phases/planning-reference.md` | planning.md | Code Intelligence tool table |
 | `agents/reference/ct-implementer-reference.md` | ct-implementer.md | Code organization, escalation, and self-review checklist |
 
@@ -81,11 +80,16 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | File | Purpose |
 |------|---------|
 | `agents/ct-implementer.md` | Implementer (task team member) — writes code, tests, and commits using TDD discipline |
-| `agents/ct-spec-reviewer.md` | Spec compliance + TDD verification (read-only) |
-| `agents/ct-simplify-auditor.md` | Simplify auditor — unnecessary complexity, dead code, naming issues (read-only) |
-| `agents/ct-harden-auditor.md` | Harden auditor — security vulnerabilities, resilience gaps, dependency risks (needs Bash) |
-| `agents/ct-qa-reviewer.md` | Feature-level QA review after all tasks complete — integration, edge cases, dark features, test coverage gaps (read-only) |
-| `agents/ct-prompt-craft-auditor.md` | Prompt-craft auditor — CC instruction quality (read-only, conditional) |
-| `agents/ct-harness-engineer.md` | Harness engineer — hooks, rules, settings, constraint promotion, maturity (read-write for audit commands) |
+| `agents/ct-spec-reviewer.md` | The one reviewer of each task, and of the fix diff — spec, tests that can fail, safety (Bash for a scratch copy, no edit tools) |
+| `agents/ct-qa-reviewer.md` | Feature-level QA review after all tasks complete — integration, edge cases, dark features, test coverage gaps (Bash for a scratch copy, no edit tools) |
+| `agents/ct-harness-engineer.md` | Harness engineer — hooks, rules, settings, constraint promotion, maturity (Bash for audit commands). For harness audits and hook design, not a per-task reviewer |
 | `agents/ct-spec-doc-reviewer.md` | Design doc reviewer — completeness, consistency, readiness for planning (read-only) |
 | `agents/ct-plan-doc-reviewer.md` | Plan doc reviewer — completeness, spec alignment, task decomposition, finding coverage (read-only) |
+
+**Parked agents** (not dispatched by any phase; kept until the trial of the one-review loop is decided, TRK-272):
+
+| File | Was |
+|------|-----|
+| `agents/ct-simplify-auditor.md` | Simplify auditor. Its rule on guards now lives in `agents/ct-spec-reviewer.md` |
+| `agents/ct-harden-auditor.md` | Harden auditor. Its questions are now part of `agents/ct-spec-reviewer.md` |
+| `agents/ct-prompt-craft-auditor.md` | Prompt-craft auditor. Instruction files are now reviewed by `agents/ct-spec-reviewer.md` |
