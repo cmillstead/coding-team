@@ -4,6 +4,30 @@ Written 2026-12-30 (session clock ~2026-12-31 UTC) because the user asked to com
 Resume by reading this file, then the plan. Do not trust this file for mutable state:
 re-run the Step "Verify state first" commands.
 
+## UPDATE 2027-01-01 — ALL PHASE 5 GATES DONE (this supersedes the "Phase 5 exit gates" list below)
+
+HEAD is `d126eeb` (pre-review audit fixes: six of seven findings from `/private/tmp/claude-501/s/565825594765/scratchpad/preflight/REPORT.md`; the seventh, V6, is on TRK-322). Not pushed, no PR. Checked by the orchestrator at `d126eeb`: full suite `3652 passed, 0 failed, 19 skipped, 1 xfailed`; ruff clean; `probe-live-hooks: PASS`. Full suite at `914f376` was `3405 passed, 0 failed`. Codex whole-diff review (`codex review --base main`, round 1 of 1) at `d126eeb`: no findings; telemetry logged; `- [x] Second-opinion review` ticked in the plan. Leftovers noted on TRK-280 and TRK-322.
+
+New live behaviour from `d126eeb`: `git add` with globs, braces or `:`-magic paths is blocked (name the files); abbreviated `--all`/`--update`/`--pathspec-*` flags are read as git reads them; brace/glob names in a push are blocked; the docs-only / pointer-only exemption applies only to a lone `git commit` with no pathspec and no `-a/-i/-o/-p` (so `git add x && git commit …` in one line needs passing test and lint runs); exempt commits now need a parseable `-m "type: …"` message.
+
+ONLY REMAINING: Phase 6 — present the 4 completion options to the user; `/release` only on the user's explicit word; then flip the plan to `status: complete`; then the post-merge steps below.
+
+## CURRENT STATE (2026-12-31 — read after the update above; it supersedes the task table rows for 17–19)
+
+All 19 plan tasks are built and committed. Branch `chore/tune-up-repair-or-remove`, not pushed, no PR. Commits since Task 16: `d637f95` Task 17 build, `9a64996` Task 17 audit fixes, `7aad711` Task 18, `d889987` Task 19, `914f376` whole-branch QA fixes (HEAD at the time of writing; this handoff edit is uncommitted unless `git status` is clean).
+
+Phase 5 exit gates:
+1. Full suite + lint: last full run I READ was at `d889987`: `3387 passed, 0 failed, 19 skipped, 1 xfailed`. A full run at `914f376` was started in the background (task `b5la6kty6`); its result has NOT been read. Re-run if unsure: `python3 -m pytest -q /Users/cevin/.claude/skills/coding-team --rootdir /Users/cevin/.claude/skills/coding-team` (takes about 10 minutes; it may be moved to the background, which is fine for reading the result but does NOT count for the commit gate). Then `ruff check /Users/cevin/.claude/skills/coding-team` and `bash /Users/cevin/.claude/skills/coding-team/scripts/probe-live-hooks.sh` (one transient FAIL was seen on the non-repo hook `session-capture-check.py: timeout after 5s`; a re-run passed).
+2. QA reviewer on the whole diff: DONE (one must-fix + cleanup, fixed in `914f376`; follow-ups on TRK-322 and TRK-271).
+3. Doc-drift scan: counted as done by the QA review's dangling-reference and instruction-vs-guard sections plus Task 19 (orchestrator decision, told to the user).
+4. Codex whole-diff review (`/second-opinion review`, required): NOT yet dispatched. Its mandatory pre-flight pattern check was delegated to a read-only agent (id `a70b3e9e687e0fa01`; report at `/private/tmp/claude-501/s/565825594765/scratchpad/preflight/REPORT.md`, diff at `…/preflight/branch.diff`). Next: read that report; fix any VIOLATION through an implementer; then run `codex review --base main` from the repo root with output captured to a scratchpad file (see `skills/second-opinion/reference.md` for the exact command; `codex exec` needs `< /dev/null`); validate every finding path exists in this repo; triage (real defect in what the branch built → fix via implementer; hardening/older → tracker; nit → drop); at most 2 Codex rounds; emit the run telemetry record (`harness codex --log`, see reference.md "Learning Capture" step 4); tick `- [ ] Second-opinion review` in the plan.
+
+THE COMMIT GATE IS NOW STRICT (live in every session): a commit or push needs the MOST RECENT test run and the MOST RECENT lint run of the session to have finished with exit 0 as plain foreground commands (no pipe, no `;`, not backgrounded, not timed out). Recipe before any commit, including a docs commit when the repo has staged code: `python3 -m pytest -q /Users/cevin/.claude/skills/coding-team/hooks/tests/test_posttooluse_dispatcher.py` (51 tests, foreground), then `ruff check /Users/cevin/.claude/skills/coding-team`, then commit. A subagent's or a backgrounded failing/in-flight run in the same session re-locks the gate (state is per session; TRK-322).
+
+Then Phase 6: present the 4 completion options; `/release` only on the user's explicit word; flip the plan to `status: complete`. After merge: the `~/.claude` session work on TRK-271 (pointer bump, `scripts/deploy.sh` to prune three dangling hook links, dead `GIT_SAFETY_ALLOW_COMPOUND` env + auto-mode rule — the rule removal needs the user's explicit word, stale "git pull is not gated" line in `~/.claude/CLAUDE.md`), memory-note updates, `track move TRK-268 done` only when merged and live. Then TRK-272 (with TRK-269 folded in), TRK-270, TRK-280. Another session's request to add a routing row to SKILL.md waits until this branch merges.
+
+User-visible behaviour changes to mention at hand-off: every Bash call is about 47 ms slower (guard runs after each call); the full suite now takes about 10 minutes; unusual test runners (`tox`, custom scripts, `cd x; pytest`) no longer count — use `make test`/`npm run test` or an `&&` chain; I re-added a "pre-existing is not a reason to commit" line to the gate's block text (my call, user informed, no objection recorded).
+
 ## Task
 
 Bring coding-team up to date for current models. User-chosen order (2026-12-30):
