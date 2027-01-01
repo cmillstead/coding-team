@@ -1,53 +1,43 @@
 # Phase 3: Spec Review
 
-The design doc was already approved in Phase 2 (`phases/design-team.md`). This phase WRITES that
-approved design up as a spec and reviews it — it does not re-approve it. Approving the same design a
-third time (approach in Phase 1, design doc in Phase 2, spec here) elicits no new preference and
-stalls the pipeline.
+You write the approved design up as a spec and have it reviewed. The user approved the design in Phase 2, so this phase does not ask for approval again: a third question about the same design brings out nothing new and stops the work.
 
-## Steps
+## 1. Write the spec
 
-1. Write spec to `docs/plans/YYYY-MM-DD-<feature>-design.md` (always in the **main repo root**, not a worktree)
-2. **Seam ownership** — for any two-agent split, the spec MUST name which agent OWNS the interface/seam between them (the shared file, data contract, or API boundary). An unowned agent↔agent seam fails every run even when both halves are individually correct. If the seam is unnamed, fix the spec before continuing.
-3. **Spec-doc reviewer tier gate (PLANNED tier — this phase runs pre-diff, before any
-   implementation exists, so no effective-tier recompute is available yet):**
-   - Trivial/Small SKIP the spec-doc reviewer. Small inlines a design note instead of a
-     heavyweight spec; no separate reviewer dispatch is needed.
-   - Medium/Large RUN it: dispatch spec-document-reviewer via Agent tool
-     (subagent_type: Explore). See `~/.claude/agents/ct-spec-doc-reviewer.md`. Gate matrix:
-     `phases/task-weight.md`.
-4. If Issues Found: fix, re-dispatch, repeat (max 3 iterations, then surface to user)
-5. If Approved: continue to the Second-Opinion Gate below.
+Save it to `docs/plans/YYYY-MM-DD-<feature>-design.md` in the **main repo root**, not in a worktree.
 
-## Second-Opinion Gate (before Phase 4)
+**Name the owner of every seam.** Where two agents will build two sides of something, the spec says which one owns what lies between them: the shared file, the data contract or the API boundary. Without an owner each half can be right and the whole still fails. Add a missing owner before you go on.
 
-1. Run: `command -v codex >/dev/null 2>&1` to check if Codex CLI is available.
-2. Check if the spec introduces new architecture: new services, new data flows, new external integrations, or new database schemas.
-3. **If Codex is available AND new architecture was detected in step 2**, RUN it — do not ask. The
-   architecture signal is the trigger; catching issues here is cheaper than after the plan is
-   written, and that tradeoff is already decided. Print one line naming what triggered it:
+## 2. One review, one fix
 
-> This spec introduces new [services/data flows/integrations] — running `/second-opinion consult` before planning.
+There is no diff yet, so the planned tier decides (`phases/task-weight.md`).
 
-   Then run `/second-opinion consult "Review this design spec for architectural risks, missing edge cases, and unstated assumptions: <spec-file-path>"`. Triage any findings into the spec, then continue.
+| Planned tier | What to do |
+|---|---|
+| Medium, Large | Review the spec as below |
+| Trivial, Small | No spec review. Small has a design note in the plan instead of a spec |
 
-If Codex is unavailable, or no new architecture was detected, skip silently and continue.
+1. Dispatch one reviewer, `subagent_type: "Coding Team Spec Doc Reviewer"` (`agents/ct-spec-doc-reviewer.md`), with the path of the spec and the working directory. If it reports BLOCKED, give it what is missing and send it again; that is not a second review.
+2. Check each finding against the spec and fix the ones that hold. One that is false gets its reason in writing. So does one you would defer, and it counts as still open.
+3. There is no second review. What is still open after your fix goes to the user, with your recommendation.
 
----
+## 3. Codex, when the architecture is new
 
-## Next Steps
+This is the case if the spec brings in a new service, a new data flow, a new external integration or a new database schema. Codex is then asked before the plan exists, because a flaw in the architecture is cheaper to fix now. That is decided, so do not ask.
 
-After the spec is written and reviewed, print this block VERBATIM (substitute the actual date and feature name for the path):
+1. Check that Codex is there: `command -v codex >/dev/null 2>&1`. If it is not, or nothing in the architecture is new, go on with step 4 without comment.
+2. Print what led to it:
 
-> ---
->
-> **Spec written and reviewed — saved to `docs/plans/<actual-path>`.**
->
-> **Continuing to Phase 4** — producing the implementation plan.
->
-> [Only if context `used_percentage` is above 60%:]
-> **Context at N%.** Clear first: `/clear` then `/coding-team continue`
->
-> ---
+> This spec introduces new [services / data flows / integrations / schemas]. Running `/second-opinion consult` before planning.
 
-**Final step — enter Phase 4.** The design approval that authorizes this work was given in Phase 2; this phase adds no gate of its own. Read `phases/planning.md` now and execute its first step. Do not re-summarize the spec and do not wait for a go-ahead phrase. **If the tier gate at the top of this file routed this task past the next phase, that routing wins** — enter the phase it named instead. If the user spontaneously asks for spec changes, stay in this phase and revise — but do not solicit that request.
+3. Run `/second-opinion consult "Review this design spec for architectural risks, missing edge cases, and unstated assumptions: <spec path>"`, and work the findings that hold into the spec.
+
+## 4. Hand over to Phase 4
+
+Print this:
+
+> **Spec written and reviewed: `docs/plans/<actual path>`.** Continuing with Phase 4, the implementation plan.
+
+Then go straight on. Do not summarise the spec and do not wait for a word to proceed. If the user asks for a change to the spec on their own, stay in this phase and make it, but do not invite it.
+
+Read `phases/planning.md` now and start with its first step.

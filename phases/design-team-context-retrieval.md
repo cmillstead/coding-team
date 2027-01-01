@@ -1,62 +1,42 @@
 # Design Team: Context Retrieval
 
-Loaded on demand by `phases/design-team.md`. Procedural steps for gathering team memory, episode context, golden principles, and code style before spawning design workers.
+> Loaded from `phases/design-team.md`, before the Team Leader is dispatched. Go back there with what you found.
 
-## Episode & Context Retrieval
+Collect what earlier sessions learned, so that the design does not repeat a known mistake. What you find goes into the Team Leader's prompt, and the Team Leader passes the relevant parts to each specialist. It is advice: it informs the analysis and does not limit it.
 
-Before spawning workers, retrieve relevant context from prior sessions. Two sources: project-local team memory and vault episodes.
+If a source is missing or gives nothing useful, leave its section out and say so in one line of your status. Pass on only what you read: a made-up lesson sends the design around a problem that does not exist.
 
-### Project team memory
+## Project team memory
 
-```bash
-REPO_ROOT=$(git rev-parse --show-toplevel)
-```
+Read `docs/team-memory.md` in the root of the project repo (`git rev-parse --show-toplevel`), if it exists. Pass its contents on under the heading `## Team Memory`. If it does not exist, leave it that way: `phases/memory-nudge.md` creates it at the end of a job.
 
-Check if `$REPO_ROOT/docs/team-memory.md` exists using the Read tool:
-- **If it exists:** Read it using the Read tool. Pass the full contents to the Team Leader as a "## Team Memory" section in the context. The Team Leader passes relevant subsections to each worker.
-- **If it doesn't exist:** Skip. Do NOT create it — the completion phase handles creation.
+## Episodes
 
-### Episode retrieval
-
-Use the engram CLI to find relevant past episodes — `engram search "<query>" --json` (full-text + vector matches by meaning — a query about "adding a REST endpoint" will find episodes about schema drift, auth patterns, or API design even if those episodes never mention "REST.").
+Search for similar past work with the engram CLI. The search matches by meaning, so describe the goal and the areas of the codebase in 1 or 2 sentences:
 
 ```
-engram search "<1-2 sentence description of what this task is trying to accomplish and what areas of the codebase it touches>" --json
+engram search "<what this task is trying to do, and which areas it touches>" --json
 ```
 
-Take the top ~3 results from the JSON.
-
-If episodes are found:
-- Read the top 1-2 results (skip if scores are too low). Search results carry title/description; fetch full content via `engram get-node <id> --json` if needed.
-- Extract the "Patterns Discovered" and "What Would Help Next Time" sections
-- Pass these to the Team Leader as an "## Episode Context" section:
+1. Look at the top 3 results and read the best 1 or 2. If a result has only a title and a description, get the full text with `engram get-node <id> --json`.
+2. Take the sections "Patterns Discovered" and "What Would Help Next Time".
+3. Pass them on in this form:
 
 ```markdown
 ## Episode Context
 
-> Patterns from similar past work. Workers should check whether these apply.
+> Patterns from similar past work. Check whether they apply here.
 
 **From <episode title> (YYYY-MM-DD):**
 - Pattern: <pattern>
 - Watch out for: <what would help next time>
 ```
 
-If no episodes found or results are below useful quality: skip and note in status: 'Episode retrieval not available — skipped'. Do NOT fabricate episode context.
+Keep the extracted patterns. Phase 4 gives them to the planning worker as well.
 
-### Golden principles
+## Shared standards
 
-**Tier gate:** If the planned tier is Trivial AND the task contains no architectural decision, SKIP the golden-principles read and pass-through. Trivial tasks with no arch decision do not need architecture-governance review — loading and passing the full file adds context cost with no signal benefit.
+The Team Leader and the specialists read these by path, so do not paste them:
 
-If the planned tier is Small/Medium/Large, OR the task contains an architectural decision at any tier: Read `~/.claude/golden-principles.md` using the Read tool. Pass the full contents to the Team Leader as a "## Golden Principles" section in the context. Design workers making architecture recommendations MUST check their proposals against these principles.
-
-If the file doesn't exist, skip and note in status: 'Golden principles not available — skipped'
-
-### Code style
-
-Read `~/.claude/code-style.md` using the Read tool. Pass the full contents to the Team Leader as a "## Code Style" section in the context. Design workers making implementation recommendations should be aware of the project's coding conventions.
-
-If the file doesn't exist, skip and note in status: 'Code style not available — skipped'
-
-### Passing context to workers
-
-The Team Leader includes team memory and episode context in each worker's spawn prompt, after the project context and before the specialist focus areas. Workers treat these as advisory — they inform analysis but don't constrain it.
+- `~/.claude/golden-principles.md`: every recommendation about architecture is checked against it
+- `~/.claude/code-style.md`: for recommendations about the implementation

@@ -1,22 +1,27 @@
-# Planning Reference
+# Planning Reference: Looking at the Codebase
 
-On-demand detail extracted from `phases/planning.md`.
+> Loaded from `phases/planning.md`, by the planning worker, before it divides the work into tasks. Go back there when you know the code.
 
-## Step 0.75: Code Intelligence (before writing tasks)
+A plan names files, functions and commands. Look each of them up, because a name from memory sends the implementer to something that does not exist.
 
-Use these tools to understand the codebase structure before decomposing tasks:
+Operations of `mcp__codesight__query`:
 
-| Tool | When to use |
+| Operation | What it tells you |
 |---|---|
-| `mcp__codesight__query` (operation `get-file-tree`) | Understand repo layout, identify where new code should live |
-| `mcp__codesight__query` (operation `get-repo-outline`) | See key symbols across the codebase before planning changes |
-| `mcp__codesight__query` (operation `analyze-complexity`) | Check files the plan will modify — split files with cyclomatic complexity above 15 |
-| `mcp__codesight__query` (operation `search-symbols`) | Find existing utilities that sub-tasks could reuse instead of rebuilding |
-| `mcp__codesight__query` (operation `get-dependencies`) | Check for circular dependency risks in files the plan will modify |
-| `mcp__codesight__query` (operation `get-type-hierarchy`) | Understand full class hierarchy before planning changes to base classes |
-| `mcp__codesight__query` (operation `get-key-symbols`) | Identify architecturally significant symbols — focuses planning on high-impact areas |
-| `mcp__codesight__query` (operation `get-diagram`) | Generate architecture diagrams — include in the plan for implementers |
-| `gh search issues` (or `gh issue list --search`) | Find related issues — prior discussion contains requirements or edge cases not in the spec |
-| `gh search prs` (or `gh pr list --search`) | Check if similar work was previously attempted — learn from prior approaches |
+| `get-file-tree` | The layout of the repo, and where new code belongs |
+| `get-repo-outline` | The key symbols across the codebase |
+| `get-key-symbols` | Which symbols matter most to the architecture |
+| `search-symbols` | Whether a utility exists already that a task can reuse |
+| `get-dependencies` | Whether a change risks a circular dependency |
+| `get-type-hierarchy` | What a change to a base class affects |
+| `analyze-complexity` | Which files to split: those with a cyclomatic complexity above 15 |
+| `get-diagram` | A diagram of the architecture, for the plan |
 
-If a `mcp__codesight__query` call fails, fall back to Grep/Read for that query. If the codesight MCP server is not running, fall back to Glob and Grep tools. Do NOT skip codebase analysis — use whichever tools are available.
+When a call fails, follow `~/.claude/reference/codesight-fallback.md`. The codebase still gets looked at, with Glob, Grep and Read.
+
+On GitHub:
+
+| Command | What it tells you |
+|---|---|
+| `gh search issues`, or `gh issue list --search` | Related issues, often with requirements or edge cases that the spec leaves out |
+| `gh search prs`, or `gh pr list --search` | Whether this was tried before, and how it went |

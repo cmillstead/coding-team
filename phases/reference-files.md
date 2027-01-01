@@ -48,12 +48,11 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | File | Extracted from | Purpose |
 |------|---------------|---------|
 | `phases/audit-loop.md` | execution.md | The review loop: one review per task, triage, one fix, one look at the fix; safeguards for review runs on this repo's hooks |
-| `phases/design-team-lifecycle.md` | design-team.md | Agent teams lifecycle details |
 | `phases/doc-drift-scan.md` | execution.md | Documentation drift scan |
 | `phases/memory-nudge.md` | completion.md | Session learning extraction |
-| `phases/plan-format.md` | planning.md | Plan document template and task structure |
-| `phases/planning-next-steps.md` | planning.md | Risk signals and second-opinion gate |
-| `phases/design-team-context-retrieval.md` | design-team.md | Episode & context retrieval for design workers |
+| `phases/plan-format.md` | planning.md | Plan template with its Completion Checklist, the status values, and the `instruction_files:` list |
+| `phases/planning-next-steps.md` | planning.md | Codex review of the plan by tier, the user's override, and the hand-over to execution |
+| `phases/design-team-context-retrieval.md` | design-team.md | Team memory and episodes for the design team |
 | `phases/reference-files.md` | SKILL.md | Standalone skills, phase details, on-demand files, agent definitions |
 | `phases/agent-standards.md` | global CLAUDE.md (moved 2026-05-20) | UI/UX standards for dispatched agents |
 | `phases/task-weight.md` | SKILL.md / referenced by all gates | Single source of truth for task tier classification and per-tier gate matrix |
@@ -72,7 +71,7 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | `reference/process-rules-enforcement-design.md` | planning.md, audit-loop.md, execution.md (gate lines) | Bodies of the six M2.0 process rules + purpose-over-letter; decision-memo format; proportionality exemption |
 | `skills/debug/reference.md` | debug/SKILL.md | Pattern-analysis signature table, after-3-failed-fixes detail |
 | `phases/completion-reference.md` | completion.md | Decision Log (tier gate, decision-record template) |
-| `phases/planning-reference.md` | planning.md | Code Intelligence tool table |
+| `phases/planning-reference.md` | planning.md | The codesight and GitHub lookups for the planning worker |
 
 **Agent definitions** (used by the execution loop):
 

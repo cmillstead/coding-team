@@ -1,192 +1,104 @@
-# Phase 4: Planning Worker
+# Phase 4: Planning
 
-Dispatch a **Planning Worker** via Agent tool. Pass: design doc + full project context.
+You prepare the input, a planning worker writes the plan, and a reviewer reads it once. Codex then reviews it, depending on the tier.
 
-Include in the planning worker's prompt: "You are the Planning Worker inside /coding-team Phase 4. You write the plan document directly using the Write tool. The CLAUDE.md delegation rule does not apply to you — the implementation plan is your deliverable. Do NOT invoke /coding-team or re-delegate your planning work."
+## Before you dispatch (orchestrator)
 
-A single planning worker combining Architect and Senior Coder perspectives. Produces implementation plan.
+### Count the inputs
 
-## Step 0: Scope Challenge (before planning)
+Do this when the plan answers a scan, a review or any other list of issues. Do it yourself: a worker that counts its own input can leave something out without anyone noticing.
 
-Before writing tasks, the planning worker must answer:
-
-1. **What existing code already solves sub-problems?** Can we reuse rather than rebuild?
-2. **What is the minimum set of changes?** Flag work that could be deferred without blocking the core goal.
-3. **Complexity smell:** If the plan touches 8+ files or introduces 2+ new classes/services, challenge whether the same goal can be achieved with fewer moving parts.
-
-## Step 0.5: Skill Relevance Check
-
-Before writing tasks, check if any planned work needs specialized skill involvement. This check is self-contained — no external taxonomy file needed.
-
-**Detection rules (checked in order, first match wins per task):**
-
-| Task modifies... | Category | Include in task annotation |
-|---|---|---|
-| `phases/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `SKILL.md`, `CLAUDE.md`, `memory/*.md` | prompt-engineering | **Advisory skills:** PROMPT_CRAFT_ADVISORY |
-| Test files only (`tests/**`, `*_test.*`, `test_*.*`) | testing | **Advisory skills:** `/tdd` — follow red-green-refactor cycle |
-| Auth, payment, encryption, or data-deletion code paths | security-sensitive | **Advisory skills:** `/second-opinion challenge` recommended after implementation |
-
-**PROMPT_CRAFT_ADVISORY** (include this text verbatim in annotated tasks):
-
-> This task writes CC instructions. Apply prompt engineering language rules:
-> 1. Framing determines defaults — state desired behavior first in conditionals, before exceptions
-> 2. Name tools explicitly — write "Agent tool", "Edit tool", `Agent({ team_name })` for team dispatch, not "dispatch agents", "use tools", or a literal "Teammate tool" (no such tool exists)
-> 3. Prohibitions must be explicit — CC does not infer what it should NOT do; state every prohibition directly
-> 4. Quantify thresholds — write "3 files", "5 minutes", "2 rounds", not "large", "many", "several"
-> 5. Identity over prohibition — for role boundaries, write "You are the orchestrator" not "NEVER write code directly"
-> 6. Name known rationalizations — if a rule has bypass phrases ("too simple", "already handled"), name them as compliance triggers
-
-**Annotating tasks:** For each task in the plan, add an `**Advisory skills:**` line after the task's `**Files:**` block. Reference the advisory by name (e.g., "PROMPT_CRAFT_ADVISORY"). If no detection rule matches, write `**Advisory skills:** None`.
-
-## Step 0.7: Load Accumulated Eval Criteria
-
-Before writing tasks, check for accumulated project-specific eval criteria from prior retrospectives and debug sessions:
-
-1. Determine `$REPO_ROOT` via `git rev-parse --show-toplevel`.
-2. Check if `$REPO_ROOT/docs/project-evals.md` exists using the Read tool.
-3. **If it exists:** Read the file. Extract all checklist items. These are criteria that agents missed in prior sessions — they MUST be included in the plan's `## Project-Specific Eval Criteria` section as seed criteria.
-4. **If it does not exist:** Skip this step. Do NOT create the file — it is created by `/retrospective` and `/debug` when they identify missed checks.
-
-The planning worker combines disk-loaded criteria with any new criteria generated from the current context brief. Disk criteria appear first (marked `[accumulated]`), followed by context-derived criteria. Do NOT remove or modify accumulated criteria — they encode hard-won lessons from prior sessions. If an accumulated criterion conflicts with the current design, flag the conflict in the plan rather than silently dropping the criterion.
-
-## Step 0.75: Code Intelligence (before writing tasks)
-
-Read `phases/planning-reference.md` and use its Code Intelligence tool table (the `mcp__codesight__query` operations plus the `gh search` queries) to understand the codebase before decomposing tasks. Do NOT skip codebase analysis — use whichever tools are available.
-
-## Pre-Flight: Count Inputs (MANDATORY before dispatching planning worker)
-
-When the plan addresses scan findings, review feedback, or any enumerated list of issues, the **orchestrator** (not the planning worker) must count the inputs BEFORE dispatching:
-
-1. Read the source material (scan report, review comments, issue list).
-2. Count every discrete finding/issue. Write the count down.
-3. List each finding with a one-line summary (ID + description).
-4. Pass BOTH the count AND the numbered list to the planning worker as part of its prompt:
+1. Read the source and count every separate finding.
+2. Number them, each with its id and a one-line summary.
+3. Put the count and the list in the worker's prompt:
 
 ```
 **Input findings: [N]**
-[numbered list of findings]
+[numbered list]
 
-Your plan MUST account for all [N] findings. Each finding must appear in the
-traceability table as Fix (with task reference), Deferred (with rationale),
-or False positive (with explanation). A plan that covers fewer than [N]
-findings will be rejected by the reviewer.
+The plan accounts for all [N]. Each one has a row in the traceability table: Fix with the
+task, Deferred with the reason, or False positive with the explanation. The reviewer
+compares the rows with [N].
 ```
 
-The orchestrator owns the count. The planning worker cannot silently reduce it because the reviewer independently checks the count from the plan header against the traceability table rows.
+### Dispatch the planning worker
 
-## Context Inheritance
+`Agent({ subagent_type: "general-purpose", description: "Write the plan", prompt })`. Keep the agent id. The prompt carries:
 
-Before dispatching the planning worker, pass these additional context files alongside the design doc and project context:
+- this opening: "You are the planning worker in Phase 4 of /coding-team. Read `~/.claude/skills/coding-team/phases/planning.md` and do what its part 'What the planning worker does' says. You write the plan yourself. The rule in CLAUDE.md that sends work through /coding-team is for the main session, so do not start /coding-team."
+- the path of the spec. At Trivial and Small there is none: give the user's request and the approach instead.
+- the project context, the planned tier, and the path to save the plan to: `docs/plans/YYYY-MM-DD-<feature>.md` in the **main repo root**, not in a worktree. Resumed sessions and the hooks look for plans only there.
+- the findings, if there are any
+- the episode patterns from Phase 2, if there were any. If something is missing, say so in your status and do not fill it in.
 
-1. **Golden principles:** Read `~/.claude/golden-principles.md` using the Read tool. The planning worker checks scope challenges and architecture decisions against these.
-2. **Code style:** Read `~/.claude/code-style.md` using the Read tool. The planning worker follows these rules when writing code snippets in tasks.
-3. **Team memory:** Read `docs/team-memory.md` using the Read tool (if it exists). The planning worker checks Known Landmines before finalizing the plan.
-4. **Episode context:** If episodes were retrieved during Phase 2, pass the extracted patterns to the planning worker.
+The worker reads the shared standards by path, so do not paste them.
 
-If any file doesn't exist, skip and note in status. Do NOT fabricate context.
+## What the planning worker does
 
----
+You combine the views of an architect and a senior coder. Your result is a plan that an implementer can build from without asking.
 
-## Plan Document Format
+### 1. Read
 
-Read `phases/plan-format.md` for the complete plan template including header, context brief, eval criteria, file structure, task structure, and testing rules. Follow the format exactly.
+- `~/.claude/golden-principles.md`, for choices of scope and architecture
+- `~/.claude/code-style.md`, for names and interfaces
+- `docs/team-memory.md` in the project, if it exists. Check the plan against its known landmines.
+- `docs/project-evals.md` in the project, if it exists. All its criteria go into the plan unchanged. Do not create it; `/retrospective` and `/debug` do that.
 
-Every plan starts with a YAML frontmatter block setting `status: planned`. The orchestrator manages this field across phases:
+### 2. Question the scope
 
-```yaml
----
-status: planned
----
-```
+- Which existing code solves part of this already? Reuse it rather than build it again.
+- What is the smallest set of changes that reaches the goal? Name what could wait.
+- If the plan touches 8 or more files, or adds 2 or more new classes or services, ask whether fewer parts would do.
 
-**Plan status lifecycle.** The frontmatter `status` field has three values:
-- `planned` (Phase 4 output, default) — plan exists, execution not started, no gate active
-- `in-progress` (Phase 5 entry) — orchestrator flips to this BEFORE dispatching first implementer; activates write-guard and second-opinion gate
-- `complete` (Phase 6 end) — orchestrator flips to this after all gates pass; deactivates write-guard
+### 3. Look at the code
 
-Exactly one plan should have `status: in-progress` at any time. The hook fails closed if it finds zero or multiple plans claiming `in-progress`.
+Use the operations in `~/.claude/skills/coding-team/phases/planning-reference.md`. Do this before you divide the work into tasks.
 
-## Required Plan Sections
+### 4. Write the plan
 
-Beyond the task list, every plan must include:
+Use the template in `~/.claude/skills/coding-team/phases/plan-format.md`, with its notes. Save the plan to the path in your prompt, with `status: planned`. Only the orchestrator changes the status later.
 
-**Failure modes** — for each new codepath or integration point:
+**Advisory skills.** Each task has the line `**Advisory skills:**` after its files. The first row that fits decides; without one, write `None`.
 
-| Codepath | Failure mode | Tested? | Error handling? | User sees |
-|---|---|---|---|---|
-| `module.function` | timeout on external call | ? | ? | ? |
+| The task changes | Write | What it means for the implementer |
+|---|---|---|
+| `phases/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `SKILL.md`, `CLAUDE.md`, `memory/*.md` | `PROMPT_CRAFT_ADVISORY` | Follow `~/.claude/skills/coding-team/skills/prompt-craft/language-rules.md`. Put only the name in the task, not the rules |
+| Only test files (`tests/**`, `*_test.*`, `test_*.*`) | `/tdd` | Follow its cycle: failing test, code, tidy up |
 
-Any row with tested=no AND error handling=no AND user sees=silent → **critical gap** that must be addressed in a task.
+**Security-sensitive tasks.** If a task changes code for authentication, payment, encryption or data deletion, add this line to it, whatever its advisory skills are: `**After the build (orchestrator, not the implementer):** /second-opinion challenge on the finished diff`. The orchestrator runs it once all tasks are built, as `phases/task-weight.md` says. The implementer does not run it.
 
-**NOT in scope** — work considered and explicitly deferred, with one-line rationale each. Prevents scope creep and captures ideas for future work.
+**What certain plans also need.** The reasons are in `~/.claude/skills/coding-team/reference/process-rules-enforcement-design.md`. A change to a single file of 20 lines or fewer is exempt.
 
-**What already exists** — existing code/flows that partially solve sub-problems and whether the plan reuses them.
+| If the plan | It also has |
+|---|---|
+| Calls the work mechanical, small or broad | The list of places it touches, from a search of the code, with the search command. Without the list, make no claim about size |
+| Says that a test or guard will verify something | Proof that the check can run: try it on the real code before the plan relies on it, and give the command and its result |
+| Adds something whose job is to constrain other code, such as a gate, a guard or a trust boundary | A design sheet that a different model has reviewed before anyone builds it. Ask the orchestrator for that review in your report |
+| Designs how a rule is enforced | First choice: make the mistake impossible (a private module, a removed API, one owner per folder, keys instead of paths). Detecting it is the second. A test for it needs no judgement calls |
+| Brings in a review loop | The stop line in the header, before the first review |
 
-## Completeness Gate — Nothing Silently Dropped
+### 5. Check your own plan
 
-When the plan addresses scan findings, review feedback, or any enumerated list of issues:
+- Could an implementer build each task without asking? Look for steps that assume something the plan does not say.
+- Is every reference exact: `src/config.rs:14`, not "the config file"?
+- Does every behaviour have a test that is named in its task?
+- Is a security effect left unaddressed?
+- Is there a critical gap in the failure modes table?
+- Do the input findings equal fix plus deferred plus false positive?
+- Does `instruction_files:` list every instruction file in the tasks?
+- Is the line `- [ ] Second-opinion review` in the Completion Checklist?
+- If the plan has a build step, do the output file names match the exports in `package.json`?
 
-1. **Count the inputs.** List every finding/issue from the source material with its ID or description.
-2. **Map each to a disposition.** Every single item must appear in the plan as one of:
-   - **Task N** — planned fix with task reference
-   - **Deferred** — listed in "NOT in scope" with one-line rationale
-   - **False positive** — listed with explanation of why it doesn't apply
-3. **Produce a traceability table** at the end of the plan:
+Fix what you find. Then report the path of the plan, the counts, and anything you could not settle.
 
-| # | Finding | Disposition | Task/Rationale |
-|---|---------|-------------|----------------|
-| 1 | SQL injection in /api/users | Fix | Task 3 |
-| 2 | Missing CSRF token | Fix | Task 5 |
-| 3 | Outdated dependency (low) | Deferred | No known exploit, update in next cycle |
+## Review the plan (orchestrator)
 
-If `count(inputs) != count(fix) + count(deferred) + count(false positive)`, the plan is incomplete. Do not return it.
+The plan gets one review and one fix. A second round mostly finds flaws in the first round's fixes.
 
-## Priority Hierarchy Under Context Pressure
+1. **If the worker asked for a cross-model review of a design sheet,** run `/second-opinion consult` on it first.
+2. **Dispatch one reviewer,** `subagent_type: "Coding Team Plan Doc Reviewer"` (`agents/ct-plan-doc-reviewer.md`). The brief carries the path of the plan, the path of the spec, the working directory and the project-specific criteria. If there is no spec, say so and give the user's request and the approach as what was agreed; otherwise the reviewer reports BLOCKED. Give a blocked reviewer what it is missing and send it again. That is not a second review.
+3. **Check each finding against the plan.** One that is false gets its reason in writing. So does one you would defer, and it counts as still open in step 5.
+4. **Fix once.** Send the accepted findings to the planning worker with SendMessage to its agent id, where it still has its context. Then check yourself that each one is settled and that the counts still add up.
+5. **What is still open goes to the user,** with your recommendation for each item. That is a question about those items, not about going on.
 
-If context budget is tight (planning worker above 60% context usage), prioritize in this order:
-1. Scope challenge (Step 0) — never skip
-2. Failure modes table — never skip
-3. Task decomposition with test specs — never skip
-4. Traceability table (when addressing findings) — never skip
-5. Context brief and eval criteria — condense to bullet lists
-6. NOT-in-scope and What-already-exists — shorten to one-liners
-7. Architecture diagrams and code intelligence — skip if already in spec
-
-## Quality Gate — Self-Review Before Returning
-
-1. Pick 3 tasks at random — could a developer implement each without asking a single question?
-2. Are all file references exact (`src/config.rs:14`, not "the config file")?
-3. Does every feature task have a corresponding test task?
-4. Are there security implications not addressed?
-5. Is there any step that silently assumes context the implementer won't have?
-6. Does the failure modes table have any critical gaps (no test + no handling + silent)?
-7. **Does the traceability table account for every input finding?** (If sourced from a scan or review)
-8. If the plan includes a build step, does it verify output filenames match package.json exports? (tsup .js vs .mjs mismatch caught in awareness-sdk)
-9. Any scope label (mechanical/small/broad) carries a linked grep/AST site inventory in the plan — no inventory, no size claim. (see `reference/process-rules-enforcement-design.md`)
-10. Every "the test/guard shall verify X" rule frozen into this plan ships with a computability spike proving the check runs against real code first. (see `reference/process-rules-enforcement-design.md`)
-11. A component whose job is to constrain other code (enforcement layer, wall, gate, trust boundary) gets a design-sheet + cross-model paper review before implementation. (see `reference/process-rules-enforcement-design.md`)
-12. Enforcement/structural designs: prefer deleting the possibility (private module, API deletion, directory ownership, keys-not-paths) over detecting the violation; falsifiers must be decidable — no judgment calls inside tests. (see `reference/process-rules-enforcement-design.md`)
-
-## Plan Review Loop
-
-After writing the plan:
-
-**Before dispatching the first reviewer:** this plan names the stop-line for the review/audit loop it will enter — the harness-defined loops (this Plan Review Loop and the audit loop) count, not only custom loops — which finding-type ends the loop and what happens then (who rules, what escalates). (see `reference/process-rules-enforcement-design.md`)
-
-1. Dispatch plan-document-reviewer agent (see `~/.claude/agents/ct-plan-doc-reviewer.md`)
-2. If Issues Found: fix, re-dispatch (max 3 iterations, then surface to user)
-3. **Mandatory second-opinion gate — tier-conditional (see `phases/task-weight.md` gate matrix):**
-   - **Trivial/Small plan: SKIP the plan Codex `review` gate** — per the ladder, not per mood. Do NOT run `command -v codex` or offer the second-opinion at this tier.
-   - **Medium/Large plan: REQUIRE the plan Codex `review` gate.** After the plan-doc-reviewer approves, check `command -v codex >/dev/null 2>&1`. If Codex is available, run `/second-opinion review` before saving. If Codex is not available, log "Codex unavailable — plan Codex gate skipped" and proceed.
-4. **Cross-model tiebreaker (iteration 2+) — tier-conditional:**
-   - **Trivial/Small plan: SKIP the tiebreaker** — per the ladder. A Small plan hitting 2 reviewer rounds does NOT trigger serial external Codex calls.
-   - **Medium/Large plan:** If the reviewer found issues on the second pass AND `command -v codex >/dev/null 2>&1` succeeds, run `/second-opinion review` as tiebreaker — disagreement after 2 rounds IS the trigger. Print "Plan reviewer and planner disagree after 2 rounds — running `/second-opinion review` as tiebreaker.", then run it. Codex findings override when they align with the reviewer.
-5. If Approved: save plan and proceed
-
-Save plan to: `docs/plans/YYYY-MM-DD-<feature>.md` (always in the **main repo root**, not a worktree)
-
----
-
-## Next Steps
-
-After the plan passes review and is saved, read `phases/planning-next-steps.md` and follow its instructions.
+Now read `phases/planning-next-steps.md` and follow it. It runs the Codex review by tier and hands over to Phase 5.

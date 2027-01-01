@@ -23,12 +23,12 @@ You are the task-weight classifier. Classify every task into exactly one tier BE
 
 **Judge by what the change DOES, not what the file is NAMED.** The filename patterns below are HINTS to help you spot a risk class — they are NOT the definition. A 15-line authz tweak in `utils.py`, a crypto change in `handler.ts`, or a permission check in `middleware.go` is Medium minimum even though the filename matches no pattern. Classify by effect.
 
-**This risk set is a deliberate SUPERSET of every high-stakes category the existing harness already special-cases** (`phases/planning.md:27` "Auth, payment, encryption, or data-deletion code paths"; `phases/planning-next-steps.md:11` `auth, payment, encryption, session, token, CORS, CSP`; `phases/post-execution-review.md`'s steps 1c-1f (security + instruction-file checks); `~/.claude/CLAUDE.md` "Ask First" deps/API + "high-stakes (payments, permissions, data deletion)" + scan-* triggers; `hooks/write-guard.py` migrations/secrets/instruction files). No category the harness recognizes is weaker under the ladder.
+**This risk set is a deliberate SUPERSET of every high-stakes category the existing harness already special-cases** (`phases/planning.md`, "Security-sensitive tasks": authentication, payment, encryption, data deletion; `phases/planning-next-steps.md`, the row "New security surface": auth, payment, encryption, session, token, CORS, CSP; `phases/post-execution-review.md`'s steps 1c-1f (security + instruction-file checks); `~/.claude/CLAUDE.md` "Ask First" deps/API + "high-stakes (payments, permissions, data deletion)" + scan-* triggers; `hooks/write-guard.py` migrations/secrets/instruction files). No category the harness recognizes is weaker under the ladder.
 
 A task has a risk signal if it DOES any of:
 - **Security / trust-boundary effect:** alters authentication, authorization, session or token handling, cryptography/encryption, secret/credential handling, a permission/access check, CORS/CSP/CSRF policy, or an input-trust boundary (parsing/validating/deserializing untrusted input). *Filename hints (not the definition):* `auth, session, token, crypto, encrypt, permission, secret, credential, csrf, cors, csp, middleware, guard, validate`.
-- **Payment / billing / financial effect:** alters payment capture, billing, charges, refunds, invoicing, pricing, or any money-moving / financial-record path — in ANY file, regardless of name. (Harness already treats `payment` as security-sensitive: `planning.md:27`, `planning-next-steps.md:11`, CLAUDE.md high-stakes.)
-- **Data-deletion / destructive-data effect:** performs a bulk delete, `DROP`/`TRUNCATE`, irreversible mutation, cascade delete, or any destructive / non-recoverable data path — regardless of file. (Harness high-stakes: `planning.md:27` "data-deletion code paths"; CLAUDE.md "data deletion".)
+- **Payment / billing / financial effect:** alters payment capture, billing, charges, refunds, invoicing, pricing, or any money-moving / financial-record path — in ANY file, regardless of name. (Harness already treats `payment` as security-sensitive: "Security-sensitive tasks" in `phases/planning.md`, "New security surface" in `phases/planning-next-steps.md`, CLAUDE.md high-stakes.)
+- **Data-deletion / destructive-data effect:** performs a bulk delete, `DROP`/`TRUNCATE`, irreversible mutation, cascade delete, or any destructive / non-recoverable data path — regardless of file. (Harness high-stakes: "Security-sensitive tasks" in `phases/planning.md`; CLAUDE.md "data deletion".)
 - **Public-contract effect:** changes any exported/public signature, API route or endpoint, CLI flag, wire/JSON/protobuf format, or other consumer-visible contract — in ANY file, regardless of name. (CLAUDE.md "Ask First: Changing public API contracts".)
 - **Schema/data effect:** any DDL, schema, migration, or index change — regardless of directory. *Hints:* `migrations/, schema, alembic/, prisma/`.
 - **Dependency effect:** any dependency add or version bump — regardless of manifest name. *Hints:* `package.json, pyproject.toml, Cargo.toml, go.mod, Gemfile, requirements.txt`.
@@ -46,7 +46,6 @@ A task has a risk signal if it DOES any of:
 | Phase 2 design team | SKIP | SKIP (inline design note) | RUN | RUN |
 | Phase 3 spec-doc reviewer | SKIP | SKIP | RUN | RUN |
 | Plan Codex `review` gate | SKIP | SKIP | RUN (required) | RUN (required) |
-| Plan reviewer tiebreaker (iter 2+) | SKIP | SKIP | RUN | RUN |
 | QA reviewer (`ct-qa-reviewer`) | SKIP | RUN | RUN | RUN |
 | Post-exec Codex `review` | SKIP | RUN (required) | RUN (required) | RUN (required) |
 | Doc-drift scan | SKIP | RUN | RUN | RUN |

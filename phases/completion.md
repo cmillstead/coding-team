@@ -189,7 +189,7 @@ Read `phases/completion-reference.md` and follow its Decision Log instructions �
 
 **Before printing the block below, reap any Phase-5 agents still alive** so finished agents don't block session exit (this runs for every tier and every completion option — merge / PR / keep / discard):
 - **Subagent mode (Agent tool):** `TaskStop` each Phase-5 subagent still running or idle — implementers, reviewers, QA reviewer — by the `agentId` returned in each agent's dispatch result.
-- **Agent-team mode:** `TaskStop` each remaining teammate by ID, then lead-only team cleanup, mirroring the shutdown steps in `phases/design-team-lifecycle.md`, `skills/parallel-fix/SKILL.md`, and `skills/debug/SKILL.md`.
+- **Agent-team mode:** `TaskStop` each remaining teammate by ID, then lead-only team cleanup, mirroring the shutdown steps in `skills/parallel-fix/SKILL.md` and `skills/debug/SKILL.md`.
 
 `TaskStop` on an already-finished agent is a safe no-op.
 
