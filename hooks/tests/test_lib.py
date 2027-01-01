@@ -700,7 +700,7 @@ class TestStagingHelpersNeverRaise:
 
 
 # ---------------------------------------------------------------------------
-# block / allow / allow_with_reason
+# block / allow / context
 # ---------------------------------------------------------------------------
 
 class TestOutputFunctions:
@@ -721,14 +721,21 @@ class TestOutputFunctions:
         assert parsed["hookSpecificOutput"]["permissionDecision"] == "allow"
         assert "decision" not in parsed
 
-    def test_allow_with_reason_structure(self):
-        result = run_python(
-            'from _lib.output import allow_with_reason; '
-            'allow_with_reason("advisory msg")',
+    def test_no_undelivered_advisory_helpers(self):
+        # Arrange
+        code = (
+            "import _lib\n"
+            "import _lib.output as o\n"
+            "names = ('advisory', 'allow_with_reason', 'ask')\n"
+            "print([n for n in names if hasattr(o, n)])\n"
+            "print([n for n in names if hasattr(_lib, n) or n in _lib.__all__])\n"
+            "print(callable(_lib.context) and 'context' in _lib.__all__)\n"
         )
-        parsed = json.loads(result.stdout)
-        assert parsed["decision"] == "allow"
-        assert parsed["reason"] == "advisory msg"
+        # Act
+        result = run_python(code)
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["[]", "[]", "True"]
 
     def test_context_prints_additional_context_and_no_decision(self):
         result = run_python(

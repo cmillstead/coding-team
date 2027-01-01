@@ -16,16 +16,6 @@ def allow() -> None:
         "hookEventName": "PreToolUse", "permissionDecision": "allow"}}))
 
 
-def allow_with_reason(reason: str) -> None:
-    """Print an allow decision with advisory reason."""
-    print(json.dumps({"decision": "allow", "reason": reason}))
-
-
-def advisory(reason: str) -> None:
-    """Print an advisory (allow with reason). Semantic alias for allow_with_reason."""
-    allow_with_reason(reason)
-
-
 def context(event_name: str, text: str) -> None:
     """Give `text` to the model as hook context. Makes no permission decision.
 
@@ -34,25 +24,6 @@ def context(event_name: str, text: str) -> None:
     """
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": event_name, "additionalContext": text}}))
-
-
-def ask(reason: str) -> None:
-    """Force the normal permission prompt and attach a reason.
-
-    Emits the MODERN PreToolUse `permissionDecision:"ask"` shape. Contract
-    (claude-code-guide, verified): "ask" FORCES the permission prompt — it never
-    auto-approves and never blocks; the reason is shown to the user and surfaced to
-    the model. This is the structural inverse of the fold's "allow": it can never
-    drop below the baseline (an unknown-atom compound already prompts), so it is the
-    correct shape for a keep-prompting + remind advisory.
-    """
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
-            "permissionDecisionReason": reason,
-        }
-    }))
 
 
 def update_input(event: dict, partial: dict) -> None:
