@@ -97,14 +97,15 @@ codesight-mcp get-repo-outline --repo .
 
 ### 3. Implementer
 
-The prompt supplies what `agents/ct-implementer.md` marks as `[INSERT ...]`:
+The prompt carries what the section "Your brief" in `agents/ct-implementer.md` lists:
 
-- the full task text, context and working directory. Give the text itself; the implementer does not read the plan file.
+- the full task text, where it fits in the plan, and the working directory. Give the text itself; the implementer does not read the plan file.
+- the plan's context brief
 - the advisory block, if the task has advisory skills
-- `~/.claude/code-style.md`, if the task involves Python, TypeScript, Angular, JavaScript, HTML, or SCSS
-- `~/.claude/golden-principles.md`, if the task involves architectural decisions or new patterns
-- `~/.claude/command-hygiene.md`, always
+- the state of the test suite: green, or the failing tests with their output
 - the relevant entries of `$REPO_ROOT/docs/team-memory.md`, if it exists, above all known landmines and past decisions
+
+Do not paste `~/.claude/code-style.md`, `~/.claude/command-hygiene.md` or `~/.claude/golden-principles.md`: the implementer reads them by path.
 
 Implementers follow the `/tdd` skill. They report one of four statuses:
 

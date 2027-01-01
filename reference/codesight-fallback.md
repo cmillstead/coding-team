@@ -5,17 +5,15 @@
 
 # codesight MCP Fallback
 
-Canonical fallback text for `mcp__codesight__query` failures, referenced by the
-live coding-team review agents (ct-spec-reviewer, ct-harden-auditor,
-ct-simplify-auditor, ct-qa-reviewer, and others that use codesight).
+For every coding-team agent that uses `mcp__codesight__query`.
 
-If `mcp__codesight__query` returns a connection error, timeout, or API error:
-do NOT retry it. Mark the tool unavailable for this session and fall back to
-Grep/Read for the same lookup (symbol search, caller search, call-chain
-tracing, dependency search, etc.). Known rationalization: "maybe it's back up
-now" — it isn't. One retry is the maximum. Do NOT skip the underlying check
-(dependency verification, duplicate detection, data-flow tracing, etc.) just
-because codesight is down — perform it with Grep/Read instead.
+If a call fails with a connection error, a timeout or an API error, retry it
+once. If it fails again, treat the tool as unavailable for the rest of the
+session: the server is down, and another query does not bring it back.
 
-This mirrors the repo-wide MCP-resilience pattern in `reference/mcp-resilience.md`:
-retry once max, then degrade gracefully to built-in tools.
+From then on, use Grep and Read for the same lookups: symbols, callers, call
+chains, dependencies. The check you were making still has to be made; only the
+tool changes.
+
+This is the rule for all MCP tools, `~/.claude/reference/mcp-resilience.md`,
+applied to codesight.

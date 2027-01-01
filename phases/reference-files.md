@@ -59,13 +59,13 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | `phases/task-weight.md` | SKILL.md / referenced by all gates | Single source of truth for task tier classification and per-tier gate matrix |
 | `phases/named-rationalizations.md` | cross-phase | Coding-team-specific known rationalizations, cross-referencing the global failure taxonomy |
 | `phases/wiki-generation.md` | completion.md | Tier-gated vault wiki article generation |
-| `agents/reference/implementer-reference.md` | ct-implementer.md | Code exploration, CI fix context, escalation guidance |
-| `agents/reference/harness-engineer-reference.md` | ct-harness-engineer.md | Report template, Phase 5 auditor protocol, hook design protocol |
-| `reference/codesight-fallback.md` | ct-spec-reviewer.md, ct-harden-auditor.md, ct-simplify-auditor.md, ct-qa-reviewer.md, ct-harness-engineer.md | codesight MCP retry-once-then-degrade protocol |
+| `agents/reference/implementer-reference.md` | ct-implementer.md | Code exploration and organization, the four forms of RED evidence, when to stop, self-review, CI fix context |
+| `agents/reference/harness-engineer-reference.md` | ct-harness-engineer.md | Report template, CIVC grid, promotion counts, prediction log, and the protocols for hook design, assess and verify |
+| `reference/codesight-fallback.md` | implementer-reference.md, ct-spec-reviewer.md, ct-harden-auditor.md, ct-simplify-auditor.md, ct-qa-reviewer.md, ct-harness-engineer.md | codesight MCP retry-once-then-degrade protocol |
 | `reference/finding-integrity.md` | ct-spec-reviewer.md, ct-harden-auditor.md, ct-simplify-auditor.md, ct-qa-reviewer.md, ct-prompt-craft-auditor.md, ct-harness-engineer.md | Finding Integrity + BLOCKED protocol |
-| `reference/mcp-resilience.md` | ct-harden-auditor.md, ct-simplify-auditor.md, ct-harness-engineer.md | Repo-wide MCP retry-once-then-degrade rule that codesight-fallback instantiates |
-| `reference/test-files.md` | ct-qa-reviewer.md, ct-spec-reviewer.md, SKILL.md, skills/tdd/SKILL.md | Test file rules — real implementations, no mocks |
-| `reference/dark-features.md` | ct-implementer.md | Dark feature detection — verify every new feature is reachable from ≥1 entry point |
+| `reference/mcp-resilience.md` | codesight-fallback.md, ct-harden-auditor.md, ct-simplify-auditor.md | Repo-wide MCP retry-once-then-degrade rule that codesight-fallback instantiates |
+| `reference/test-files.md` | ct-implementer.md, ct-qa-reviewer.md, ct-spec-reviewer.md, SKILL.md, skills/tdd/SKILL.md | Test file rules — real implementations, no mocks |
+| `reference/dark-features.md` | implementer-reference.md | Dark feature detection — verify every new feature is reachable from ≥1 entry point |
 | `reference/engram-cli.md` | global CLAUDE.md | Engram knowledge-graph CLI command reference |
 | `reference/skill-suggestions.md` | global CLAUDE.md | Proactive skill-suggestion trigger table |
 | `reference/obsidian-vault.md` | global CLAUDE.md | Obsidian vault structure and `/save` convention |
@@ -73,13 +73,12 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | `skills/debug/reference.md` | debug/SKILL.md | Pattern-analysis signature table, after-3-failed-fixes detail |
 | `phases/completion-reference.md` | completion.md | Decision Log (tier gate, decision-record template) |
 | `phases/planning-reference.md` | planning.md | Code Intelligence tool table |
-| `agents/reference/ct-implementer-reference.md` | ct-implementer.md | Code organization, escalation, and self-review checklist |
 
 **Agent definitions** (used by the execution loop):
 
 | File | Purpose |
 |------|---------|
-| `agents/ct-implementer.md` | Implementer (task team member) — writes code, tests, and commits using TDD discipline |
+| `agents/ct-implementer.md` | Implementer — writes code, tests, and commits using TDD discipline |
 | `agents/ct-spec-reviewer.md` | The one reviewer of each task, and of the fix diff — spec, tests that can fail, safety (Bash for a scratch copy, no edit tools) |
 | `agents/ct-qa-reviewer.md` | Feature-level QA review after all tasks complete — integration, edge cases, dark features, test coverage gaps (Bash for a scratch copy, no edit tools) |
 | `agents/ct-harness-engineer.md` | Harness engineer — hooks, rules, settings, constraint promotion, maturity (Bash for audit commands). For harness audits and hook design, not a per-task reviewer |
