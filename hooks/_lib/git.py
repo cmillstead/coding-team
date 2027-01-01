@@ -1,10 +1,12 @@
 """Git command parsing utilities for Claude Code hooks."""
 
+import functools
 import os
 import re
 import shlex
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 
 # --- git global-option grammar ---------------------------------------------
@@ -197,11 +199,438 @@ _GLUED_SEP_CHARS = frozenset(";|&")
 # Closing grouping tokens. shlex glues a trailing `)`/`}` onto the preceding word
 # (`git commit)` -> subcommand 'commit)'), which HIDES the subcommand from the
 # gates. Splitting the CLOSING grouper surfaces the subcommand so it is detected;
-# the OPENING `(`/`$(` is deliberately NOT split, because padding it would break
-# `git -C $(pwd) ...` into an option with the value `$(`. A git token that keeps
-# its opener (`$(git`, `(git`) is recognised by _is_git_token instead, and it IS
-# a real invocation: the command inside a substitution or subshell runs.
+# the OPENING `(` of a subshell or `<( ... )` is deliberately NOT split: a git
+# token that keeps it (`(git`, `<(git`) is recognised by _is_git_token instead.
+# A command substitution (`$( ... )`, backticks) never reaches that path: the
+# scan below lifts its body out as a command of its own. Only a backslash-
+# escaped opener (`\$(git`, `` \`git ``) still arrives as a glued token.
 _CLOSING_GROUP_CHARS = frozenset(")}")
+
+
+# --- one pass over the command line ----------------------------------------
+#
+# Every parser in this module reads the tokens this scan produces, so what is
+# and is not a command is decided in ONE place: separators, redirections,
+# heredoc bodies and command substitutions.
+
+# Private-use characters that stand in for a `$` / backtick the shell WILL
+# expand (unquoted or inside double quotes, not backslash-escaped). shlex strips
+# the quotes, so without them `'a$b'` (a literal name) and `"a$b"` (a variable)
+# are the same token. They never leave this module: tokens handed to callers
+# have them turned back into `$` and a backtick.
+_LIVE_DOLLAR = "\ue000"
+_LIVE_BACKTICK = "\ue001"
+_UNMARK_LIVE = str.maketrans({_LIVE_DOLLAR: "$", _LIVE_BACKTICK: "`"})
+# A command that already contains a marker character must not be able to forge one.
+_STRIP_MARKERS = str.maketrans({_LIVE_DOLLAR: "\ufffd", _LIVE_BACKTICK: "\ufffd"})
+
+# Commands that read a heredoc as COMMANDS. For anything else the body is data.
+_HEREDOC_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+
+# A run of characters with no meaning to the scan, copied in one piece.
+_PLAIN_RUN_RE = re.compile(r"[^\s\\'\"$`&;|<>(){}]+")
+_DOUBLE_QUOTED_RUN_RE = re.compile(r"[^\\\"$`]+")
+
+# What the scan does with the word it is reading: keep it, or drop it because
+# it is the target of a redirection (`> out.txt`, `2>&1`).
+_KEEP, _DROP_NEXT_WORD, _DROP_THIS_WORD = 0, 1, 2
+
+
+class _ShellScan:
+    """One pass over a command line that rewrites it into shlex-ready text.
+
+    ``run()`` returns the line itself; ``lifted`` collects, as separate texts,
+    the commands that run INSIDE it (a `$( ... )` or backtick body, a heredoc
+    fed to a shell). Each is tokenized on its own, so a command inside a
+    substitution is in head position like any other, and a quoting mistake in
+    one cannot corrupt the tokens of another.
+
+    What the rewrite does, all of it only OUTSIDE quotes unless stated:
+      * separators (`;`, `|`, `&`, `&&`, `||`) and closing `)` / `}` get
+        whitespace around them; a newline becomes `;`; backslash-newline goes;
+      * a redirection (`>out`, `2>&1`, `&>/dev/null`, `<in`, `<<<word`) is
+        removed together with its fd number and its target word, so its `&` is
+        never taken for a separator and its target never for an argument;
+      * a heredoc body is removed, unless a shell reads it (then it is lifted);
+      * `$( ... )` and backticks, also inside double quotes, are lifted, and
+        the word they sit in keeps their text as ONE token;
+      * a live `$` / backtick is replaced by its marker.
+    """
+
+    def __init__(self, command: str) -> None:
+        self.text = command.translate(_STRIP_MARKERS)
+        self.lifted: list[str] = []
+        self.dropped: list[tuple[int, int]] = []  # heredoc bodies, as text spans
+        self.unbalanced = False  # a quote or substitution was still open at the end
+        self._pending_heredocs: list[tuple[str, bool, int]] = []
+        self._shell_pipelines: set[int] = set()
+        self._pipelines = 0
+        self._substitution_depth = 0
+
+    def run(self) -> str:
+        return self._scan(0, len(self.text), None)[0]
+
+    def text_without_heredoc_bodies(self) -> str:
+        """The original text minus every heredoc body that is only data."""
+        pieces: list[str] = []
+        cursor = 0
+        for start, end in sorted(self.dropped):
+            pieces.append(self.text[cursor:start])
+            cursor = end
+        pieces.append(self.text[cursor:])
+        return "".join(pieces)
+
+    def _scan(self, start: int, end: int, closer: str | None) -> tuple[str, int]:
+        """Rewrite text[start:end]; return (rewritten text, index after it).
+
+        *closer* is `)` or a backtick when this is the body of a substitution:
+        the scan then stops at the matching closer instead of at *end*.
+        """
+        text = self.text
+        out: list[str] = []
+        word: list[str] = []  # pieces of the word being read, to recognise a shell or an fd
+        word_started = False
+        word_out_start = 0
+        drop = _KEEP
+        in_single = False
+        in_double = False
+        paren_depth = 0
+        self._pipelines += 1
+        pipeline = self._pipelines
+
+        def emit(piece: str) -> None:
+            if drop == _KEEP:
+                out.append(piece)
+
+        def start_word() -> None:
+            nonlocal word_started, word_out_start, drop
+            if not word_started:
+                word_started = True
+                word_out_start = len(out)
+                if drop == _DROP_NEXT_WORD:
+                    drop = _DROP_THIS_WORD
+
+        def take(piece: str) -> None:
+            start_word()
+            word.append(piece)
+            emit(piece)
+
+        def end_word(at_command_boundary: bool) -> None:
+            nonlocal word_started, drop
+            if word_started:
+                if drop == _KEEP and "".join(word).rsplit("/", 1)[-1] in _HEREDOC_SHELLS:
+                    self._shell_pipelines.add(pipeline)
+                word.clear()
+                word_started = False
+                drop = _KEEP
+            elif at_command_boundary:
+                drop = _KEEP  # a redirection with no target word
+
+        def expand(at: int) -> int:
+            """Handle the `$` or backtick at *at*; return the index to resume from.
+
+            Only ever called for one the shell will act on: outside quotes or
+            inside double quotes, and not backslash-escaped.
+
+            A plain `$` (a variable) becomes its marker. A command substitution
+            (`$( ... )`, backticks) has its body scanned as a command of its own
+            and lifted; in place it leaves its whole text as part of the current
+            word, so `-C $(pwd)` is one value and `x=$(cmd)` one word.
+            """
+            if text[at] == "$" and not text.startswith("(", at + 1, end):
+                take(_LIVE_DOLLAR)
+                return at + 1
+            if text.startswith("$((", at, end):
+                # Arithmetic, not a command: nothing in it runs, and its `<<`
+                # is a shift, not a heredoc.
+                close = text.find("))", at + 3, end)
+                stop = end if close == -1 else close + 2
+                live = _LIVE_DOLLAR + text[at + 1:stop]
+            elif text[at] == "$":
+                self._substitution_depth += 1
+                body, stop = self._scan(at + 2, end, ")")
+                self._substitution_depth -= 1
+                self.lifted.append(body)
+                live = _LIVE_DOLLAR + text[at + 1:stop]
+            else:
+                body, stop = self._scan(at + 1, end, "`")
+                self.lifted.append(body)
+                live = text[at:stop].replace("`", _LIVE_BACKTICK)
+            if in_double:
+                # Still inside the caller's double quotes: keep it there.
+                take(live.replace("\\", "\\\\").replace('"', '\\"'))
+            else:
+                take("'" + live.replace("'", "'\"'\"'") + "'")
+            return stop
+
+        def redirect(at: int) -> int:
+            """Remove the redirection operator at *at*; return the index after it."""
+            nonlocal word_started, drop
+            cursor = at + 1 if text[at] == "&" else at  # `&>` and `&>>`
+            if word_started and drop == _KEEP and "".join(word).isdigit():
+                # `2>`: the digits glued in front are the fd, not an argument.
+                del out[word_out_start:]
+                word.clear()
+                word_started = False
+            else:
+                end_word(True)
+            operator = text[cursor]
+            cursor += 1
+            if operator == "<" and text.startswith("<", cursor, end):
+                if text.startswith("<", cursor + 1, end):
+                    cursor += 2  # `<<<` here-string: its word is a target like any other
+                else:
+                    # `<<` / `<<-` heredoc: remember the delimiter; the body is
+                    # stepped over when the scan reaches the end of this line.
+                    cursor += 1
+                    strip_tabs = text.startswith("-", cursor, end)
+                    delimiter, cursor = self._heredoc_delimiter(cursor + strip_tabs, end)
+                    if delimiter:
+                        self._pending_heredocs.append((delimiter, strip_tabs, pipeline))
+                    emit(" ")
+                    return cursor
+            elif cursor < end and text[cursor] in (">&|" if operator == ">" else "&>"):
+                cursor += 1  # `>>`, `>&`, `>|`, `<&`, `<>`
+            emit(" ")
+            drop = _DROP_NEXT_WORD
+            return cursor
+
+        index = start
+        while index < end:
+            char = text[index]
+            if in_single:
+                close = text.find("'", index, end)
+                stop = end if close == -1 else close
+                if stop > index:
+                    take(text[index:stop])
+                if close == -1:
+                    index = end
+                    break
+                emit("'")
+                in_single = False
+                index = close + 1
+                continue
+            if in_double:
+                if char == '"':
+                    emit(char)
+                    in_double = False
+                    index += 1
+                elif char == "\\" and index + 1 < end:
+                    take(text[index:index + 2])
+                    index += 2
+                elif char == "$" or char == "`":
+                    index = expand(index)
+                else:
+                    run = _DOUBLE_QUOTED_RUN_RE.match(text, index, end)
+                    take(run.group() if run else char)  # no run: a lone trailing backslash
+                    index = run.end() if run else index + 1
+                continue
+            # Unquoted (normal) state.
+            if char == "\\":
+                if text.startswith("\n", index + 1, end):
+                    # Backslash-newline is a line continuation: the shell drops both
+                    # characters and reads the next line as part of this command.
+                    index += 2
+                    continue
+                # Escaped char — kept verbatim so an escaped `;`/`&`/`$` is not
+                # treated as shell syntax and a shlex escape (`c\d`) is preserved.
+                take(text[index:min(index + 2, end)])
+                index += 2
+                continue
+            if char == "\n":
+                # An unquoted newline ends the command exactly as `;` does. shlex
+                # would swallow it as plain whitespace and hide the next line's
+                # command from every gate, so it is emitted as a `;` token.
+                end_word(True)
+                emit(" ; ")
+                index += 1
+                self._pipelines += 1
+                pipeline = self._pipelines
+                if self._pending_heredocs:
+                    index = self._consume_heredoc_bodies(index, end)
+                continue
+            if char == "'" or char == '"':
+                start_word()
+                emit(char)
+                in_single = char == "'"
+                in_double = char == '"'
+                index += 1
+                continue
+            if char == "$" or char == "`":
+                if char == closer:
+                    end_word(True)
+                    return "".join(out), index + 1
+                index = expand(index)
+                continue
+            if char in "<>" or (char == "&" and text.startswith(">", index + 1, end)):
+                if char != "&" and text.startswith("(", index + 1, end):
+                    # Process substitution `<(cmd)`: the opener stays glued to the
+                    # command word, where _is_git_token recognises it.
+                    take(char)
+                    index += 1
+                    continue
+                index = redirect(index)
+                continue
+            if char in _GLUED_SEP_CHARS:
+                run_end = index + 1
+                while (
+                    run_end < end
+                    and text[run_end] in _GLUED_SEP_CHARS
+                    and not (text[run_end] == "&" and text.startswith(">", run_end + 1, end))
+                ):
+                    run_end += 1
+                separator = text[index:run_end]
+                end_word(True)
+                emit(" " + separator + " ")
+                if separator not in ("|", "|&"):
+                    self._pipelines += 1
+                    pipeline = self._pipelines
+                index = run_end
+                continue
+            if char == "(":
+                if closer == ")":
+                    paren_depth += 1
+                take(char)
+                index += 1
+                continue
+            if char in _CLOSING_GROUP_CHARS:
+                if char == ")" and closer == ")":
+                    if paren_depth == 0:
+                        end_word(True)
+                        return "".join(out), index + 1
+                    paren_depth -= 1
+                end_word(True)
+                emit(" " + char + " ")
+                index += 1
+                continue
+            run = _PLAIN_RUN_RE.match(text, index, end)
+            if run:
+                take(run.group())
+                index = run.end()
+                continue
+            if char.isspace():
+                end_word(False)
+                emit(char)
+            else:
+                take(char)  # an opening `{`
+            index += 1
+        end_word(True)
+        if in_single or in_double or closer is not None:
+            self.unbalanced = True
+        return "".join(out), end
+
+    def _heredoc_delimiter(self, index: int, end: int) -> tuple[str, int]:
+        """Read the delimiter word after `<<` / `<<-`; return (its text, index after it).
+
+        The delimiter may be bare, quoted either way, or backslash-escaped
+        (`EOF`, `'EOF'`, `"EOF"`, `\\EOF`); its quotes are not part of it.
+        """
+        text = self.text
+        while index < end and text[index] in " \t":
+            index += 1
+        chars: list[str] = []
+        while index < end:
+            char = text[index]
+            if char in "'\"":
+                close = text.find(char, index + 1, end)
+                if close == -1:
+                    break
+                chars.append(text[index + 1:close])
+                index = close + 1
+            elif char == "\\" and index + 1 < end:
+                chars.append(text[index + 1])
+                index += 2
+            elif char.isspace() or char in ";|&<>()":
+                break
+            else:
+                chars.append(char)
+                index += 1
+        return "".join(chars), index
+
+    def _consume_heredoc_bodies(self, index: int, end: int) -> int:
+        """Step over the body of every pending heredoc; return the index after them.
+
+        *index* is the start of the line after the one carrying the operators.
+        A body runs to the line that is exactly its delimiter (leading tabs
+        ignored for `<<-`), or to *end* when there is none. Inside `$( ... )`
+        a line `DELIM)` also ends it, as bash accepts. The body is dropped,
+        unless a shell on the operator's pipeline reads it: then it is commands.
+        """
+        text = self.text
+        pending, self._pending_heredocs = self._pending_heredocs, []
+        for delimiter, strip_tabs, pipeline in pending:
+            body_start = index
+            body_end = resume = end
+            line_start = index
+            while line_start < end:
+                newline = text.find("\n", line_start, end)
+                line_end = end if newline == -1 else newline
+                line = text[line_start:line_end]
+                content = line.lstrip("\t") if strip_tabs else line
+                if content == delimiter:
+                    body_end = line_start
+                    resume = min(line_end + 1, end)
+                    break
+                if self._substitution_depth and content.startswith(delimiter + ")"):
+                    body_end = line_start
+                    resume = line_end - (len(content) - len(delimiter))
+                    break
+                line_start = line_end + 1
+            if pipeline in self._shell_pipelines:
+                self.lifted.append(self._scan(body_start, body_end, None)[0])
+            else:
+                self.dropped.append((body_start, resume))
+            index = resume
+        return index
+
+
+class _Scanned(NamedTuple):
+    """What one scan of a command line produced."""
+
+    marked_tokens: tuple[str, ...]  # live `$` / backtick still as markers
+    tokens: tuple[str, ...]
+    parsed: bool  # False: a quote was unbalanced, some tokens are a whitespace split
+    normalized: str
+    without_heredoc_bodies: str
+
+
+@functools.lru_cache(maxsize=8)
+def _scan_command(command: str) -> _Scanned:
+    """Scan and tokenize *command* once; every gate reads the same result.
+
+    Cached because one hook run asks for the tokens of the same command string
+    many times. The result is immutable; callers copy the tuples into lists.
+    *command* must be a str (callers check before calling: the cache would
+    raise on an unhashable value).
+
+    Never raises: on any scan bug it degrades to a whitespace split marked as
+    not parsed, so the hook that imports this module cannot be block-closed by
+    a tokeniser bug and the fail-closed staging rule still sees the text.
+    """
+    try:
+        scan = _ShellScan(command)
+        outer = scan.run()
+        pieces = [outer, *scan.lifted]
+        parsed = not scan.unbalanced
+        marked: list[str] = []
+        for position, piece in enumerate(pieces):
+            if position:
+                marked.append(";")
+            try:
+                marked.extend(shlex.split(piece))
+            except ValueError:
+                marked.extend(piece.split())
+                parsed = False
+        return _Scanned(
+            marked_tokens=tuple(marked),
+            tokens=tuple(token.translate(_UNMARK_LIVE) for token in marked),
+            parsed=parsed,
+            normalized=" ; ".join(pieces).translate(_UNMARK_LIVE),
+            without_heredoc_bodies=scan.text_without_heredoc_bodies(),
+        )
+    except Exception:  # noqa: BLE001 — tokeniser fail-safe, see the docstring.
+        tokens = tuple(command.split())
+        return _Scanned(tokens, tokens, False, command, command)
 
 
 def _split_glued_separators(command: str) -> str:
@@ -220,86 +649,16 @@ def _split_glued_separators(command: str) -> str:
     -m "a;b && c" keeps its `;`/`&&` as literal message text, not a split, and a
     conventional-commit scope like -m "fix(x): y" keeps its parens intact.
 
+    The rewriting itself is _ShellScan's: redirections and data heredoc bodies
+    are gone from the result, and a command that runs inside the line (a
+    substitution body, a heredoc fed to a shell) follows it after a ` ; `.
+
     Never raises: returns the original command on any unexpected input, so the
     hook that imports this module cannot be block-closed by a tokeniser bug.
     """
-    try:
-        if not isinstance(command, str):
-            return command
-        out: list[str] = []
-        in_single = False
-        in_double = False
-        index = 0
-        length = len(command)
-        while index < length:
-            char = command[index]
-            if in_single:
-                out.append(char)
-                if char == "'":
-                    in_single = False
-                index += 1
-                continue
-            if in_double:
-                if char == "\\" and index + 1 < length:
-                    out.append(char)
-                    out.append(command[index + 1])
-                    index += 2
-                    continue
-                out.append(char)
-                if char == '"':
-                    in_double = False
-                index += 1
-                continue
-            # Unquoted (normal) state.
-            if char == "\\" and index + 1 < length and command[index + 1] == "\n":
-                # Backslash-newline is a line continuation: the shell drops both
-                # characters and reads the next line as part of this command.
-                index += 2
-                continue
-            if char == "\n":
-                # An unquoted newline ends the command exactly as `;` does. shlex
-                # would swallow it as plain whitespace and hide the next line's
-                # command from every gate, so it is emitted as a `;` token.
-                out.append(" ; ")
-                index += 1
-                continue
-            if char == "\\" and index + 1 < length:
-                # Escaped char — emit both verbatim so an escaped `;`/`&` is not
-                # treated as a separator and a shlex escape (`c\d`) is preserved.
-                out.append(char)
-                out.append(command[index + 1])
-                index += 2
-                continue
-            if char == "'":
-                in_single = True
-                out.append(char)
-                index += 1
-                continue
-            if char == '"':
-                in_double = True
-                out.append(char)
-                index += 1
-                continue
-            if char in _GLUED_SEP_CHARS:
-                run_end = index
-                while run_end < length and command[run_end] in _GLUED_SEP_CHARS:
-                    run_end += 1
-                out.append(" ")
-                out.append(command[index:run_end])
-                out.append(" ")
-                index = run_end
-                continue
-            if char in _CLOSING_GROUP_CHARS:
-                out.append(" ")
-                out.append(char)
-                out.append(" ")
-                index += 1
-                continue
-            out.append(char)
-            index += 1
-        return "".join(out)
-    except Exception:  # noqa: BLE001 — tokeniser fail-safe: this module is imported by a hook that blocks closed on an uncaught exception. Returning the raw command degrades to the pre-existing (glued) tokenisation, never a crash.
+    if not isinstance(command, str):
         return command
+    return _scan_command(command).normalized
 
 
 def _tokenize(command: str) -> list[str]:
@@ -331,15 +690,15 @@ def tokenize_checked(command: str) -> tuple[list[str], bool]:
     compares tokens to file names or flags can miss what the shell will run.
     A non-string command gives ``([], False)``.
 
+    The scan behind it is cached per command string; the list returned is a
+    fresh copy every time, so a caller may change it freely.
+
     Never raises.
     """
     if not isinstance(command, str):
-        return [], False
-    normalized = _split_glued_separators(command)
-    try:
-        return shlex.split(normalized), True
-    except ValueError:
-        return normalized.split(), False
+        return [], False  # checked BEFORE the cache: an unhashable value would raise there
+    scanned = _scan_command(command)
+    return list(scanned.tokens), scanned.parsed
 
 
 def git_parse_failed(command: str) -> bool:
@@ -366,11 +725,14 @@ def mentions_git_staging(command: str) -> bool:
     checked one separator-delimited piece at a time so the cost stays linear
     (the single regex re-scans the rest of the line from every `git`).
 
+    A heredoc body that is only data (`cat <<EOF ... EOF`) is left out of the
+    text first: prose or a script that mentions `git add` is not a command.
+
     Never raises — returns False on a non-string command.
     """
     if not isinstance(command, str):
         return False
-    for piece in _COMMAND_BREAK_RE.split(command):
+    for piece in _COMMAND_BREAK_RE.split(_scan_command(command).without_heredoc_bodies):
         git_word = _GIT_WORD_RE.search(piece)
         if git_word and _STAGING_WORD_RE.search(piece, git_word.end()):
             return True
@@ -472,10 +834,10 @@ def _parse_invocations(tokens: list[str]) -> list[dict]:
                 break
             if _is_git_token(token):
                 if _is_glued_opener_git_token(token):
-                    # `git add $(git ls-files -m)`: the substitution starts its
-                    # own invocation (the next record), but the outer command
-                    # must still show that one of its arguments is a
-                    # substitution, so the opener token stays in its args.
+                    # `git add (git ls-files -m)`: the glued-opener git token
+                    # starts its own invocation (the next record), and it also
+                    # stays in this one's args, so the outer command does not
+                    # look as if it had no argument there.
                     args.append(token)
                 break
             if closes_on_backtick and token.endswith("`"):
@@ -996,17 +1358,45 @@ def add_paths_unreadable(command: str) -> bool:
 
     That is: the file list comes from elsewhere (`--pathspec-from-file`,
     `--pathspec-file-nul`), a path is produced by the shell at run time (it
-    contains `$` or a backtick), or a path is pathspec magic (`:(glob)...`).
+    holds a LIVE `$` or backtick), or a path is pathspec magic (`:(glob)...`).
+
+    A `$` or backtick is live when the shell will expand it: outside quotes or
+    inside double quotes, and not backslash-escaped. Inside single quotes or
+    after a backslash it is an ordinary character of the file name
+    (`'posts.$id.tsx'`), and the name is as literal as any other.
 
     Never raises — returns False when there is no readable staging command.
     """
-    for args in _invocation_args(command, _STAGING_SUBCOMMANDS):
+    for args in _marked_staging_args(command):
         flags, paths = _split_flags_and_paths(args)
         if any(flag.partition("=")[0] in _PATHSPEC_FILE_FLAGS for flag in flags):
             return True
-        if any("$" in path or "`" in path or path.startswith(":(") for path in paths):
+        if any(
+            _LIVE_DOLLAR in path or _LIVE_BACKTICK in path or path.startswith(":(")
+            for path in paths
+        ):
             return True
     return False
+
+
+def _marked_staging_args(command: str) -> list[list[str]]:
+    """The args of every `git add`/`git stage`, with live `$`/backticks still marked.
+
+    The same invocations _invocation_args returns, read from the marked tokens
+    of the same scan, so a caller can tell a live `$` from a literal one.
+    Never raises.
+    """
+    if not isinstance(command, str):
+        return []
+    try:
+        records = _parse_invocations(list(_scan_command(command).marked_tokens))
+    except Exception:  # noqa: BLE001 — same fail-safe contract as git_invocations: [] reads as "no staging command".
+        return []
+    return [
+        [arg for arg in record["args"] if arg not in _CLOSING_GROUP_TOKENS]
+        for record in records
+        if record["subcommand"] in _STAGING_SUBCOMMANDS
+    ]
 
 
 def _commit_args_stage_broadly(args: list[str]) -> bool:

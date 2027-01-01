@@ -353,6 +353,240 @@ class TestStagingRulesLeaveOtherGitAlone:
         assert reason == "", f"{command!r} must not be blocked: {reason!r}"
 
 
+@pytest.fixture
+def main_repo(tmp_path):
+    """A real git repo on `main`, where a commit/push/merge is refused outright."""
+    repo = tmp_path / "main-repo"
+    repo.mkdir()
+    _make_repo_on_branch(repo, branch="main")
+    return repo
+
+
+class TestRedirectsInStaging:
+    """A redirection is not a command separator and its target is not a staged path."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("git add a.py 2>&1 .env", _SECRET_FILE_RULE),
+        ("git add a.py 2>&1 -A", _BROAD_ADD_RULE),
+        ("git add a.py &>/dev/null .env", _SECRET_FILE_RULE),
+        ("git add a.py >/dev/null 2>&1 .", _BROAD_ADD_RULE),
+        ('git commit -m "fix: x" 2>&1 -a', _BROAD_COMMIT_RULE),
+        # A lone `&` is a real separator: the second command is gated on its own.
+        ("git add a.py & git add -A", _BROAD_ADD_RULE),
+    ])
+    def test_argument_after_a_redirect_is_still_gated(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git add a.py 2>&1",
+        "git add a.py > /dev/null 2>&1",
+        # The redirect target is a file the shell writes, not one git stages.
+        "git add a.py 2> errors.pem",
+    ])
+    def test_add_with_only_a_redirect_after_it_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
+class TestHeredocBodies:
+    """A heredoc body is data for the command reading it, unless that command is a shell."""
+
+    @pytest.mark.parametrize("command", [
+        "cat <<EOF > notes.md\nRun `git add -A` never\nEOF",
+        "cat <<'EOF' > notes.md\nRun `git add -A` never\nEOF",
+        "cat <<EOF > notes.md\nUse `git push` to publish\nEOF",
+        "cat <<EOF > notes.md\nUse `git merge` with care\nEOF",
+        "cat <<'EOF' > notes.md\ndon't run git add here\nEOF",
+        "python3 - <<'PY'\nimport subprocess\n# don't stage everything\n"
+        'subprocess.run(["git", "add", "a.py"])\nPY',
+        'cat <<"EOF" > notes.md\ngit add -A\nEOF',
+        "cat <<-EOF > notes.md\n\tRun `git add -A` never\n\tEOF",
+        # Two heredocs on one line: both bodies are data.
+        "cat <<A > a.txt; cat <<B > b.txt\ngit add -A\nA\ngit add .env\nB",
+        # No terminator: everything after the operator line is body.
+        "cat <<EOF > notes.md\ngit add -A",
+    ])
+    def test_heredoc_body_of_a_non_shell_command_is_not_gated(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"heredoc body was read as a command: {command!r} -> {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "cat <<EOF > notes.md\ngit push origin main\nEOF",
+        "cat <<'EOF' > notes.md\ngit commit -m wip\nEOF",
+    ])
+    def test_heredoc_body_line_starting_with_git_is_not_gated_on_main(
+        self, command, make_event, main_repo
+    ):
+        # Act
+        reason = _guard_reason(command, main_repo, make_event)
+        # Assert
+        assert reason == "", f"heredoc body was read as a command: {command!r} -> {reason!r}"
+
+    def test_commit_reading_its_message_from_a_heredoc_passes_the_staging_rules(
+        self, make_event, staging_repo
+    ):
+        # Arrange
+        command = "git commit -F - <<'EOF'\nfix: don't git add everything\nEOF"
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert not _staging_rules_in(reason), f"message text hit a staging rule: {reason!r}"
+
+    @pytest.mark.parametrize("command,rule", [
+        # A shell reads its heredoc as commands, so the body stays gated.
+        ("bash <<'EOF'\ngit add -A\nEOF", _BROAD_ADD_RULE),
+        ("/bin/sh -s <<EOF\ngit add .env\nEOF", _SECRET_FILE_RULE),
+        ("cat <<EOF | bash\ngit add -A\nEOF", _BROAD_ADD_RULE),
+        # A real command AFTER the heredoc.
+        ("cat <<EOF\nbody\nEOF\ngit add -A", _BROAD_ADD_RULE),
+        # A real command on the operator line, after the operator.
+        ("cat <<EOF > notes.txt && git add -A\nbody\nEOF", _BROAD_ADD_RULE),
+        ("cat <<A <<B\nx\nA\ny\nB\ngit add -A", _BROAD_ADD_RULE),
+        # `<<<` is a here-string: the next line is a command, not a body.
+        ("cat <<< EOF\ngit add -A", _BROAD_ADD_RULE),
+        # A quoted `<<` is text, not an operator.
+        ("echo '<<EOF'\ngit add -A\nEOF", _BROAD_ADD_RULE),
+    ])
+    def test_command_outside_a_data_heredoc_is_still_gated(
+        self, command, rule, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git commit -m \"$(cat <<'EOF'\nfix: x\n\nDon't stage with `git add -A`.\nEOF\n)\"",
+        "gh pr create --title t --body \"$(cat <<'EOF'\nDon't `git add -A` or git push here.\nEOF\n)\"",
+    ])
+    def test_quoted_heredoc_message_form_is_silent_as_before(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} changed behaviour: {reason!r}"
+
+
+class TestLiteralDollarNames:
+    """Only a `$` or backtick the shell will expand makes a path unreadable."""
+
+    @pytest.mark.parametrize("command", [
+        "git add 'app/routes/posts.$id.tsx'",
+        "git add app/routes/posts.\\$id.tsx",
+        "git add 'a`b.py'",
+    ])
+    def test_literal_dollar_or_backtick_in_a_name_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"a literal file name was refused: {command!r} -> {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        'git add "$FILE"',
+        "git add $FILE",
+        'git add "posts.$id.tsx"',
+        'git add "a`b`.py"',
+    ])
+    def test_live_dollar_or_backtick_in_a_path_is_blocked(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert _UNREADABLE_ADD_RULE in reason, f"{command!r} was not refused: {reason!r}"
+
+
+class TestSubstitutionAnywhere:
+    """A command substitution runs its command wherever in a word it starts."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("x=$(git add .env)", _SECRET_FILE_RULE),
+        ("x=`git add -A`", _BROAD_ADD_RULE),
+        ("out=$(git commit -a -m x)", _BROAD_COMMIT_RULE),
+        ('echo "$(git add -A)"', _BROAD_ADD_RULE),
+        ("echo $( git add -A )", _BROAD_ADD_RULE),
+        ("` git add .env`", _SECRET_FILE_RULE),
+        ('git commit -m "docs: what `git add -A` does"', _BROAD_ADD_RULE),
+    ])
+    def test_substitution_glued_after_text_is_gated(self, command, rule, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    def test_push_inside_an_assignment_on_main_is_blocked(self, make_event, main_repo):
+        # Act
+        reason = _guard_reason("x=$(git push)", main_repo, make_event)
+        # Assert: the unquoted substitution hides the working directory.
+        assert "Ambiguous working directory" in reason, reason
+
+    def test_push_inside_a_quoted_substitution_on_main_is_blocked(self, make_event, main_repo):
+        # Act
+        reason = _guard_reason('echo "$(git push)"', main_repo, make_event)
+        # Assert
+        assert "Create a feature branch first" in reason, reason
+
+    @pytest.mark.parametrize("command", [
+        # Single quotes: the text is literal, nothing runs.
+        "echo '$(git add -A)'",
+        "x=$(git rev-parse HEAD)",
+        'echo "$(git status)"',
+        "for f in $(git ls-files); do echo $f; done",
+    ])
+    def test_literal_or_read_only_substitution_is_silent(self, command, make_event, staging_repo):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+    def test_escaped_dollar_before_a_paren_stays_blocked(self, make_event, staging_repo):
+        """`echo \\$(git add -A)`: pinned. It was a broad-add block before this change."""
+        # Act
+        reason = _guard_reason("echo \\$(git add -A)", staging_repo, make_event)
+        # Assert
+        assert _BROAD_ADD_RULE in reason, reason
+
+
+class TestSubstitutionAsGlobalOptionValue:
+    """`git -C $(pwd) <subcommand>`: the substitution is the option's value, whole."""
+
+    @pytest.mark.parametrize("command,rule", [
+        ("git -C $(pwd) add .env", _SECRET_FILE_RULE),
+        ("git -C $(pwd) add -A", _BROAD_ADD_RULE),
+        ("git -C $(pwd) commit -a -m x", _BROAD_COMMIT_RULE),
+        ("git -C $(git rev-parse --show-toplevel) add .env", _SECRET_FILE_RULE),
+        ("git -C `pwd` add .env", _SECRET_FILE_RULE),
+        ("git --git-dir $(pwd)/.git add -A", _BROAD_ADD_RULE),
+    ])
+    def test_subcommand_after_a_substituted_value_is_gated(
+        self, command, rule, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert rule in reason, f"{command!r} was not gated: {reason!r}"
+
+    @pytest.mark.parametrize("command", [
+        "git -C $(pwd) add src/a.py",
+        "git -C $(pwd) status",
+    ])
+    def test_harmless_subcommand_after_a_substituted_value_is_silent(
+        self, command, make_event, staging_repo
+    ):
+        # Act
+        reason = _guard_reason(command, staging_repo, make_event)
+        # Assert
+        assert reason == "", f"{command!r} must not be blocked: {reason!r}"
+
+
 class TestAllowedCommands:
     def test_allows_git_add_specific_file(self, run_hook, make_event):
         event = make_event("Bash", command="git add src/main.py")

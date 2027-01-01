@@ -849,6 +849,25 @@ def test_classify_trigger_gh_must_be_command_head(cmd, expected):
     assert ARM._classify_trigger(cmd) == expected
 
 
+@pytest.mark.parametrize("cmd,expected", [
+    # A heredoc body is data for `cat`: nothing in it runs, so nothing is armed.
+    ("cat <<EOF > notes.md\ngit push origin main\nEOF", None),
+    ("cat <<'EOF' > notes.md\ngh pr merge 42\nEOF", None),
+    ("cat <<EOF > notes.md\ngh pr create --fill\nEOF", None),
+    # A shell reads its heredoc as commands.
+    ("bash <<'EOF'\ngit push origin main\nEOF", "push"),
+    ("bash <<'EOF'\ngh pr merge 42\nEOF", "pr-merge"),
+    # A real command after the heredoc, or on a later line, still counts.
+    ("cat <<EOF > notes.md\nnotes\nEOF\ngit push origin main", "push"),
+    ("git status\ngh pr merge 42", "pr-merge"),
+    # A redirection does not hide or split the command.
+    ("git push origin main 2>&1", "push"),
+    ("gh pr merge 42 2>&1", "pr-merge"),
+])
+def test_classify_trigger_reads_heredocs_and_redirects_like_the_shell(cmd, expected):
+    assert ARM._classify_trigger(cmd) == expected
+
+
 def test_pr_selector_ignores_non_head_gh():
     assert ARM._pr_selector("echo gh pr merge 42") is None
     assert ARM._pr_selector("gh pr merge 42") == "42"

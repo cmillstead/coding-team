@@ -427,12 +427,113 @@ class TestMultiLineAndGroupedInvocations:
     def test_quoted_or_argument_mention_is_not_an_invocation(self, command):
         assert _git_lib(f"git.git_invocations({command!r})") == []
 
-    def test_substitution_as_global_option_value_is_unchanged(self):
-        """`-C $(pwd)`: the opener is NOT padded, so this parses as it always did."""
+    def test_substitution_as_global_option_value_is_one_value(self):
+        """`-C $(pwd)`: the whole substitution is the option's value, quoted or not."""
         assert _git_lib("git.git_invocations('git -C $(pwd) add src/a.py')") == [
-            [")", ["add", "src/a.py"]],
+            ["add", ["src/a.py"]],
         ]
+        assert _git_lib("git.git_global_target_dir('git -C $(pwd) add src/a.py')") == "$(pwd)"
         assert _git_lib("git.git_invocations('git -C \"$(pwd)\" status')") == [["status", []]]
+
+    def test_substitution_inside_a_global_option_value_is_also_reported(self):
+        command = "git -C $(git rev-parse --show-toplevel) add .env"
+        assert _git_lib(f"git.git_invocations({command!r})") == [
+            ["add", [".env"]], ["rev-parse", ["--show-toplevel"]],
+        ]
+
+    @pytest.mark.parametrize("command,expected", [
+        ("x=$(git add .env)", [["add", [".env"]]]),
+        ("x=`git add -A`", [["add", ["-A"]]]),
+        ('echo "$(git add -A)"', [["add", ["-A"]]]),
+        ("echo $( git add -A )", [["add", ["-A"]]]),
+        ("` git add .env`", [["add", [".env"]]]),
+        ('echo "a $(echo "$(git add -A)") b"', [["add", ["-A"]]]),
+        ("echo '$(git add -A)'", []),
+        ("echo $((1 << 2))\ngit add -A", [["add", ["-A"]]]),
+    ])
+    def test_substitution_anywhere_in_a_word_is_an_invocation(self, command, expected):
+        assert _git_lib(f"git.git_invocations({command!r})") == expected
+
+    def test_quoted_heredoc_message_is_still_one_argument(self):
+        """`-m "$(cat <<'EOF' ... EOF)"` keeps its exact text as the single -m value."""
+        message = "$(cat <<'EOF'\nfix: x\n\nDon't `git add -A`.\nEOF\n)"
+        command = f'git commit -m "{message}"'
+        assert _git_lib(f"git.git_invocations({command!r})") == [["commit", ["-m", message]]]
+
+    @pytest.mark.parametrize("command,expected", [
+        ("git add a.py 2>&1", ["a.py"]),
+        ("git add a.py > /dev/null 2>&1", ["a.py"]),
+        ("git add a.py &>/dev/null .env", ["a.py", ".env"]),
+        ("git add a.py >>log.txt b.py", ["a.py", "b.py"]),
+        ("git add a.py 2>&1 | tee out.pem", ["a.py"]),
+        ("git add a.py & git add b.py", ["a.py", "b.py"]),
+    ])
+    def test_redirections_are_not_arguments(self, command, expected):
+        assert _git_lib(f"git.extract_file_paths({command!r})") == expected
+
+    @pytest.mark.parametrize("command,expected", [
+        ("cat <<EOF > notes.md\ngit add -A\nEOF", []),
+        ("cat <<'EOF'\ngit push\nEOF\ngit status", ["status"]),
+        ("cat <<-EOF\n\tgit push\n\tEOF\ngit status", ["status"]),
+        ("cat <<A <<B\ngit push\nA\ngit merge x\nB\ngit status", ["status"]),
+        ("cat <<EOF > n.txt && git fetch\ngit push\nEOF", ["fetch"]),
+        ("cat <<EOF\ngit push", []),
+        ("bash <<'EOF'\ngit push\nEOF", ["push"]),
+        ("sudo /bin/bash -s <<EOF\ngit push\nEOF", ["push"]),
+        ("cat <<EOF | sh\ngit push\nEOF", ["push"]),
+        ("cat <<< EOF\ngit push", ["push"]),
+        ("echo '<<EOF'\ngit push\nEOF", ["push"]),
+        ('x="$(cat <<EOF\ngit push\nEOF)"\ngit status', ["status"]),
+    ])
+    def test_heredoc_body_is_data_unless_a_shell_reads_it(self, command, expected):
+        assert _git_lib(f"[sub for sub, _ in git.git_invocations({command!r})]") == expected
+
+    def test_heredoc_body_is_not_a_staging_mention(self):
+        command = "cat <<'EOF' > notes.md\ndon't run git add here\nEOF"
+        assert _git_lib(f"git.git_parse_failed({command!r})") is False
+        assert _git_lib(f"git.mentions_git_staging({command!r})") is False
+
+    def test_splitter_returns_a_non_string_unchanged(self):
+        assert _git_lib("git._split_glued_separators(None)") is None
+
+
+class TestTokenCache:
+    def test_results_are_fresh_lists_on_every_call(self):
+        """The tokens are cached; a caller that mutates its result must not see it again."""
+        code = (
+            "from _lib import git\n"
+            "command = 'git add a.py && git commit -m x'\n"
+            "tokens, ok = git.tokenize_checked(command)\n"
+            "tokens.clear()\n"
+            "private = git._tokenize(command)\n"
+            "private.append('extra')\n"
+            "invocations = git.git_invocations(command)\n"
+            "invocations[0][1].append('-A')\n"
+            "invocations.clear()\n"
+            "assert git.tokenize_checked(command) == "
+            "(['git', 'add', 'a.py', '&&', 'git', 'commit', '-m', 'x'], True)\n"
+            "assert git._tokenize(command) == git.tokenize_checked(command)[0]\n"
+            "assert git.git_invocations(command) == "
+            "[('add', ['a.py']), ('commit', ['-m', 'x'])]\n"
+            "assert git.is_broad_add(command) is False\n"
+            "print('ok')\n"
+        )
+        result = run_python(code)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "ok"
+
+    def test_cache_does_not_mix_up_commands(self):
+        code = (
+            "from _lib import git\n"
+            "commands = [f'git add file{n}.py' for n in range(20)]\n"
+            "for _ in range(2):\n"
+            "    for n, command in enumerate(commands):\n"
+            "        assert git.extract_file_paths(command) == [f'file{n}.py']\n"
+            "print('ok')\n"
+        )
+        result = run_python(code)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "ok"
 
     @pytest.mark.parametrize("command,expected", [
         ("git add src/a.py tests/test_a.py", ["src/a.py", "tests/test_a.py"]),
@@ -457,7 +558,18 @@ class TestAddPathsUnreadable:
         ("git add $(git ls-files -m)", True),
         ("git add `cat list.txt`", True),
         ("git add ':(glob)**/*.py'", True),
-        ("git add -- '$x'", True),
+        ('git add -- "$x"', True),
+        ('git add "posts.$id.tsx"', True),
+        ('git add "a`b`.py"', True),
+        ("git add ${FILE}", True),
+        ("git -C $(pwd) add $FILE", True),
+        # Single-quoted or backslash-escaped: the shell leaves it alone, it is a name.
+        ("git add -- '$x'", False),
+        ("git add 'app/routes/posts.$id.tsx'", False),
+        ("git add app/routes/posts.\\$id.tsx", False),
+        ("git add 'a`b.py'", False),
+        ("git -C $(pwd) add src/a.py", False),
+        ("git add a.py > $OUT", False),
         ("git stage $FILES", True),
         ("git status && git add $FILES", True),
         ("git add src/a.py", False),
