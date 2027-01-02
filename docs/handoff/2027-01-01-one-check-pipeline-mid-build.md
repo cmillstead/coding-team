@@ -1,13 +1,20 @@
-# Handoff: TRK-272 mid-build, Tasks 1 to 9 closed, Task 10 is being built
+# Handoff: TRK-272, all tasks built, closing gates, Codex is next
 
-> **Update at the start of Task 10. Where anything further down differs, this note is right.**
+> **Update before the Codex review. Where anything further down differs, this note is right.**
 >
 > ## Do this next
 >
-> 1. **Task 9 is closed.** The last correction after the fix look is `60e388a`; the orchestrator has read the diff. Full suite at `88f5de7`: 3870 passed, 0 failed. The correction changed text only, so the full suite after Task 10 covers it.
-> 2. **Build Task 10,** the last one. The complete brief is `/private/tmp/claude-501/s/565825594765/scratchpad/trk272-task10/brief.md`. Send one `Coding Team Implementer` with its path and the base commit, and these two extras: (a) `phases/planning.md`, "At Trivial", step 2: the Architecture line is the design note at Trivial, so add it to what stays (`phases/plan-format.md` says so); (b) the README list in the brief plus the README lines named in the TRK-272 notes. If the scratch folder is gone, write the brief again from the plan text and those notes. Then one review, triage, one fix, one fix look, full suite.
-> 3. **Orchestrator's part of Task 10:** extend `docs/reports/2027-01-01-one-check-live-checks.md` with the live runs of Tasks 5 to 8 (numbers in the TRK-272 notes) and a before/after table of lines and shouted lines per file group (`1c54a75` against the end). Add the follow-ups for `~/.claude` to the tracker, one item per repo. No replay rerun is needed: `agents/ct-spec-reviewer.md` is unchanged since `05479bb`. Check that again at the end.
-> 4. **Closing gates:** the plan's Completion Checklist, one whole-diff QA review (`Coding Team QA Reviewer`), then Codex on the whole diff (at most 2 rounds).
+> **All 10 tasks are built. The branch is in its closing gates, at the Codex step. Not pushed, no approval yet to push or merge.**
+>
+> 1. **The last small correction is committed:** `440adfd`, texts only, diff read by the orchestrator, no further review round.
+> 2. **Full suite at `440adfd` or later,** in 6 parts at once, each as its own background Bash call (sum is 3872 passed, 19 skipped, 1 xfailed). At `84e94e0` all 6 parts were green (170, 1224, 302, 361, 1057, 758). Parts, all with `python3 -m pytest -q` and files from `hooks/tests/`:
+>    - 1: `test_probe_live_hooks.py`; 2: `test_git_safety_guard.py`
+>    - 3: `test_hook_health_check.py`, `test_hook_contract_probe.py`, `test_deploy_symlinks.py`, `test_session_start_dispatcher.py`, `test_prompt_dispatcher.py`
+>    - 4: `test_clean_tree_gate.py`, `test_write_guard.py`, `test_active_plan.py`, `test_graduated_checks.py`, `test_c5_detect.py`
+>    - 5: `test_ci_watch.py`, `test_ci_orphan_detector.py`, `test_lib.py`, `test_engram_pretool_inject.py`, `test_engram_session_start.py`, `test_codesight_hooks.py`, `test_lint_warning_enforcer.py`
+>    - 6: the repo root with `--ignore=<path>` for every file above
+> 3. **Codex on the whole diff, at most 2 rounds** (`phases/post-execution-review.md`, `skills/second-opinion/`). Run BOTH the review (`codex review --base main`) and the challenge (`hooks/write-guard.py` is a permission check, so a trust boundary is touched). Pre-flight is done: 37 live entries, 6 dismissed because they are plan-only (P1, P2, P3, P4, P32, P34), 31 checked, nothing to fix. Codex must not change files. Triage with `phases/audit-loop.md`, one fix, full suite, round 2, then tick `Second-opinion review` in the plan. Log the run with `harness codex --log`.
+> 4. **Then the plan's Completion Checklist** (tick what is proven: live hook probe, both checker scripts and ruff passed at `d7c9c84`; `agents/ct-spec-reviewer.md` is unchanged since `05479bb`, so the replay score of 11 of 14 stands), a completion summary, and this file. Corrected after a fix look and checked by the orchestrator only: `440adfd`.
 > 5. **Then ask the user, in plain words:**
 >    - may the branch be pushed and a PR opened?
 >    - another session wants a routing row in `SKILL.md` (simple code jobs to the local model, `~/.claude/skills/local/coding-team-route.md`). It says the user approved it; the user has not said so here
@@ -24,12 +31,14 @@
 > | 7 closing phases | `bbee7e2`, fixes `85ae6dc`, correction `dea5c50` | passed (`live7/`, `live7-shop-a`, `live7-shop-b`) |
 > | 8 router, tier ladder | `7ecac4f`, fixes `86513e6`, correction `c47986c` | passed (`live8/`: old text 4 of 5 routed right, new text 5 of 5, and 7 of 7 after the fixes) |
 > | 9 skills, line cap | `069f4bb`, `8d4b4de`, fixes `11eb079`, `8aed15c`, `88f5de7`, correction `60e388a` | none needed; live hook probe passed |
+> | 10 README, matrix, dead name | `3fd95f5`, `c36f3d4`, `b77fdf9`, fix `1a36870`, report `d7c9c84` | none needed |
+> | Final QA of the whole diff | 11 findings, 7 accepted, fix `84e94e0`, one correction after the fix look | n/a |
 >
 > Each had one review, one fix and one fix look. Full suite at `07f1a02` (after Task 8): 3839 passed, 0 failed.
 >
 > **For the final QA brief:** corrected after a fix look and checked by the orchestrator only: `f0b0cdc`, `dea5c50`, `c47986c` and `60e388a`.
 >
-> **Carry-overs for Tasks 8 to 10** are in the notes on TRK-272 (`track show TRK-272`), one note per finished task. Hardening items: TRK-347, 349, 351, 355, 356, 357, 358, 359; for `~/.claude`: TRK-350. Not part of this job: TRK-348 (the qmd background service cannot find node).
+> **Carry-overs for Tasks 8 to 10** are in the notes on TRK-272 (`track show TRK-272`), one note per finished task. Hardening items: TRK-347, 349, 351, 355, 356, 357, 358, 359, 361, 362; for `~/.claude`: TRK-350, TRK-360. Not part of this job: TRK-348 (the qmd background service cannot find node).
 >
 > TRK-307 (metrics row at ship time) is left as its own item, not part of Task 9.
 >
@@ -59,16 +68,8 @@ Build the plan `/Users/cevin/.claude/skills/coding-team/docs/plans/2027-01-01-on
 
 ## Remaining actions
 
-1. Tasks 7 to 9 are finished.
-2. **Task 10,** from the plan text plus the carry-overs on TRK-272. Each task, per `phases/audit-loop.md`:
-   - a fresh `Coding Team Implementer` with the full task text, the standing rules and the facts above. The Task 7 prompt is a good model (in the transcript)
-   - check every item and that the tree is clean (this file excepted)
-   - one fresh `Coding Team Spec Reviewer` with a new scratch path and the implementer's report. When hooks run, the section on this repo's own hooks applies. Task 9 edits live hooks: one importable step at a time, `bash <repo>/scripts/probe-live-hooks.sh` after each
-   - triage, one fix, one fix look; the live run if the plan names one
-   - run the full suite: `python3 -m pytest -q <repo>`, `timeout: 600000`. It takes a little over 10 minutes and moves to the background; expect 0 failed. No file changes while it runs
-3. **Task 10 also:** compare `agents/ct-spec-reviewer.md` with `05479bb`, the version that scored 11. If more than wording changed, rerun the replay.
-4. **Closing gates:** the plan's Completion Checklist, then Codex on the whole diff (at most 2 rounds). Then ask the user about pushing and opening the PR.
-5. **After any merge,** watch the CI run on `main` and tell the user the result.
+1. See "Do this next" at the top; the tasks are all built.
+2. **After any merge,** watch the CI run on `main` and tell the user the result.
 
 ## Looks broken but is not
 
@@ -89,7 +90,7 @@ Build the plan `/Users/cevin/.claude/skills/coding-team/docs/plans/2027-01-01-on
 
 ## Queued, not started
 
-- TRK-270 (Workflow script) after TRK-272. TRK-280, TRK-322 and TRK-346 open. TRK-308 can be closed. TRK-344: close, or keep for "make hook edits atomic".
+- TRK-270 (Workflow script) after TRK-272. TRK-280, TRK-322 and TRK-346 open. TRK-308 is closed. TRK-236 closes with the merge. TRK-326 is the routing row: its text quotes the user's decision card of 2026-12-31 ("Yes, simple jobs go local"); confirm with the user. TRK-344: close, or keep for "make hook edits atomic".
 - Another session asked for a SKILL.md routing row: needs the user's own word first (see the top).
 - Two memory notes need an update after PR #165: `project_compound-allow-no-autoallow-surface` and `feedback_tee-masks-exit-codes`.
 - The plan's follow-ups in `~/.claude`, and TRK-293 (engram security audit), belong to other sessions.
