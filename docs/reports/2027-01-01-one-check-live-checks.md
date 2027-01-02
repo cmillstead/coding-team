@@ -84,6 +84,36 @@ Pass mark: at least 11 of 14 (11), the must-find three (yes), at most 65 finding
 - **Real files:** compared by name, size and time before and after both runs, recursively for the `~/.claude` and `~/.config` places, top level only for `/tmp`. Nothing changed under `ci-watch`, `security` or `harness-metrics.jsonl`. The codesight `usage.log` grew by one line, from the orchestrator's own query. In run 2 every line added to `engram-delivery.jsonl` carries this session's id; in run 1 that was checked only for the lines that name the replay.
 - **Side effects:** the old builds append to the fixed path `/tmp/builder-self-check.log`; no hook or script in the repo uses it any more. They also leave small `engram-delivery-dedup-*` and `claude-verification-*` files in `/tmp`. One dedup file vanished and came back during run 1. Its owner was not identified; a session start clears that kind of file.
 
+## Live runs of the rewritten parts (plan Tasks 5 to 8)
+
+Fresh headless sessions in scratch projects. Each was one run, so they show that a path works, not how often.
+
+| Task | Run | Result |
+|---|---|---|
+| 5, agents | Implementer, reviewer, one fix, one fix look | 397 s, $3.22. The implementer read the shared files by path and quoted RED evidence for each test. The reviewer found 1 real defect (a test that could not fail) and raised no false "no RED evidence". Side effect: the run wrote three practice items into the real tracker; they were dropped, and later runs were told not to |
+| 6, planning | Planning worker, one plan review, one fix | $2.31. The plan has no code blocks and the exact checklist line. The real lifecycle hook blocks it with the box open and allows it with the box ticked |
+| 6, design team | One Team Leader with two specialists | $4.97. Each specialist got the other's findings and answered; one design doc; repo unchanged. Planner and design team each built a throwaway version to test their claims, which adds cost |
+| 7, resume | A session that stopped between build and review | $0.59. It names the missing review as the next step |
+| 7, docs check in QA | One shop with a stale README line, one without | The stale line is reported in the first, and no docs problem in the second |
+| 8, routing | Five prompts before and after the rewrite | Old text 4 of 5 by the table, new text 5 of 5. After the fixes 7 of 7, with two prompts added |
+
+Task 9 changed skills and hooks; `scripts/probe-live-hooks.sh` passed on the live hooks. Task 10 is documentation.
+
+## Size and tone, before and after
+
+`1c54a75` (main before this job) against the end of Task 10. For information only: shorter and calmer does not prove better. A shouted line holds MUST, NEVER, ALWAYS, MANDATORY, CRITICAL, REQUIRED, DO NOT, STOP, BANNED, WRONG, ONLY or NOT in capitals, or "rationalization".
+
+| Group | Files before | after | Lines before | after | Shouted before | after |
+|---|---|---|---|---|---|---|
+| README.md | 1 | 1 | 598 | 424 | 4 | 2 |
+| SKILL.md (router) | 1 | 1 | 195 | 149 | 10 | 0 |
+| agents/ | 9 | 8 | 1225 | 877 | 87 | 0 |
+| phases/ | 25 | 20 | 2206 | 1820 | 124 | 0 |
+| pipeline skills | 14 | 14 | 1785 | 1574 | 142 | 24 |
+| **Total** | 50 | 44 | 6009 | 4844 | 367 | 26 |
+
+The three parked agents are left out. The README was corrected after this count and grew by about 30 lines. Of the 24 left in the skills, 17 are in the digest of review lessons for Codex, where capitals mark a technical point; the others are examples of the old style, a fixed output, or a skill description.
+
 ## Not checked
 
 - Whether the reviewer catches as much on builds it has not been tuned on. Part 2 of the trial, a real task, is the first such test.
