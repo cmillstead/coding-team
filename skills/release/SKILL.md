@@ -112,7 +112,7 @@ Before step 1, the branch has to be ready:
    ```
    Summarize: N files changed, M commits, key changes.
 
-6. **Push and create PR:** if the branch already has an open one, do not create another, and leave its body as it is. If the remote lacks commits, run steps 3 and 4, unless they just ran. If code was committed in them, go back to 4b first, unless it is a CI fix to the open pull request. Then push. If the remote lacks nothing, go on with step 7. For a new PR:
+6. **Push and create PR:** if the branch already has an open one, do not create another, and leave its body as it is. If the remote lacks commits, run steps 3 and 4, unless they just ran. If code was committed since the gate in 4b was last settled, go back to 4b first, unless it is a CI fix to the open pull request. Then push. If the remote lacks nothing, go on with step 7. For a new PR:
    ```bash
    git push -u origin HEAD
    gh pr create --title "<title>" --body "<summary with test plan and the record line>"
