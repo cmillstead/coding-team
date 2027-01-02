@@ -2573,8 +2573,9 @@ class TestSkillLineCap:
     def test_edit_whose_old_string_is_not_in_the_file(self, repo: Path, lines: int):
         """The file has a curly apostrophe and the Edit a straight one; the growth still counts."""
         skill = self._skill(repo, _skill_text(lines - 1, body_line="it\u2019s here"))
+        two_lines = "it's here\nit's here"
         tool_input = {
-            "file_path": str(skill), "old_string": "it's here", "new_string": "it's here\nmore",
+            "file_path": str(skill), "old_string": two_lines, "new_string": f"{two_lines}\nmore",
         }
         result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
         self._assert_capped_at(lines, result)
