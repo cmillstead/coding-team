@@ -32,6 +32,7 @@ RECORDS = [
     "memory/decisions/decision.md",
     "docs/team-memory.md",
     "docs/team-memory-archive.md",
+    "docs/handoff/handoff.md",
 ]
 CODE = "def answer():\n    if True:\n        return 1\n    return 2\n"
 

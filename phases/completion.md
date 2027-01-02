@@ -31,7 +31,7 @@ Without a plan, or with one that has no such line, "Without a plan" in `phases/p
 | Nothing is left uncommitted | In every worktree, as "Check the report" in `phases/execution.md` describes |
 | The work is on a feature branch | If it is on main or master, create the branch before you go on |
 
-Settle what is missing. A failing test is fixed by an implementer or taken to the user, however old it is, and there are no completion options while tests fail. If something else is still missing after 2 attempts, take that to the user too.
+Settle what is missing. A failing test is fixed by an implementer or taken to the user, however old it is, and there are no completion options while tests fail. If code is committed here, go through "Without a plan" in `phases/post-execution-review.md` again before you go on, whatever the plan's line says: Codex has not seen that code. If something else is still missing after 2 attempts, take that to the user too.
 
 ## 2. Completion summary
 
@@ -124,11 +124,11 @@ Then commit the new and changed files in that worktree: `docs: completion record
 
 **Push and create a pull request.** With `/release`, its steps 1 to 7 take the place of items 1 to 3; go on here with item 4.
 
-1. At Small, Medium and Large, first run the full tests, the linter, and type checking if the project has it. If one fails, an implementer fixes it before the push: CI will not see it differently. At Trivial the earlier run is enough.
+1. At Small, Medium and Large, first run the full tests, the linter, and type checking if the project has it. If one fails, an implementer fixes it before the push: CI will not see it differently. The fix then goes through the Codex gate, as in step 1, before the push too. At Trivial the earlier run is enough.
 2. Push, and create the pull request with a summary, a test plan and the record line, as in step 6 of `/release`.
 3. Follow "CI Fix Protocol" below.
 4. When CI is green, there is no CI, or the user has decided what happens to a red pull request, go on with step 6. Do not wait for the merge: it may come days later, and until then the metrics would be missing and the plan would stay open.
-5. Merge only when the user says so, also when CI is green. If they say so before step 7 is done, finish steps 6 and 7 first, so that a plan on the branch is closed. Merge as "To merge" in `/release` says: it checks the Codex gate again.
+5. Merge only when the user says so, also when CI is green. If they say so before step 7 is done, finish steps 6 and 7 first, so that a plan on the branch is closed. Merge as "To merge" in `/release` says: there the record decides the Codex gate, not the plan's line.
 
 **Keep as-is:** tell the user the name of the branch and the path of the worktree.
 

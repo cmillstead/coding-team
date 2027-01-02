@@ -9,7 +9,7 @@ You have a plan or a diff checked by OpenAI's Codex CLI. It is a different model
 
 | Called with | What to do |
 |---|---|
-| No arguments | Look for a diff (`git diff <base> --stat`, with `<base>` from Mode 1) and review it. If there is none, ask what to review |
+| No arguments | Look for a diff (`git diff --merge-base <base> --stat`, with `<base>` from Mode 1) and review it. If there is none, ask what to review |
 | `review` | Review the current diff, or the plan file that was named |
 | `challenge` | Try to break the current diff |
 | `consult <question>` | Ask an open question |
@@ -136,7 +136,7 @@ Before you present anything:
 
 1. Take every file path from the Codex findings.
 2. Check that it exists: `test -e "$REPO_ROOT/<path>"`
-3. If a finding names a file that is not in this repo, Codex reviewed a different codebase. Mark it **WRONG REPO**, do not present those findings as real, and run again with an explicit diff: pipe `git diff <base>` directly to Codex via `codex exec` instead of relying on `codex review --base <base>`.
+3. If a finding names a file that is not in this repo, Codex reviewed a different codebase. Mark it **WRONG REPO**, do not present those findings as real, and run again with an explicit diff: pipe `git diff --merge-base <base>` directly to Codex via `codex exec` instead of relying on `codex review --base <base>`.
 4. Report: `Validation: all findings reference files in $(basename $REPO_ROOT)` or `WARNING: Codex reviewed wrong repo — N findings reference paths outside this repo`
 
 ### Present results

@@ -84,9 +84,9 @@ Before step 1, the branch has to be ready:
         fi
     fi
     ```
-    - **`AMBIGUOUS=1`:** stop and print "BLOCKED: multiple plans claim `status: in-progress` in docs/plans/. Resolve by marking stale plans `status: complete` before retrying /release."
-    - **`ACTIVE_PLAN` is empty:** no plan is running. Follow "Without a plan" in `phases/post-execution-review.md`. When the gate is settled, go on with step 5. While a real defect is open, nothing is pushed or merged; once it is fixed, go on from step 3.
-    - **`ACTIVE_PLAN` is set:** look at the line in its Completion Checklist:
+    - **`AMBIGUOUS=1`:** stop, also on the way "To merge", and print "BLOCKED: multiple plans claim `status: in-progress` in docs/plans/. Resolve by marking stale plans `status: complete` before retrying /release."
+    - **You are on the way "To merge", step 6 sent you back, or `ACTIVE_PLAN` is empty:** follow "Without a plan" in `phases/post-execution-review.md`, whatever the line in a running plan says. The record decides, because a tick does not show whether code, such as a CI fix, was committed after it. When the gate is settled, go on with step 5. While a real defect is open, nothing is pushed or merged; once it is fixed, go on from step 3.
+    - **Otherwise, with `ACTIVE_PLAN` set:** look at the line in its Completion Checklist:
       ```bash
       grep -E '^- \[[ x]\] Second-opinion review' "$ACTIVE_PLAN"
       ```
@@ -112,7 +112,7 @@ Before step 1, the branch has to be ready:
    ```
    Summarize: N files changed, M commits, key changes.
 
-6. **Push and create PR:** if the branch already has an open one, do not create another, and leave its body as it is. If the remote lacks commits, run steps 3 and 4, unless they just ran, and push. Otherwise go on with step 7. For a new PR:
+6. **Push and create PR:** if the branch already has an open one, do not create another, and leave its body as it is. If the remote lacks commits, run steps 3 and 4, unless they just ran. If code was committed in them, go back to 4b first, unless it is a CI fix to the open pull request. Then push. If the remote lacks nothing, go on with step 7. For a new PR:
    ```bash
    git push -u origin HEAD
    gh pr create --title "<title>" --body "<summary with test plan and the record line>"

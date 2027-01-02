@@ -13,7 +13,7 @@ REVIEW_ID=$(uuidgen | tr '[:upper:]' '[:lower:]' | head -c 8)
 codex review --base <base> 2>&1 | tee /tmp/second-opinion-review-${REVIEW_ID}.txt
 ```
 
-Note: `codex review` runs an opinionated review automatically — custom instructions cannot be passed with `--base`. For custom-prompted reviews, use Mode 3 (consult) with an explicit `git diff` command.
+Note: `codex review` runs an opinionated review automatically — custom instructions cannot be passed with `--base`. For custom-prompted reviews, use Mode 3 (consult) with an explicit `git diff --merge-base <base>` command.
 
 ### Review: uncommitted changes
 ```bash
@@ -104,7 +104,7 @@ When a diff/code review (`codex review --base <base>`, `codex review --uncommitt
 2. Apply fixes to the diff.
 3. Pass the "Verification gate" above. This loop introduces regressions more often than any other.
 4. Summarize the fixes you made in response to the findings (so the re-review has visibility into what changed).
-5. Re-dispatch the diff review: `codex review --base <base>` (or `--uncommitted`), or `codex exec` with the updated `git diff`. Capture output as usual.
+5. Re-dispatch the diff review: `codex review --base <base>` (or `--uncommitted`), or `codex exec` with the updated `git diff --merge-base <base>`. Capture output as usual.
 
 At most 2 rounds (SKILL.md, Mode 1, which also says what happens to findings that are still open).
 
@@ -116,7 +116,7 @@ codex exec \
   -c model_reasoning_effort=xhigh \
   "You are an adversarial code reviewer. Your job is to BREAK this code.
 
-Run 'git diff <base>' to see the changes, then read the surrounding codebase for context.
+Run 'git diff --merge-base <base>' to see what this branch changes, then read the surrounding codebase for context.
 
 For each changed file, try to construct:
 1. Inputs that cause crashes, panics, or unhandled exceptions
