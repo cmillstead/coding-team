@@ -1,12 +1,17 @@
-# Handoff: TRK-272 mid-build, Tasks 1 to 8 done, Task 9 next
+# Handoff: TRK-272 mid-build, Tasks 1 to 9 closed, Task 10 is being built
 
-> **Update after Task 8. Where anything further down differs, this note is right.**
+> **Update at the start of Task 10. Where anything further down differs, this note is right.**
 >
-> ## Do this next: Task 9
+> ## Do this next
 >
-> 1. **Full suite at `c47986c`** or later: the result is in the TRK-272 notes. Run it again if it is not there. No file changes while it runs.
-> 2. **Build Task 9.** The complete brief is `/private/tmp/claude-501/s/565825594765/scratchpad/trk272-task9/brief.md`. Send one `Coding Team Implementer` with its path and the base commit. If the scratch folder is gone, write it again from the plan text and the carry-overs on TRK-272. `skills/doc-sync/SKILL.md` is now in the plan's `instruction_files:`.
-> 3. **Ask the user at the end** about the routing row another session wants in `SKILL.md` (simple code jobs to the local model, `~/.claude/skills/local/coding-team-route.md`). That session says the user approved it; the user has not said so here.
+> 1. **Task 9 is closed.** The last correction after the fix look is `60e388a`; the orchestrator has read the diff. Full suite at `88f5de7`: 3870 passed, 0 failed. The correction changed text only, so the full suite after Task 10 covers it.
+> 2. **Build Task 10,** the last one. The complete brief is `/private/tmp/claude-501/s/565825594765/scratchpad/trk272-task10/brief.md`. Send one `Coding Team Implementer` with its path and the base commit, and these two extras: (a) `phases/planning.md`, "At Trivial", step 2: the Architecture line is the design note at Trivial, so add it to what stays (`phases/plan-format.md` says so); (b) the README list in the brief plus the README lines named in the TRK-272 notes. If the scratch folder is gone, write the brief again from the plan text and those notes. Then one review, triage, one fix, one fix look, full suite.
+> 3. **Orchestrator's part of Task 10:** extend `docs/reports/2027-01-01-one-check-live-checks.md` with the live runs of Tasks 5 to 8 (numbers in the TRK-272 notes) and a before/after table of lines and shouted lines per file group (`1c54a75` against the end). Add the follow-ups for `~/.claude` to the tracker, one item per repo. No replay rerun is needed: `agents/ct-spec-reviewer.md` is unchanged since `05479bb`. Check that again at the end.
+> 4. **Closing gates:** the plan's Completion Checklist, one whole-diff QA review (`Coding Team QA Reviewer`), then Codex on the whole diff (at most 2 rounds).
+> 5. **Then ask the user, in plain words:**
+>    - may the branch be pushed and a PR opened?
+>    - another session wants a routing row in `SKILL.md` (simple code jobs to the local model, `~/.claude/skills/local/coding-team-route.md`). It says the user approved it; the user has not said so here
+>    - `/release` without a plan skips Codex and does not say so, while the user's global rules want that review for every real change (TRK-359 a)
 >
 > ## Results so far
 >
@@ -18,12 +23,13 @@
 > | 6 design and planning phases | `3b8c22a`, fixes `86922d0`, correction `f0b0cdc` | passed (`live6/`) |
 > | 7 closing phases | `bbee7e2`, fixes `85ae6dc`, correction `dea5c50` | passed (`live7/`, `live7-shop-a`, `live7-shop-b`) |
 > | 8 router, tier ladder | `7ecac4f`, fixes `86513e6`, correction `c47986c` | passed (`live8/`: old text 4 of 5 routed right, new text 5 of 5, and 7 of 7 after the fixes) |
+> | 9 skills, line cap | `069f4bb`, `8d4b4de`, fixes `11eb079`, `8aed15c`, `88f5de7`, correction `60e388a` | none needed; live hook probe passed |
 >
-> Each had one review, one fix and one fix look. Full suite at `86513e6`: 3839 passed, 0 failed.
+> Each had one review, one fix and one fix look. Full suite at `07f1a02` (after Task 8): 3839 passed, 0 failed.
 >
-> **For the final QA brief:** corrected after a fix look and checked by the orchestrator only: `f0b0cdc`, `dea5c50` and `c47986c`.
+> **For the final QA brief:** corrected after a fix look and checked by the orchestrator only: `f0b0cdc`, `dea5c50`, `c47986c` and `60e388a`.
 >
-> **Carry-overs for Tasks 8 to 10** are in the notes on TRK-272 (`track show TRK-272`), one note per finished task. Hardening items: TRK-347, 349, 351, 355, 356, 357; for `~/.claude`: TRK-350. Not part of this job: TRK-348 (the qmd background service cannot find node).
+> **Carry-overs for Tasks 8 to 10** are in the notes on TRK-272 (`track show TRK-272`), one note per finished task. Hardening items: TRK-347, 349, 351, 355, 356, 357, 358, 359; for `~/.claude`: TRK-350. Not part of this job: TRK-348 (the qmd background service cannot find node).
 >
 > TRK-307 (metrics row at ship time) is left as its own item, not part of Task 9.
 >
@@ -43,7 +49,7 @@ Build the plan `/Users/cevin/.claude/skills/coding-team/docs/plans/2027-01-01-on
 
 - Branch `feat/one-check-pipeline`, not pushed, off `main` at `1c54a75`. PR #166 is merged and CI on `main` passed (run 53188656501).
 - Commits: `e046ebd` old handoff, `3265467` Task 1, `cb5e5f9` Task 1 fixes, `05479bb` reviewer text improvement, `458cda5` Task 2 report.
-- Later commits are in the table at the top. The last code commit is `c47986c`.
+- Later commits are in the table at the top. The last one before Task 10 is `60e388a`.
 
 ## Results of Tasks 1 and 2
 
@@ -53,8 +59,8 @@ Build the plan `/Users/cevin/.claude/skills/coding-team/docs/plans/2027-01-01-on
 
 ## Remaining actions
 
-1. Tasks 7 and 8 are finished.
-2. **Tasks 9 and 10,** from the plan text plus the carry-overs on TRK-272. Each task, per `phases/audit-loop.md`:
+1. Tasks 7 to 9 are finished.
+2. **Task 10,** from the plan text plus the carry-overs on TRK-272. Each task, per `phases/audit-loop.md`:
    - a fresh `Coding Team Implementer` with the full task text, the standing rules and the facts above. The Task 7 prompt is a good model (in the transcript)
    - check every item and that the tree is clean (this file excepted)
    - one fresh `Coding Team Spec Reviewer` with a new scratch path and the implementer's report. When hooks run, the section on this repo's own hooks applies. Task 9 edits live hooks: one importable step at a time, `bash <repo>/scripts/probe-live-hooks.sh` after each
