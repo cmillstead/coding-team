@@ -916,6 +916,25 @@ SKILL_MD_MAX_LINES = 500
 SKILL_MD_PATTERN = re.compile(r"\.claude/skills/.*/SKILL\.md(\.tmpl)?$")
 
 
+def _line_count_after_edit(current: str, tool_input: dict) -> int:
+    """Return how many lines `current` has after an Edit.
+
+    An Edit that cannot be applied here is estimated instead of ignored, so
+    that it does not get past the cap: the Edit tool may accept a near match.
+    """
+    old_string = tool_input.get("old_string", "")
+    new_string = tool_input.get("new_string", "")
+    current_lines = len(current.splitlines())
+    text = _text_after_edit(current, tool_input)
+    if text is None:
+        # A string is missing, so nothing can be taken out.
+        added = new_string if isinstance(new_string, str) else ""
+        return current_lines + len(added.splitlines())
+    if old_string and old_string not in current:
+        return current_lines - old_string.count("\n") + new_string.count("\n")
+    return len(text.splitlines())
+
+
 def check_skill_line_cap(tool_name: str, tool_input: dict) -> str | None:
     """Block writes to SKILL.md or SKILL.md.tmpl files that exceed the line cap.
 
@@ -939,7 +958,8 @@ def check_skill_line_cap(tool_name: str, tool_input: dict) -> str | None:
             return None  # Gstack-generated file — enforce on .tmpl instead
 
     if tool_name == "Write":
-        text = tool_input.get("content", "")
+        content = tool_input.get("content", "")
+        line_count = len(content.splitlines()) if content else 0
     else:
         try:
             current = Path(file_path).read_text(encoding="utf-8", errors="replace")
@@ -947,9 +967,8 @@ def check_skill_line_cap(tool_name: str, tool_input: dict) -> str | None:
             current = ""  # an Edit with an empty old_string creates the file
         except OSError:
             return None
-        text = _text_after_edit(current, tool_input)
+        line_count = _line_count_after_edit(current, tool_input)
 
-    line_count = len(text.splitlines()) if text else 0
     if line_count > SKILL_MD_MAX_LINES:
         file_label = "SKILL.md.tmpl" if file_path.endswith(".tmpl") else "SKILL.md"
         return (

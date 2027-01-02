@@ -732,6 +732,23 @@ class TestPhase5AmbiguityRecovery:
         )
         assert "cannot determine active plan state" in reason.lower()
 
+    @pytest.mark.parametrize("null_key", ["old_string", "new_string"])
+    def test_edit_with_a_null_string_is_blocked(self, repo: Path, null_key: str):
+        """An Edit that cannot be worked out does not count as demoting the plan."""
+        plan_a, _plan_b = self._two_in_progress(repo)
+        tool_input = {
+            "file_path": str(plan_a),
+            "old_string": "status: in-progress",
+            "new_string": "status: complete",
+            null_key: None,
+        }
+        event = {"tool_name": "Edit", "tool_input": tool_input}
+        parsed, stdout, _stderr, _rc = _run(event, cwd=repo)
+        assert parsed is not None and parsed.get("decision") == "block", (
+            f"an edit with a null string must fail closed, got {stdout!r}"
+        )
+        assert "cannot determine active plan state" in parsed.get("reason", "").lower()
+
 
 class TestPhase5ReferenceDataFilesAllowed:
     """DEFECT 2: co-located reference/DATA docs under instruction dirs are
@@ -2549,6 +2566,48 @@ class TestSkillLineCap:
         tool_input = {
             "file_path": str(skill), "old_string": "", "new_string": _skill_text(lines),
         }
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
+
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_edit_whose_old_string_is_not_in_the_file(self, repo: Path, lines: int):
+        """The file has a curly apostrophe and the Edit a straight one; the growth still counts."""
+        skill = self._skill(repo, _skill_text(lines - 1, body_line="it\u2019s here"))
+        tool_input = {
+            "file_path": str(skill), "old_string": "it's here", "new_string": "it's here\nmore",
+        }
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
+
+    @pytest.mark.parametrize("old_string", [None, 5], ids=["null", "number"])
+    def test_edit_whose_old_string_is_not_a_string(self, repo: Path, old_string):
+        """Nothing can be taken out, so the new lines come on top of the old ones."""
+        skill = self._skill(repo, _skill_text(10))
+        tool_input = {
+            "file_path": str(skill), "old_string": old_string, "new_string": "more\n" * 600,
+        }
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(610, result)
+
+    @pytest.mark.parametrize("new_string", [None, 5, ["x"]], ids=["null", "number", "list"])
+    def test_edit_whose_new_string_is_not_a_string(self, plain_repo_dir: Path, new_string):
+        """It takes nothing out, so a file over the cap stays over it.
+
+        In `plain_repo_dir`, because the mock check reads `new_string` first
+        when the path looks like a test path.
+        """
+        _init_repo(plain_repo_dir)
+        skill = self._skill(plain_repo_dir, _skill_text(502))
+        tool_input = {"file_path": str(skill), "old_string": "last", "new_string": new_string}
+        event = _pretooluse_event("Edit", tool_input, plain_repo_dir)
+        result = _run(event, cwd=plain_repo_dir)
+        self._assert_capped_at(502, result)
+
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_file_that_is_not_valid_utf8_is_counted(self, repo: Path, lines: int):
+        skill = self._skill(repo)
+        skill.write_bytes(_skill_text(lines - 1).encode().replace(b"text", b"\xff\xfe", 1))
+        tool_input = {"file_path": str(skill), "old_string": "last", "new_string": "last\nmore"}
         result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
         self._assert_capped_at(lines, result)
 
