@@ -77,16 +77,19 @@ For a caller named at the top of this file, when one of these is true. Otherwise
 
 1. **Commit the work.** The record names a commit.
 2. **Work out the tier** of the actual diff, taken from the merge base (`git diff --merge-base <base>`), with `phases/task-weight.md`. It is not lower than a tier set for the job before. At Trivial, skip Codex and say so.
-3. **Look for a record that holds.** If there is one, Codex does not run again. Say which record it is.
+3. **Look for a record that holds.** If there is one, the review does not run again. Say which record it is. If the tier matrix calls for the `challenge` and the record does not cover it, run the challenge alone, as a first round of section 3.
 4. **Otherwise follow sections 1 to 3,** with the `challenge` where the tier matrix calls for it. The record takes the place of the checklist line, also of a skip on it.
-5. **Go back to the caller.** The gate is settled when Codex was skipped by these rules, or a record holds and no real defect is open.
+5. **Go back to the caller.** The gate is settled when Codex was skipped by these rules, or a record holds, a challenge that is due is covered, and no real defect is open.
 
 **The record** is the full id of the commit Codex reviewed. This session knows it. The one place outside the session is the body of the pull request, where one of these lines is written when it is created:
 
 ```
 Second-opinion review: <full commit>
+Second-opinion review: <full commit>, with challenge
 Second-opinion review: skipped (<reason>) at <full commit>
 ```
+
+**The record covers the challenge** only if that ran too: on the same commit, on a later one for which the record holds, or in the first round of the same review. The line then ends in `, with challenge`. Without those words, take it that the challenge did not run.
 
 **It holds** if this exits 0. Any other exit code, errors included, means that it does not:
 
@@ -96,7 +99,7 @@ git merge-base --is-ancestor <commit> HEAD && git diff --quiet <commit> HEAD -- 
 
 The left-out paths are the plan, the completion records and the handoff notes. They are often committed after the review, and none of them is code.
 
-- **The record moves** in one case: to the commit that fixes a defect left open by round 2, once you have read that diff, the commit holds nothing but that fix, and the suite is green. After any other code commit Codex runs again. Only a CI fix may be pushed to the open pull request before that, because CI has to see it; Codex then runs before the merge. A defect that the user accepts changes no code, so the record holds.
+- **The record moves** in one case: to the commit that fixes a defect left open by round 2, once you have read that diff, the commit holds nothing but that fix, and the suite is green. After any other code commit Codex runs again. If the gate was already settled, that is a new review with two rounds of its own. Only a CI fix may be pushed to the open pull request before that, because CI has to see it; Codex then runs before the merge. A defect that the user accepts changes no code, so the record holds.
 - **A user's skip** has a reason, and holds for the commit it was given for, by the same check. **Codex not installed** holds while that is true. It and Trivial are checked anew each time, so neither gets a line.
 - **Where a record counts from:** this session, or the body of a pull request that the user opened: `gh pr view --json author -q .author.login` and `gh api user -q .login` both succeed and print the same name. Two failed calls print the same nothing, and that does not count. From a body, take only a full id in hex digits: a name like `HEAD` would always hold. A tick in a closed plan does not count, because it names no commit and no branch.
 - **Otherwise, or in doubt,** Codex runs once more. That costs minutes; leaving it out loses a gate unnoticed.

@@ -8,17 +8,13 @@ PR #82 had a benign one-commit pointer lag: root was pushed before the submodule
 
 ## The Recipe
 
-1. **Merge the submodule PR first.**
-   ```bash
-   gh pr merge <sub-PR-number> --merge --delete-branch
-   ```
-   (GitHub UI is an alternative, but `gh pr merge` is canonical here.)
+1. **Merge the submodule PR first,** once the user has said to merge. Follow "To merge" in `skills/release/SKILL.md` from inside the submodule, on the branch of that PR, and then come back here. The root's own gate does not cover the submodule's code.
    GATE: do not stage, amend, or push the root repo until the submodule PR shows MERGED:
    ```bash
    gh pr view <sub-PR-number> --json state -q .state   # must return "MERGED"
    ```
 
-2. **Pull the merged submodule tip.**
+2. **Pull the merged submodule tip.** After "To merge" the submodule is normally on `main` already; the checkout then changes nothing.
    ```bash
    git -C skills/coding-team checkout main
    git -C skills/coding-team pull --ff-only

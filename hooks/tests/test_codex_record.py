@@ -17,6 +17,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 REVIEW_MD = REPO_ROOT / "phases" / "post-execution-review.md"
 CALLERS = [
+    REPO_ROOT / "SKILL.md",
     REPO_ROOT / "skills" / "release" / "SKILL.md",
     REPO_ROOT / "skills" / "second-opinion" / "SKILL.md",
     REPO_ROOT / "phases" / "completion.md",

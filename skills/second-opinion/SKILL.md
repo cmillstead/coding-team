@@ -111,7 +111,7 @@ An independent review of a plan or a diff. Use `codex review --base <base>` for 
 
 Capture the output every time: `2>&1 | tee /tmp/second-opinion-review-${REVIEW_ID}.txt`
 
-**At most 2 rounds,** for plans and for diffs. Rounds after that mostly find flaws in the fixes of the round before: the loop then reviews itself and not the work. What is still open after round 2 goes to the user, each finding with your recommendation to fix or to accept it. Go beyond 2 rounds only if the user asks for it in this session.
+**At most 2 rounds per review,** for plans and for diffs. Rounds after that mostly find flaws in the fixes of the round before: the loop then reviews itself and not the work. What is still open after round 2 goes to the user, each finding with your recommendation to fix or to accept it. Go beyond 2 rounds only if the user asks for it in this session. Code committed after a settled gate gets a new review; fixes for findings do not.
 
 Between the rounds, make real improvements for each finding. For a plan, continue the Codex session with `codex exec resume`. The reference has both loops: "Iterative revision (plan review only)" and "Iterative revision (diff / code-fix review)".
 
