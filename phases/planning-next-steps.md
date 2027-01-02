@@ -1,6 +1,6 @@
 # Planning: Codex Review and Hand-Over
 
-> Loaded from `phases/planning.md`, when the plan has been reviewed and saved.
+> Loaded from `phases/planning.md`, when the plan has been saved and, above Trivial, reviewed.
 
 ## 1. Codex review of the plan
 

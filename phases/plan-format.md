@@ -1,6 +1,6 @@
 # Plan Format
 
-> Loaded from `phases/planning.md`, by the planning worker. Go back there for the check of your own plan when it is written.
+> Loaded from `phases/planning.md`, by whoever writes the plan: the planning worker, or the orchestrator at Trivial. Go back there when it is written.
 
 A plan says what has to be true when the work is done, and how to check it. The implementer reads the code and writes the solution, test first. So describe the behaviour, not the code: code in a plan has never been run, and its mistakes get copied.
 
@@ -113,7 +113,7 @@ status: planned
 
 | Value | Set by | Meaning |
 |---|---|---|
-| `planned` | The planning worker. Every new plan starts here | Not started. No gate is active |
+| `planned` | The planning worker, or the orchestrator at Trivial. Every new plan starts here | Not started. No gate is active |
 | `in-progress` | The orchestrator, at the start of Phase 5, before the first implementer | The write guard and the second-opinion gate are active |
 | `complete` | The orchestrator, at the end of Phase 6 | The gates are off again |
 

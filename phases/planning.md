@@ -2,6 +2,20 @@
 
 You prepare the input, a planning worker writes the plan, and a reviewer reads it once. Codex then reviews it, depending on the tier.
 
+| Planned tier (`phases/task-weight.md`) | What to do |
+|---|---|
+| Small, Medium, Large | Start with "Before you dispatch" below |
+| Trivial | Write the plan yourself, as the next section says. There is no planning worker and no review of the plan |
+
+## At Trivial: write the plan yourself (orchestrator)
+
+The change is one file, 20 lines or fewer, and fully specified, so there is nothing for a worker to work out. It still needs a plan file, because Phase 5 arms it and the gates at the end read it.
+
+1. Look at the place that changes, so that the path and the line are right. If you find a risk signal, or more than the tier allows, set the tier again and take the other row.
+2. Copy the template in `phases/plan-format.md`, with one task, and save it with `status: planned` to `docs/plans/YYYY-MM-DD-<feature>.md` in the **main repo root**. Its notes say what can be left out at Trivial. Goal, tier, stop line, the task and the Completion Checklist stay.
+3. Write the checklist line as `- [ ] Second-opinion review (skip: Trivial tier)`.
+4. Go on with the hand-over at the end of this file. The sections in between are for the other tiers.
+
 ## Before you dispatch (orchestrator)
 
 ### Count the inputs
@@ -26,7 +40,7 @@ compares the rows with [N].
 `Agent({ subagent_type: "general-purpose", description: "Write the plan", prompt })`. Keep the agent id. The prompt carries:
 
 - this opening: "You are the planning worker in Phase 4 of /coding-team. Read `~/.claude/skills/coding-team/phases/planning.md` and do what its part 'What the planning worker does' says. You write the plan yourself. The rule in CLAUDE.md that sends work through /coding-team is for the main session, so do not start /coding-team."
-- the path of the spec. At Trivial and Small there is none: give the user's request and the approach instead.
+- the path of the spec. If the user gave a complete spec only in the chat, put its full text in the prompt: the worker has not seen the conversation. If there is no spec, as is usual at Small, give the user's request and the approach instead.
 - the project context, the planned tier, and the path to save the plan to: `docs/plans/YYYY-MM-DD-<feature>.md` in the **main repo root**, not in a worktree. Resumed sessions and the hooks look for plans only there.
 - the findings, if there are any
 - the episode patterns from Phase 2, if there were any. If something is missing, say so in your status and do not fill it in.
@@ -93,12 +107,13 @@ Fix what you find. Then report the path of the plan, the counts, and anything yo
 
 ## Review the plan (orchestrator)
 
-The plan gets one review and one fix. A second round mostly finds flaws in the first round's fixes.
+At Small, Medium and Large, the plan gets one review and one fix. A second round mostly finds flaws in the first round's fixes. At Trivial, go straight to the hand-over at the end.
 
 1. **If the worker asked for a cross-model review of a design sheet,** run `/second-opinion consult` on it first.
-2. **Dispatch one reviewer,** `subagent_type: "Coding Team Plan Doc Reviewer"` (`agents/ct-plan-doc-reviewer.md`). The brief carries the path of the plan, the path of the spec, the working directory and the project-specific criteria. If there is no spec, say so and give the user's request and the approach as what was agreed; otherwise the reviewer reports BLOCKED. Give a blocked reviewer what it is missing and send it again. That is not a second review.
+2. **Dispatch one reviewer,** `subagent_type: "Coding Team Plan Doc Reviewer"` (`agents/ct-plan-doc-reviewer.md`). The brief carries the path of the plan, the path of the spec, the working directory and the project-specific criteria. If there is no spec file, say so and give the spec from the chat, or the user's request and the approach, as what was agreed; otherwise the reviewer reports BLOCKED. Give a blocked reviewer what it is missing and send it again. That is not a second review.
 3. **Check each finding against the plan.** One that is false gets its reason in writing. So does one you would defer, and it counts as still open in step 5.
 4. **Fix once.** Send the accepted findings to the planning worker with SendMessage to its agent id, where it still has its context. Then check yourself that each one is settled and that the counts still add up.
 5. **What is still open goes to the user,** with your recommendation for each item. That is a question about those items, not about going on.
+6. **Record the review.** Add the "Review status table" from the reviewer's report to the plan, above the Completion Checklist. A later session that is asked to build this plan looks for it.
 
 Now read `phases/planning-next-steps.md` and follow it. It runs the Codex review by tier and hands over to Phase 5.

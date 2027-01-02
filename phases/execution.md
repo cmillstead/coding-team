@@ -73,7 +73,7 @@ Keep each `agentId`. `phases/completion.md` uses it to stop an agent that is sti
 - **Edit and Write**, for these files only:
   - `~/Documents/obsidian-vault/`
   - `memory/`, unless the file is itself a behavioral instruction file
-  - the `status:` line of the plan's frontmatter, and the `Second-opinion review` line in its Completion Checklist
+  - in the plan, which was written in Phase 4, only the `status:` line of the frontmatter and the `Second-opinion review` line in the Completion Checklist
   - scratch files outside any armed repo. The guard looks at the repo a file really belongs to, so a path under `/tmp` that is part of an armed repo, also through a linked worktree or a symlink, is guarded like any other file in it.
   - source code of ≤20 lines in 1 file, where a review would add little
 

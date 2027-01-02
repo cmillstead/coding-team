@@ -26,7 +26,7 @@ Use the final tier from "Final tier" in `phases/execution.md`. If it was not wor
 
 It tries to break the code, and it does not replace the review. If it is called for and Codex is missing, it goes under "Gates not run" as well.
 
-**The user's override.** If the user wants to skip the review, write `- [x] Second-opinion review (skip: <their reason>)` on the line in the plan's Completion Checklist. Spoken words alone do not open the gate, because the lifecycle hook and `/release` read that line. `skip: Trivial tier` is not an override: it comes from the planning worker.
+**The user's override.** If the user wants to skip the review, write `- [x] Second-opinion review (skip: <their reason>)` on the line in the plan's Completion Checklist. Spoken words alone do not open the gate, because the lifecycle hook and `/release` read that line. `skip: Trivial tier` is not an override: it is written with the plan, because of the tier.
 
 ## 2. Say what you run
 

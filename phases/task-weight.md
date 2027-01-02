@@ -46,6 +46,7 @@ The list covers, on purpose, every kind of change that another part of the harne
 | Phase 1 dialogue (full Q→approach→approval) | SKIP | SKIP | RUN | RUN |
 | Phase 2 design team | SKIP | SKIP (inline design note) | RUN | RUN |
 | Phase 3 spec-doc reviewer | SKIP | SKIP | RUN | RUN |
+| Phase 4 plan-doc reviewer | SKIP | RUN | RUN | RUN |
 | Plan Codex `review` gate | SKIP | SKIP | RUN (required) | RUN (required) |
 | QA reviewer (`ct-qa-reviewer`), with the documentation check | SKIP | RUN | RUN | RUN |
 | Post-exec Codex `review` | SKIP | RUN (required) | RUN (required) | RUN (required) |
@@ -57,7 +58,10 @@ The list covers, on purpose, every kind of change that another part of the harne
 
 The review of each task is not in the table, because it runs at every tier (`phases/audit-loop.md`).
 
-**A gate is skipped only because the tier says so.** A SKIP in the table is as binding as a RUN. "It is a simple change" without a tier is not a reason to skip anything. The phase files name the two other cases, the user's own skip and Codex not being installed, and say what to do then.
+**A gate is skipped only because the tier says so.** A SKIP in the table is as binding as a RUN. "It is a simple change" without a tier is not a reason to skip anything. There are three other cases:
+
+- **The user brings a finished spec or plan.** It replaces the phases before the entry point that the routing table in `SKILL.md` gives. Every gate from there on runs by tier. A plan also needs its own reviews; Step 1 in `SKILL.md` and "Before the first task" in `phases/execution.md` see to that.
+- **The user skips a gate,** or **Codex is not installed.** The phase files say what to do then.
 
 **Codex `challenge`** runs at Medium and Large when the diff touches a trust boundary, which means that it carries one of the first three risk signals: security or trust boundary, payment, or data deletion. Each of those makes a change Medium at least, so nothing that needs a challenge can end up in the two SKIP columns. Whether it runs is decided here, so do not ask the user. When it is skipped at Trivial or Small, the completion report names it with its command, `/second-opinion challenge` ("Gates not run" in `phases/completion.md`).
 
@@ -75,7 +79,7 @@ It only ever moves up: a diff that grew gets the gates of its real size, and a r
 
 | Gate | Uses |
 |---|---|
-| Dialogue, design team, spec reviewer, Codex on the plan | Planned tier. There is no diff yet |
+| Dialogue, design team, spec reviewer, plan reviewer, Codex on the plan | Planned tier. There is no diff yet |
 | QA reviewer, Codex on the finished diff, everything in Phase 6 | Final tier |
 
 When you have the planned tier, go back to `SKILL.md` and go on with Step 1.

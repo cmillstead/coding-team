@@ -1,6 +1,6 @@
 # Resuming a Session
 
-> Loaded from `SKILL.md`, Step 1, when the user refers to earlier work. Step 5 says where to go on, in place of the routing table there. If there is no plan or spec for it, go back to `SKILL.md`, Step 3.
+> Loaded from `SKILL.md`, Step 1, when the user wants to go on with work that has begun and it is unclear where it stands. A request that fits a more specific row of the routing table there, such as PR feedback or a bug, goes by that row instead. Step 5 says where to go on, in place of the routing table there. If there is no plan or spec for it, go back to `SKILL.md`, Step 3.
 
 You remember nothing of the earlier session. What it did is in the repo, so look there. A summary or a handoff tells you where to look; it is not proof. Do not guess file names.
 
@@ -15,7 +15,7 @@ HOURS_SINCE=$(( ($(date +%s) - $(git log -1 --format="%ct" HEAD)) / 3600 ))
 At 24 hours or less the work is recent, so skip this step and say so in one line. Otherwise look for pull requests that were left behind:
 
 ```bash
-gh pr list --state open --author @me --json number,title,statusCheckRollup 2>/dev/null | jq -r '.[] | select(.statusCheckRollup != null) | select([.statusCheckRollup[].conclusion // empty] | any(. == "FAILURE")) | "#\(.number): \(.title)"'
+gh pr list --state open --author @me --json number,title,headRefName,statusCheckRollup 2>/dev/null | jq -r '.[] | select(.statusCheckRollup != null) | select([.statusCheckRollup[].conclusion // empty] | any(. == "FAILURE")) | "#\(.number) [\(.headRefName)]: \(.title)"'
 ```
 
 If there are any, ask:
@@ -27,7 +27,7 @@ If there are any, ask:
 > 2. Fix them first
 > 3. Leave them as they are
 
-- **1:** for each of them, follow the order in the last section of `phases/ci-fix-protocol.md`, with the number and the branch of that pull request: push first, then close. Closing deletes the local branch too, and commits that were never pushed would go with it. A branch that does not exist on this machine has nothing to push
+- **1:** for each of them, follow the order in the last section of `phases/ci-fix-protocol.md`: first `git push origin <branch>` with the branch in the brackets, which is usually not the one you are on, then close. Closing deletes the local branch too, and commits that were never pushed would go with it. If the branch does not exist locally, there is nothing to push
 - **2:** look into the CI failures with `phases/ci-fix-protocol.md` before the original task
 - **3:** go on with what the user asked for
 

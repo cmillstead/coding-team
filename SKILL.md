@@ -17,9 +17,11 @@ At the start of a session, read `memory/consolidated-feedback.md` with the Read 
 
 **Step 0: Set the tier.** Classify the task as Trivial, Small, Medium or Large with `phases/task-weight.md`, and carry the tier through all phases. Risk overrides size: instruction files, auth, migrations, APIs and dependencies are Medium at least, however small the change.
 
-**Step 1: Is this a continuation?** It is one when work on it has begun, or when the user wants to go on with something ("continue", "pick up where I left off", a task or phase of running work) and it is not clear where that stands. Then read `phases/session-resume.md` and follow it. Its step 5 says where to go on; it sends you back to Step 3 only when there is no plan or spec.
+**Step 1: Is this a continuation?** It is one when the user wants to go on with work that has begun ("continue", "pick up where I left off", a task or phase of running work) and it is unclear where that stands. Then read `phases/session-resume.md` and follow it. Its step 5 says where to go on; it sends you back to Step 3 only when there is no plan or spec.
 
-A request to build a plan that the user names is not a continuation while nobody has begun on it: its `status:` is not `in-progress` or `complete`, and no branch or commit carries out its tasks. It goes by the table in Step 3 to Phase 5. The section "Before the first task" there checks that the plan carries its gates and that Codex has reviewed it, so you do not need to send it back to Phase 4 for that.
+A request that fits a more specific row in Step 3 goes by that row, also when work on the feature has begun: PR feedback, a bug or failing tests, several failures, CC behaving wrongly, a finished spec that needs a plan, or a named plan that is ready to build.
+
+A named plan is ready to build while nobody has begun on it: its `status:` is not `in-progress` or `complete`, and no branch or commit carries out its tasks. Once someone has, it is a continuation. Above Trivial it must also have been reviewed. If neither the user nor a review table in the plan says so, start at "Review the plan" in `phases/planning.md`, and go on to Phase 5 from there. For its other gates and for Codex you need not go back first: "Before the first task" in `phases/execution.md` checks those.
 
 **Step 2: Everything else is new work.** Go on with Step 3.
 
@@ -36,7 +38,7 @@ A request to build a plan that the user names is not a continuation while nobody
 | Bug report or test failure | `/debug` (`skills/debug/SKILL.md`) |
 | Existing PR with review feedback | `/review-feedback` (`skills/review-feedback/SKILL.md`) |
 | Multiple independent failures | `/parallel-fix` (`skills/parallel-fix/SKILL.md`) |
-| Fully specified change to one file, 20 lines or fewer, no risk signal (tier Trivial) | **Phase 5** with a single task. It still goes through the pipeline |
+| Fully specified change to one file, 20 lines or fewer, no risk signal (tier Trivial) | **Phase 4**, the short way: you write a plan with one task yourself, without a planning worker or a review of the plan, and go on to Phase 5 |
 | The same small change, but with a risk signal (tier Medium at least) | **Phase 4**. The complete spec stands in for the design, and from there the change gets the gates of its tier |
 | User says "autoplan", "auto-review", "run all reviews", or "make the decisions" | **Phases 1 to 4 in one go.** Decide the questions on the way yourself, by these principles: (1) completeness over shortcuts, (2) pragmatic over theoretical, (3) explicit over clever, (4) bias toward action, (5) DRY, (6) boil lakes, not oceans. Collect only the decisions of taste (close approaches, borderline scope) and put them to the user at one approval gate before Phase 5 |
 
@@ -48,7 +50,7 @@ To ship, use `/release`. For a look back at the work, use `/retrospective`. To b
 
 Read the file of a phase when you enter it, and only that one. Do not read ahead: later phases fill the context with steps that are not due yet.
 
-The user approves the approach in Phase 1 and the design in Phase 2. After that no step asks for approval again until the choice in Phase 6; the autoplan row above is the exception. Which gates run depends on the tier, and only on that (`phases/task-weight.md`).
+The user approves the approach in Phase 1 and the design in Phase 2. After that no step asks for approval again until the choice in Phase 6; the autoplan row above is the exception. A finished spec or plan from the user replaces the phases before the entry point. From there on the tier decides which gates run; `phases/task-weight.md` has the table and the few other reasons to skip one.
 
 ### Phase 1: Dialogue
 **Purpose:** Clarify the requirements, propose approaches, get one approved.
@@ -74,13 +76,13 @@ The user approves the approach in Phase 1 and the design in Phase 2. After that 
 ### Phase 4: Planning
 **Purpose:** Write an implementation plan whose tasks can be built test first.
 **Input:** The spec and the project context.
-**Output:** A reviewed plan at `docs/plans/YYYY-MM-DD-<feature>.md`.
+**Output:** A plan at `docs/plans/YYYY-MM-DD-<feature>.md`.
 **Detail:** Read `phases/planning.md`
-**Exit gate:** The plan is reviewed. At Medium and Large, Codex has reviewed it too (required). Trivial and Small skip that.
+**Exit gate:** The plan is written. Small, Medium and Large: it has been reviewed. Medium and Large: Codex has reviewed it too (required). Trivial skips both.
 
 ### Phase 5: Execution
 **Purpose:** Build task by task. Each task is reviewed once (`phases/audit-loop.md`).
-**Input:** The reviewed plan.
+**Input:** The plan that passed the gate of Phase 4.
 **Output:** Built, tested and reviewed code on a feature branch.
 **Detail:** Read `phases/execution.md`
 **Exit gate:** All three are done, in this order. They catch what the review of one task cannot see: failures between tasks, features nobody can reach, outdated documentation, and the blind spots of one model.
@@ -104,7 +106,7 @@ During execution, what a file affects decides who edits it. The size of the chan
 | File | Who edits it |
 |---|---|
 | `agents/*.md`, `phases/*.md`, `prompts/*.md`, `skills/**/*.md`, `SKILL.md`, `CLAUDE.md`, `hooks/*` | An implementer, through the Agent tool, whatever the size. The `.md` files with `PROMPT_CRAFT_ADVISORY` |
-| `docs/plans/*.md` | An implementer. You change only the `status:` line and the `Second-opinion review` line yourself |
+| `docs/plans/*.md`, once written in Phase 4 | An implementer. You change only the `status:` line and the `Second-opinion review` line yourself |
 | `memory/*.md` (unless the file is itself a behavioral instruction file), `~/Documents/obsidian-vault/**`, scratch files outside any armed repo | You |
 | Source code, 20 lines or fewer in 1 file, where a review would add little | You may |
 | Source code, more than 20 lines or more than 1 file | An implementer, through the Agent tool |
@@ -120,7 +122,7 @@ During execution, what a file affects decides who edits it. The size of the chan
 Dispatch plain subagents with the Agent tool, several calls in one message when they can work at the same time. Do not pass a `name`: a named agent stays alive after it has answered, until you stop it with TaskStop. Keep the agent id from the dispatch result.
 
 - **Independent work** needs nothing more. Each agent gets its own scope and reports to you.
-- **When one agent's findings could change what another does,** let them exchange findings with SendMessage, addressed to the agent's id. Step 5 under "What the Team Leader does" in `phases/design-team.md` shows how.
+- **When one agent's findings could change what another does,** pass them on. The agents cannot see each other, so you, or the Team Leader in a design team, send each one the findings of the others with SendMessage to its agent id. Step 5 under "What the Team Leader does" in `phases/design-team.md` shows how.
 - **Two agents never edit the same files at the same time.** Their changes would conflict.
 - If SendMessage or a Task tool is not in your tool list, load it with ToolSearch (`select:SendMessage,TaskStop`). Not loaded does not mean not available.
 
