@@ -1,13 +1,13 @@
-# Handoff: TRK-272, built and checked, waiting for the user's word on push
+# Handoff: TRK-272, PR #167 is open and waits for the user's "merge"
 
-> **Update after the Codex review. Where anything further down differs, this note is right.**
+> **Update after the push. Where anything further down differs, this note is right.**
 >
 > ## Do this next
 >
-> **All 10 tasks are built and every gate has passed at `400a7fa`. Not pushed. No approval yet to push or merge.**
+> **PR #167 is open (https://github.com/cmillstead/coding-team/pull/167). CI passed on `bf6235e`; check it again for the newest commit. The plan is closed, records and metrics are written. Merging is not approved yet.**
 >
-> 1. **Codex is done, one round, no fixes.** The review had 1 finding, which was false. The challenge had 7, none accepted: 4 are the agreed design, 1 is harmless, 2 are small hardening items on TRK-361. Details are in the last note on TRK-272. The plan's Completion Checklist is ticked.
-> 2. **Ask the user: may the branch be pushed and a PR opened?** After a yes: follow `phases/completion.md` from step 4 (completion summary in `docs/retros/`, commit, then `/release`), record the run with `scripts/log-run.py`, set the plan to `complete` last. Merge only on the user's own word.
+> 1. **When the user says "merge":** `/release` step 8, return to `main`, watch the CI run on `main` and report it. Then close TRK-236, TRK-269 and TRK-272. The submodule pointer in `~/.claude` is TRK-360, for another session.
+> 2. **After the merge:** the first real Medium task is the trial, within 14 days. Next in line is TRK-270 (Workflow script).
 > 3. **Two questions that can wait until after the PR,** each its own small job:
 >    - TRK-326: a routing row in `SKILL.md` for simple code jobs to the local model. The item quotes a user approval; confirm it
 >    - TRK-359 a: `/release` without a plan skips Codex and does not say so, while the user's global rules want that review for every real change
