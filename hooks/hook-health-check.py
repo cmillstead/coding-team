@@ -26,19 +26,16 @@ TIMEOUT_SECONDS = 5
 # hooks dir; a dangling link to anywhere else stays until it is removed by hand.
 DANGLING_SYMLINK_ERROR = "dangling symlink, run scripts/deploy.sh"
 
-# Threshold for the AGGREGATE deployed always-loaded surface. Same 200 as the
-# per-file instruction check in check_instruction_file_lengths() — beyond
-# ~200 lines, MANDATORY labels stop working (case study #24) — but what a
-# session actually pays is the TOTAL, and the saturation audit's reduction
-# target (163) is sized against 200.
-#
-# The literal 200 at the per-file check is deliberately NOT replaced with this
-# name. That check is a different measurement (per-file, and rooted at
-# __file__ rather than at home, so its root moves between the deployed hook
-# and the test suite) that
-# this work leaves untouched; binding the two to one constant would couple
-# them, so a future change to the aggregate threshold would silently move the
-# per-file cap too. Two independent 200s is the correct shape here.
+# Longest a single agent, phase or skill file may be before the session-start
+# text mentions it. A long file costs context whenever it is loaded and is read
+# less well; 500 lines is the documented guidance for a SKILL.md, and
+# SKILL_MD_MAX_LINES in write-guard.py blocks a longer one.
+INSTRUCTION_FILE_THRESHOLD = 500
+
+# Threshold for the AGGREGATE deployed always-loaded surface. Every session and
+# every subagent pays for the TOTAL before any work starts, so it is lower than
+# the per-file threshold above. The saturation audit's reduction target (163)
+# is sized against 200. The two are separate measurements and move separately.
 ALWAYS_LOADED_THRESHOLD = 200
 
 
@@ -212,10 +209,9 @@ def check_external_hook(hook_path: Path) -> str | None:
 
 
 def check_instruction_file_lengths(repo_root: Path | None = None) -> list[str]:
-    """Check that instruction files (agents, phases, skills) are under 200 lines.
+    """Name every instruction file (agents, phases, skills) over INSTRUCTION_FILE_THRESHOLD.
 
-    Case study #24: beyond ~200 lines, MANDATORY labels stop working.
-    Files over 200 lines should be split or have content extracted to on-demand files.
+    Such a file should be split, or have content moved to on-demand files.
 
     `repo_root` defaults to `Path(__file__).parent.parent`, which resolves
     DIFFERENTLY in the two contexts this runs in — and that divergence is why the
@@ -275,10 +271,11 @@ def check_instruction_file_lengths(repo_root: Path | None = None) -> list[str]:
             seen.add(key)
             try:
                 line_count = len(filepath.read_text().splitlines())
-                if line_count > 200:
+                if line_count > INSTRUCTION_FILE_THRESHOLD:
                     warnings.append(
                         f"{filepath.relative_to(repo_root)} is {line_count} lines "
-                        f"(threshold: 200). Consider extracting content to on-demand files."
+                        f"(threshold: {INSTRUCTION_FILE_THRESHOLD}). "
+                        "Consider extracting content to on-demand files."
                     )
             except OSError:
                 continue
@@ -673,7 +670,7 @@ def main():
     # Check MCP server availability (advisory warnings, not blockers)
     mcp_issues = check_mcp_health()
 
-    # Check instruction file lengths (case study #24: context saturation)
+    # Check the length of each instruction file
     length_warnings = check_instruction_file_lengths()
 
     # Check the DEPLOYED always-loaded surface as an aggregate (F1). Separate
@@ -706,8 +703,9 @@ def main():
         )
     if length_warnings:
         parts.append(
-            f"Instruction file length check: {len(length_warnings)} file(s) over 200 lines.\n"
-            "Context saturation degrades compliance beyond ~200 lines:\n"
+            f"Instruction file length check: {len(length_warnings)} file(s) "
+            f"over {INSTRUCTION_FILE_THRESHOLD} lines.\n"
+            "Long files cost context whenever they are loaded and are read less well:\n"
             + "\n".join(f"  - {w}" for w in length_warnings)
         )
     if surface_warnings:

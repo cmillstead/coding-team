@@ -16,8 +16,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SKILLS_DIR = REPO_ROOT / "skills"
 ROOT_SKILL = REPO_ROOT / "SKILL.md"
 
-# Context saturation threshold from CLAUDE.md
-MAX_SKILL_LINES = 200
+# The limit SKILL_MD_MAX_LINES in hooks/write-guard.py blocks at
+MAX_SKILL_LINES = 500
 MAX_DESCRIPTION_CHARS = 500
 
 # Trigger phrase patterns — description should start with one of these
@@ -58,6 +58,14 @@ def _skill_id(path: Path) -> str:
 
 SKILL_FILES = _collect_skill_files()
 SKILL_IDS = [_skill_id(p) for p in SKILL_FILES]
+
+
+def over_line_limit(path: Path) -> str | None:
+    """Say how long the file is if it is over the limit; None if it is not."""
+    line_count = len(path.read_text().splitlines())
+    if line_count <= MAX_SKILL_LINES:
+        return None
+    return f"{line_count} lines exceeds {MAX_SKILL_LINES} limit"
 
 
 def skills_no_command_opens(root: Path) -> list[str]:
@@ -121,10 +129,16 @@ class TestStructuralValidation:
     @pytest.mark.smoke
     @pytest.mark.parametrize("skill_path", SKILL_FILES, ids=SKILL_IDS)
     def test_under_line_limit(self, skill_path: Path):
-        line_count = len(skill_path.read_text().splitlines())
-        assert line_count <= MAX_SKILL_LINES, (
-            f"{_skill_id(skill_path)}: {line_count} lines exceeds {MAX_SKILL_LINES} limit"
-        )
+        assert over_line_limit(skill_path) is None
+
+    @pytest.mark.smoke
+    def test_line_limit_is_500(self, tmp_path):
+        """The check above, on two files: 500 lines pass, 501 do not."""
+        skill = tmp_path / "SKILL.md"
+        skill.write_text("line\n" * 500)
+        assert over_line_limit(skill) is None
+        skill.write_text("line\n" * 501)
+        assert over_line_limit(skill) == "501 lines exceeds 500 limit"
 
     @pytest.mark.smoke
     @pytest.mark.parametrize("skill_path", SKILL_FILES, ids=SKILL_IDS)

@@ -446,69 +446,26 @@ class TestCheckMcpHealth:
 
 
 class TestCheckInstructionFileLengths:
-    def test_file_under_200_lines_no_warning(self, hhc, tmp_path):
-        """A file under 200 lines produces no warnings."""
-        # Set up a fake repo structure
-        agents_dir = tmp_path / "agents"
-        agents_dir.mkdir()
-        short_file = agents_dir / "test-agent.md"
-        short_file.write_text("\n".join(f"line {i}" for i in range(50)))
+    INSTRUCTION_FILES = ("agents/x.md", "phases/x.md", "skills/x/SKILL.md")
 
-        # Point repo_root to tmp_path by patching __file__ indirectly
-        def patched():
-            repo_root = tmp_path
-            warnings = []
-            instruction_globs = [
-                "agents/*.md",
-                "phases/*.md",
-                "skills/*/SKILL.md",
-            ]
-            for pattern in instruction_globs:
-                for filepath in repo_root.glob(pattern):
-                    try:
-                        line_count = len(filepath.read_text().splitlines())
-                        if line_count > 200:
-                            warnings.append(
-                                f"{filepath.relative_to(repo_root)} is {line_count} lines "
-                                f"(threshold: 200). Consider extracting content to on-demand files."
-                            )
-                    except OSError:
-                        continue
-            return warnings
+    @pytest.mark.parametrize("relative_path", INSTRUCTION_FILES)
+    def test_file_of_500_lines_gets_no_warning(self, hhc, tmp_path, relative_path):
+        instruction_file = tmp_path / relative_path
+        instruction_file.parent.mkdir(parents=True)
+        instruction_file.write_text("line\n" * 500)
 
-        result = patched()
-        assert result == []
+        assert hhc.check_instruction_file_lengths(repo_root=tmp_path) == []
 
-    def test_file_over_200_lines_produces_warning(self, hhc, tmp_path):
-        """A file over 200 lines produces a warning with filename and line count."""
-        agents_dir = tmp_path / "agents"
-        agents_dir.mkdir()
-        long_file = agents_dir / "bloated-agent.md"
-        long_file.write_text("\n".join(f"line {i}" for i in range(250)))
+    @pytest.mark.parametrize("relative_path", INSTRUCTION_FILES)
+    def test_file_of_501_lines_gets_a_warning(self, hhc, tmp_path, relative_path):
+        instruction_file = tmp_path / relative_path
+        instruction_file.parent.mkdir(parents=True)
+        instruction_file.write_text("line\n" * 501)
 
-        repo_root = tmp_path
-        warnings = []
-        instruction_globs = [
-            "agents/*.md",
-            "phases/*.md",
-            "skills/*/SKILL.md",
-        ]
-        for pattern in instruction_globs:
-            for filepath in repo_root.glob(pattern):
-                try:
-                    line_count = len(filepath.read_text().splitlines())
-                    if line_count > 200:
-                        warnings.append(
-                            f"{filepath.relative_to(repo_root)} is {line_count} lines "
-                            f"(threshold: 200). Consider extracting content to on-demand files."
-                        )
-                except OSError:
-                    continue
+        warnings = hhc.check_instruction_file_lengths(repo_root=tmp_path)
 
         assert len(warnings) == 1
-        assert "bloated-agent.md" in warnings[0]
-        assert "250 lines" in warnings[0]
-        assert "threshold: 200" in warnings[0]
+        assert warnings[0].startswith(f"{relative_path} is 501 lines (threshold: 500).")
 
     def test_real_function_returns_list(self, hhc):
         """The real function returns a list (may or may not have warnings)."""
@@ -526,10 +483,9 @@ class TestCheckInstructionFileLengths:
         phases/ dir. The real phase files sit at skills/coding-team/phases/*.md
         and went unchecked. This pins the nested globs that close that gap.
 
-        Calls the real function against a real tree (GP#1) -- it does NOT
-        reimplement the glob loop, unlike the older test above.
+        Calls the real function against a real tree (GP#1).
         """
-        long = "\n".join(f"line {i}" for i in range(250))
+        long = "\n".join(f"line {i}" for i in range(550))
         short = "\n".join(f"line {i}" for i in range(10))
 
         (tmp_path / "skills" / "coding-team" / "phases").mkdir(parents=True)
@@ -551,7 +507,7 @@ class TestCheckInstructionFileLengths:
         Under the pytest root the submodule's own `phases/*.md` already matches;
         the nested `skills/*/phases/*.md` must not double-report anything.
         """
-        long = "\n".join(f"line {i}" for i in range(250))
+        long = "\n".join(f"line {i}" for i in range(550))
         (tmp_path / "phases").mkdir(parents=True)
         (tmp_path / "phases" / "big.md").write_text(long)
 
@@ -567,7 +523,7 @@ class TestCheckInstructionFileLengths:
         path misses that and double-reports it; dedupe is on the resolved target.
         Builds a real symlink because the property under test IS symlink traversal.
         """
-        long = "\n".join(f"line {i}" for i in range(250))
+        long = "\n".join(f"line {i}" for i in range(550))
         real_dir = tmp_path / "skills" / "coding-team" / "agents"
         real_dir.mkdir(parents=True)
         real = real_dir / "bloated.md"
@@ -592,10 +548,8 @@ class TestCheckAlwaysLoadedSurface:
     because it is the only one whose property depends on symlink traversal;
     do not describe the others as exercising symlinks.
 
-    Do NOT reimplement the function's logic inside a test body. Two tests in
-    TestCheckInstructionFileLengths above do exactly that and would stay
-    green with the production function deleted; that pattern is a known
-    defect, not a template.
+    Do NOT reimplement the function's logic inside a test body: such a test
+    stays green with the production function deleted.
     """
 
     @staticmethod
@@ -1432,6 +1386,32 @@ class TestIntegration:
 
         assert result.returncode == 0, result.stderr
         assert self._unhealthy_entries(result.stdout) == ["  - exits3.py: exit code 3: no stderr"]
+
+    def test_long_instruction_files_get_their_own_section(self, tmp_path):
+        """A 501-line skill is listed under a header that names the limit; a 500-line one is not.
+
+        The hook is a copy under the temp HOME, because the files it measures
+        are found from its own location.
+        """
+        home, hooks_dir = self._empty_hooks_dir(tmp_path)
+        hook = hooks_dir / "hook-health-check.py"
+        hook.write_text((HOOKS_DIR / "hook-health-check.py").read_text())
+        for name, lines in (("fits", 500), ("long", 501)):
+            skill = home / ".claude" / "skills" / name / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("line\n" * lines)
+
+        result = subprocess.run(
+            [sys.executable, str(hook)], input="{}", capture_output=True, text=True,
+            timeout=60, env={**os.environ, "HOME": str(home)},
+        )
+
+        assert result.returncode == 0, result.stderr
+        lines = result.stdout.split("\n")
+        assert "Instruction file length check: 1 file(s) over 500 lines." in lines, result.stdout
+        listed = [line for line in lines if "SKILL.md" in line]
+        assert len(listed) == 1, result.stdout
+        assert listed[0].startswith("  - skills/long/SKILL.md is 501 lines (threshold: 500).")
 
     def test_main_prints_surface_warning_as_plain_text(self, tmp_path, capsys):
         """main() folds the surface warning into its plain-text output.
