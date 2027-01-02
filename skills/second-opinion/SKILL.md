@@ -9,7 +9,7 @@ You have a plan or a diff checked by OpenAI's Codex CLI. It is a different model
 
 | Called with | What to do |
 |---|---|
-| No arguments | Look for a diff (`git diff main --stat`) and review it. If there is none, ask what to review |
+| No arguments | Look for a diff (`git diff --merge-base <base> --stat`, with `<base>` from Mode 1) and review it. If there is none, ask what to review |
 | `review` | Review the current diff, or the plan file that was named |
 | `challenge` | Try to break the current diff |
 | `consult <question>` | Ask an open question |
@@ -105,11 +105,13 @@ Dispatch to Codex when the pre-flight is clean.
 
 ## Mode 1: Review (pass/fail gate)
 
-An independent review of a plan or a diff. Use `codex review --base main` for diffs, `codex review --uncommitted` for changes that are not committed, and `codex exec` for plan files. The reference has the exact commands.
+An independent review of a plan or a diff. Use `codex review --base <base>` for diffs, `codex review --uncommitted` for changes that are not committed, and `codex exec` for plan files. The reference has the exact commands.
+
+`<base>`, here and in the reference, is `origin/<the branch this work goes into>`, or that local branch in a repo without a remote.
 
 Capture the output every time: `2>&1 | tee /tmp/second-opinion-review-${REVIEW_ID}.txt`
 
-**At most 2 rounds,** for plans and for diffs. Rounds after that mostly find flaws in the fixes of the round before: the loop then reviews itself and not the work. What is still open after round 2 goes to the user, each finding with your recommendation to fix or to accept it. Go beyond 2 rounds only if the user asks for it in this session.
+**At most 2 rounds per review,** for plans and for diffs. Rounds after that mostly find flaws in the fixes of the round before: the loop then reviews itself and not the work. What is still open after round 2 goes to the user, each finding with your recommendation to fix or to accept it. Go beyond 2 rounds only if the user asks for it in this session. Code committed after a settled gate gets a new review; fixes made before the gate is settled do not.
 
 Between the rounds, make real improvements for each finding. For a plan, continue the Codex session with `codex exec resume`. The reference has both loops: "Iterative revision (plan review only)" and "Iterative revision (diff / code-fix review)".
 
@@ -134,7 +136,7 @@ Before you present anything:
 
 1. Take every file path from the Codex findings.
 2. Check that it exists: `test -e "$REPO_ROOT/<path>"`
-3. If a finding names a file that is not in this repo, Codex reviewed a different codebase. Mark it **WRONG REPO**, do not present those findings as real, and run again with an explicit diff: pipe `git diff main` directly to Codex via `codex exec` instead of relying on `codex review --base main`.
+3. If a finding names a file that is not in this repo, Codex reviewed a different codebase. Mark it **WRONG REPO**, do not present those findings as real, and run again with an explicit diff: pipe `git diff --merge-base <base>` directly to Codex via `codex exec` instead of relying on `codex review --base <base>`.
 4. Report: `Validation: all findings reference files in $(basename $REPO_ROOT)` or `WARNING: Codex reviewed wrong repo — N findings reference paths outside this repo`
 
 ### Present results
@@ -200,8 +202,8 @@ The Completion Checklist of a pipeline plan has the line `Second-opinion review`
 | Only a `challenge` or a `consult` | Leave it as it is |
 
 1. **Find the active plan:** the file under `$(git rev-parse --path-format=absolute --git-common-dir | sed 's|/.git$||')/docs/plans/*.md` whose frontmatter contains `status: in-progress`.
-   - **One:** go on.
-   - **None:** this is a standalone run. There is nothing to tick.
+   - **One, with the line:** go on.
+   - **None, or one without the line:** there is no box to tick, and you add no line. For `/release` and the local route, "Without a plan" in `phases/post-execution-review.md` says what the record is.
    - **More than one:** tick nothing. Stop and ask the user which plan is the running one and which should be closed.
 2. **Wait until the review is settled:** the findings are presented and the fixes they need are made. If this round led to fixes and a second round is due, the line stays open until round 2 has been triaged. A resumed session takes the tick as proof that Codex is finished.
 3. **Tick it** with the Edit tool: change `- [ ] Second-opinion review` to `- [x] Second-opinion review`. Take out a `(skip: Trivial tier)` or `(skip: Codex not installed)` behind it: the review has now run, and a tick with a `skip:` does not count as one. A skip with the user's own reason is theirs, so leave that line as it is. If a challenge ran as well, add a note: `- [x] Second-opinion review (challenge: <one-line summary>)`.

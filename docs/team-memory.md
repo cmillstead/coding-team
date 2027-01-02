@@ -15,3 +15,4 @@
 
 ## Project Patterns
 - State an instruction once and point to it: most defects in the instruction files were two files that disagreed (discovered 2027-01-01)
+- A gate's "done" names the commit it was done for and is checked against HEAD: a bare tick let later code through at the push and the merge (discovered 2027-01-01)

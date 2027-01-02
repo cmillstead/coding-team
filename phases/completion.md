@@ -4,6 +4,8 @@ The work is built and reviewed. You confirm that, let the user choose what happe
 
 Every step uses the final tier from "Final tier" in `phases/execution.md`. If you have none, for example because you came straight here, work it out now as that section says.
 
+**For a job without a plan,** three things fall away: the row "Every task in the plan is done" in step 1, the table "The plan" in step 4, and "Mark the plan complete" in step 7 with its commit. Everything else applies. A running plan that only lacks the `Second-opinion review` line is not such a job: it is recorded and closed like any other.
+
 Read `~/.claude/reference/user-facing-translation.md` before you write to the user.
 
 ## 1. Check that the work is ready
@@ -17,17 +19,19 @@ Read `~/.claude/reference/user-facing-translation.md` before you write to the us
 
 Otherwise go back to `phases/post-execution-review.md` and do that step first. That is also the way if Codex is installed but cannot run (not logged in, usage limit, crash): the user decides there, and only their own skip settles the gate. Check this yourself: the lifecycle hook accepts any `skip:`, also one that no longer holds.
 
+Without a plan, or with one that has no such line, "Without a plan" in `phases/post-execution-review.md` says when the gate is settled.
+
 **The rest:**
 
 | What | How to check |
 |---|---|
-| Tests pass and the linter is clean | Small, Medium, Large: run both now, because commits may have landed since the last run. Trivial: the run in Phase 5 counts if nothing was committed after it |
+| Tests pass and the linter is clean | Small, Medium, Large: run both now, because commits may have landed since the last run. Trivial: the run in Phase 5, or on the local route the one before the commit, counts if nothing was committed since |
 | Every task in the plan is done | Each has a commit, or a skip the user approved |
 | Every finding has an outcome | From the triage table in `phases/audit-loop.md`. One that was there before is tracked, not left out |
 | Nothing is left uncommitted | In every worktree, as "Check the report" in `phases/execution.md` describes |
 | The work is on a feature branch | If it is on main or master, create the branch before you go on |
 
-Settle what is missing. A failing test is fixed by an implementer or taken to the user, however old it is, and there are no completion options while tests fail. If something else is still missing after 2 attempts, take that to the user too.
+Settle what is missing. A failing test is fixed by an implementer or taken to the user, however old it is, and there are no completion options while tests fail. If code is committed here, go through "Without a plan" in `phases/post-execution-review.md` again before you go on, whatever the plan's line says: Codex has not seen that code. If something else is still missing after 2 attempts, take that to the user too.
 
 ## 2. Completion summary
 
@@ -118,13 +122,13 @@ Then commit the new and changed files in that worktree: `docs: completion record
 2. Merge, and run the tests on the result. If they fail, stop and tell the user. The feature branch is still there.
 3. Remove the worktree if there is one (`skills/worktree/SKILL.md`), then delete the feature branch.
 
-**Push and create a pull request.** With `/release`, its steps 1 to 7 take the place of items 1 to 3; go on here with item 4, and merge with its step 8.
+**Push and create a pull request.** With `/release`, its steps 1 to 7 take the place of items 1 to 3; go on here with item 4.
 
-1. At Small, Medium and Large, first run the full tests, the linter, and type checking if the project has it. If one fails, an implementer fixes it before the push: CI will not see it differently. At Trivial the earlier run is enough.
-2. Push, and create the pull request with a summary and a test plan.
+1. At Small, Medium and Large, first run the full tests, the linter, and type checking if the project has it. If one fails, an implementer fixes it before the push: CI will not see it differently. The fix then goes through the Codex gate, as in step 1, before the push too. At Trivial the earlier run is enough.
+2. Push, and create the pull request with a summary, a test plan and the record line, as in step 6 of `/release`.
 3. Follow "CI Fix Protocol" below.
 4. When CI is green, there is no CI, or the user has decided what happens to a red pull request, go on with step 6. Do not wait for the merge: it may come days later, and until then the metrics would be missing and the plan would stay open.
-5. Merge only when the user says so, also when CI is green. If they say so before step 7 is done, finish steps 6 and 7 first, so that a plan on the branch is closed.
+5. Merge only when the user says so, also when CI is green. If they say so before step 7 is done, finish steps 6 and 7 first, so that a plan on the branch is closed. Merge as "To merge" in `/release` says: there the record decides the Codex gate, not the plan's line.
 
 **Keep as-is:** tell the user the name of the branch and the path of the worktree.
 
