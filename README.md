@@ -42,6 +42,7 @@ A request that fits a more specific row below goes by that row, also when work o
 | A bug report or a failing test | `/debug` |
 | A pull request with review feedback | `/review-feedback` |
 | Several independent failures | `/parallel-fix` |
+| A simple, clearly specified code change, with `claude-local` installed and no plan in progress | The local route: a local model makes the edit instead of an implementer. `phases/task-weight.md` says which checks follow |
 | A fully specified change to one file, 20 lines or fewer, no risk signal | Phase 4 the short way: a plan with one task, without a planning worker or a plan review, then Phase 5 |
 | The same small change with a risk signal | Phase 4, with the gates of its tier (Medium at least) |
 | The wish to be asked only once ("autoplan", "make the decisions") | Phases 1 to 4 in one go, with one approval before Phase 5 |
@@ -268,6 +269,7 @@ coding-team references some files and tools it does not itself provide. These mu
 - **Codex CLI** — used by `/second-opinion` and the Codex gates (`npm install -g @openai/codex`). Without it those gates are skipped and you are told so (the early look in Phase 3 is skipped without a word).
 - **codesight-mcp** — code search and call graphs for the agents. Without it they fall back to Grep and Read.
 - **`gh` CLI** — pull requests and CI.
+- **`claude-local`** (optional) — runs a local model that makes simple edits, for the local route. It also needs `~/.claude/skills/local/coding-team-route.md`, which says what counts as simple. If one of the two is missing, those changes go the normal way.
 
 ## Usage
 
@@ -283,7 +285,7 @@ Or, if you linked it, invoke the build command directly:
 /build Add caching to the API response layer with TTL-based invalidation
 ```
 
-A typo, a rename or another small, fully specified change in one file goes through the short way: a plan with one task, the build, and one review.
+A typo, a rename or another small, fully specified change in one file goes by the local route if it can, and otherwise through the short way: a plan with one task, the build, and one review.
 
 ## File structure
 

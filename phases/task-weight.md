@@ -56,12 +56,15 @@ The list covers, on purpose, every kind of change that another part of the harne
 | Completion summary file | SKIP | RUN | RUN | RUN |
 | Codex `challenge` | SKIP (name in report) | SKIP (name in report) | RUN if trust-boundary | RUN if trust-boundary |
 
-The review of each task is not in the table, because it runs at every tier (`phases/audit-loop.md`).
+The review of each task of a plan is not in the table, because it runs at every tier (`phases/audit-loop.md`).
 
-**A gate is skipped only because the tier says so.** A SKIP in the table is as binding as a RUN. "It is a simple change" without a tier is not a reason to skip anything. There are three other cases:
+**A gate is skipped only because the tier says so.** A SKIP in the table is as binding as a RUN. "It is a simple change" without a tier is not a reason to skip anything. There are four other cases:
 
 - **The user brings a finished spec or plan.** It replaces the phases before the entry point that the routing table in `SKILL.md` gives. Every gate from there on runs by tier. A plan also needs its own reviews; Step 1 in `SKILL.md` and "Before the first task" in `phases/execution.md` see to that.
 - **The user skips a gate,** or **Codex is not installed.** The phase files say what to do then.
+- **The local route** (the routing table in `SKILL.md`). It has no plan and no tasks, so Phase 4, Phase 5 with its edit table, and the review of each task do not apply. All gates on the finished work run by tier, with one exception: at final tier Trivial or Small, your own reading of the whole diff, new files included, takes the place of the task review and of QA. Look for weakened tests, unrelated edits and outdated docs as well.
+
+  If the final tier is Medium or above, the work is owed one fresh review after all, by `Coding Team Spec Reviewer` (`phases/audit-loop.md`, from step 3). Its brief says that there is no implementer's report. Then the gates on the finished diff run: QA, Codex, and `challenge` where it applies. Design, the plan review and Codex on the plan are not made up for.
 
 **Codex `challenge`** runs at Medium and Large when the diff touches a trust boundary, which means that it carries one of the first three risk signals: security or trust boundary, payment, or data deletion. Each of those makes a change Medium at least, so nothing that needs a challenge can end up in the two SKIP columns. Whether it runs is decided here, so do not ask the user. When it is skipped at Trivial or Small, the completion report names it with its command, `/second-opinion challenge` ("Gates not run" in `phases/completion.md`).
 

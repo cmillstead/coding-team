@@ -38,9 +38,16 @@ A named plan is ready to build while nobody has begun on it: its `status:` is no
 | Bug report or test failure | `/debug` (`skills/debug/SKILL.md`) |
 | Existing PR with review feedback | `/review-feedback` (`skills/review-feedback/SKILL.md`) |
 | Multiple independent failures | `/parallel-fix` (`skills/parallel-fix/SKILL.md`) |
+| Code job that meets all conditions of `~/.claude/skills/local/coding-team-route.md` | **The local route:** follow that file, with what "The local route" below this table adds |
 | Fully specified change to one file, 20 lines or fewer, no risk signal (tier Trivial) | **Phase 4**, the short way: you write a plan with one task yourself, without a planning worker or a review of the plan, and go on to Phase 5 |
 | The same small change, but with a risk signal (tier Medium at least) | **Phase 4**. The complete spec stands in for the design, and from there the change gets the gates of its tier |
 | User says "autoplan", "auto-review", "run all reviews", or "make the decisions" | **Phases 1 to 4 in one go.** Decide the questions on the way yourself, by these principles: (1) completeness over shortcuts, (2) pragmatic over theoretical, (3) explicit over clever, (4) bias toward action, (5) DRY, (6) boil lakes, not oceans. Collect only the decisions of taste (close approaches, borderline scope) and put them to the user at one approval gate before Phase 5 |
+
+**The local route** wins over the Trivial row, over "Has a design or spec", and over the feature row when the request is clear. A vague feature request and all other rows win over it. A bug whose cause and change the request names is a clear change and may go local; a failure that first has to be investigated goes to `/debug`. In doubt, or with a risk signal, the other rows apply.
+
+- **It needs** three things: `command -v claude-local` succeeds, the route file exists, and no plan in `docs/plans/` of the main checkout is `in-progress`, because `/second-opinion` would tick the box of that plan. If one is missing, use the other rows without mentioning it.
+- **After the local edit,** in this order: read the whole diff; run the full suite and the linter; commit; work out the final tier; at Medium or above, run the reviews that `phases/task-weight.md` names for this route; follow "Without a plan" in `phases/post-execution-review.md`; go on with `phases/completion.md`.
+- **If the local attempt fails,** set its files aside as step 4 of the route file says, and do not try the local route again for this job. In place of the implementer named there, the row that fits otherwise applies, from its start, because an implementer needs a plan.
 
 To ship, use `/release`. For a look back at the work, use `/retrospective`. To bring the docs up to date after shipping, use `/doc-sync`.
 
