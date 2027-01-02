@@ -12,7 +12,7 @@ You prepare the input, a planning worker writes the plan, and a reviewer reads i
 The change is one file, 20 lines or fewer, and fully specified, so there is nothing for a worker to work out. It still needs a plan file, because Phase 5 arms it and the gates at the end read it.
 
 1. Look at the place that changes, so that the path and the line are right. If you find a risk signal, or more than the tier allows, set the tier again and take the other row.
-2. Copy the template in `phases/plan-format.md`, with one task, and save it with `status: planned` to `docs/plans/YYYY-MM-DD-<feature>.md` in the **main repo root**. Its notes say what can be left out at Trivial. Goal, tier, stop line, the task and the Completion Checklist stay.
+2. Copy the template in `phases/plan-format.md`, with one task, and save it with `status: planned` to `docs/plans/YYYY-MM-DD-<feature>.md` in the **main repo root**. Its notes say what can be left out at Trivial. Goal, tier, the Architecture line (it is the design note here), stop line, the task and the Completion Checklist stay.
 3. Write the checklist line as `- [ ] Second-opinion review (skip: Trivial tier)`.
 4. Go on with the hand-over at the end of this file. The sections in between are for the other tiers.
 
