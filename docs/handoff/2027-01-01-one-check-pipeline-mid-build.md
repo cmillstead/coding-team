@@ -1,14 +1,12 @@
-# Handoff: TRK-272 mid-build, Tasks 1 to 7 done, Task 8 next
+# Handoff: TRK-272 mid-build, Tasks 1 to 8 done, Task 9 next
 
-> **Update after Task 7. Where anything further down differs, this note is right.**
+> **Update after Task 8. Where anything further down differs, this note is right.**
 >
-> ## Do this next: Task 8
+> ## Do this next: Task 9
 >
-> 1. **Full suite at `dea5c50`** (the Task 7 correction): see the TRK-272 notes for the result, or run it again. No file changes while it runs.
-> 2. **Before any Task 8 edit:** run the five routing prompts from the plan on the old text (`dea5c50`) and keep the transcripts in `live8/` in the scratch folder. They are the "before" half of the live check.
-> 3. **Build Task 8** from the plan text, the carry-overs on TRK-272, and these from the Task 7 correction:
->    - `phases/session-resume.md` step 1, option 1 closes a pull request with `--delete-branch` and does not push first. Same order as the last section of `phases/ci-fix-protocol.md`.
->    - the rule "never move, rename or delete a running plan" moves out of `named-rationalizations.md`. Discard of a branch that holds the only tracked copy is its one exception, after the user typed "discard".
+> 1. **Full suite at `c47986c`** or later: the result is in the TRK-272 notes. Run it again if it is not there. No file changes while it runs.
+> 2. **Build Task 9.** The complete brief is `/private/tmp/claude-501/s/565825594765/scratchpad/trk272-task9/brief.md`. Send one `Coding Team Implementer` with its path and the base commit. If the scratch folder is gone, write it again from the plan text and the carry-overs on TRK-272. `skills/doc-sync/SKILL.md` is now in the plan's `instruction_files:`.
+> 3. **Ask the user at the end** about the routing row another session wants in `SKILL.md` (simple code jobs to the local model, `~/.claude/skills/local/coding-team-route.md`). That session says the user approved it; the user has not said so here.
 >
 > ## Results so far
 >
@@ -19,14 +17,15 @@
 > | 5 agents | `fa4e0cc`, fixes `d43e463` | passed (`live5/`) |
 > | 6 design and planning phases | `3b8c22a`, fixes `86922d0`, correction `f0b0cdc` | passed (`live6/`) |
 > | 7 closing phases | `bbee7e2`, fixes `85ae6dc`, correction `dea5c50` | passed (`live7/`, `live7-shop-a`, `live7-shop-b`) |
+> | 8 router, tier ladder | `7ecac4f`, fixes `86513e6`, correction `c47986c` | passed (`live8/`: old text 4 of 5 routed right, new text 5 of 5, and 7 of 7 after the fixes) |
 >
-> Each had one review, one fix and one fix look. Full suite at `85ae6dc`: 3839 passed, 0 failed.
+> Each had one review, one fix and one fix look. Full suite at `86513e6`: 3839 passed, 0 failed.
 >
-> **For the final QA brief:** corrected after a fix look and checked by the orchestrator only: `f0b0cdc` and `dea5c50`.
+> **For the final QA brief:** corrected after a fix look and checked by the orchestrator only: `f0b0cdc`, `dea5c50` and `c47986c`.
 >
 > **Carry-overs for Tasks 8 to 10** are in the notes on TRK-272 (`track show TRK-272`), one note per finished task. Hardening items: TRK-347, 349, 351, 355, 356, 357; for `~/.claude`: TRK-350. Not part of this job: TRK-348 (the qmd background service cannot find node).
 >
-> **Task 9** also needs `skills/doc-sync/SKILL.md` (line 8 names the removed docs scan). It is not in the plan's `instruction_files:`, so add it first: one Edit that replaces the whole frontmatter block from line 1. TRK-307 (metrics row at ship time) can call `scripts/log-run.py`; consider it in Task 9 (`skills/release/SKILL.md`).
+> TRK-307 (metrics row at ship time) is left as its own item, not part of Task 9.
 >
 > **In every implementer brief:** change existing files only with Edit or Write, never through Bash, because the write guard checks only those tools. **In every live run:** no `track`, no Codex, nothing outside the practice repo.
 >
@@ -44,7 +43,7 @@ Build the plan `/Users/cevin/.claude/skills/coding-team/docs/plans/2027-01-01-on
 
 - Branch `feat/one-check-pipeline`, not pushed, off `main` at `1c54a75`. PR #166 is merged and CI on `main` passed (run 53188656501).
 - Commits: `e046ebd` old handoff, `3265467` Task 1, `cb5e5f9` Task 1 fixes, `05479bb` reviewer text improvement, `458cda5` Task 2 report.
-- Later commits are in the table at the top. The last code commit is `dea5c50`.
+- Later commits are in the table at the top. The last code commit is `c47986c`.
 
 ## Results of Tasks 1 and 2
 
@@ -54,8 +53,8 @@ Build the plan `/Users/cevin/.claude/skills/coding-team/docs/plans/2027-01-01-on
 
 ## Remaining actions
 
-1. Task 7 is finished.
-2. **Tasks 8 to 10,** from the plan text plus the carry-overs on TRK-272. Each task, per `phases/audit-loop.md`:
+1. Tasks 7 and 8 are finished.
+2. **Tasks 9 and 10,** from the plan text plus the carry-overs on TRK-272. Each task, per `phases/audit-loop.md`:
    - a fresh `Coding Team Implementer` with the full task text, the standing rules and the facts above. The Task 7 prompt is a good model (in the transcript)
    - check every item and that the tree is clean (this file excepted)
    - one fresh `Coding Team Spec Reviewer` with a new scratch path and the implementer's report. When hooks run, the section on this repo's own hooks applies. Task 9 edits live hooks: one importable step at a time, `bash <repo>/scripts/probe-live-hooks.sh` after each
@@ -85,6 +84,6 @@ Build the plan `/Users/cevin/.claude/skills/coding-team/docs/plans/2027-01-01-on
 ## Queued, not started
 
 - TRK-270 (Workflow script) after TRK-272. TRK-280, TRK-322 and TRK-346 open. TRK-308 can be closed. TRK-344: close, or keep for "make hook edits atomic".
-- Another session asked for a SKILL.md routing row: fit it into Task 8 or after.
+- Another session asked for a SKILL.md routing row: needs the user's own word first (see the top).
 - Two memory notes need an update after PR #165: `project_compound-allow-no-autoallow-surface` and `feedback_tee-masks-exit-codes`.
 - The plan's follow-ups in `~/.claude`, and TRK-293 (engram security audit), belong to other sessions.
