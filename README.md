@@ -116,7 +116,7 @@ Each skill is in `skills/<name>/SKILL.md`. `commands/<name>.md` is a thin stub t
 | `/onboard` | Guided tour of an unfamiliar codebase |
 | `/parallel-fix` | One agent for each of 3 or more independent failures |
 | `/prompt-craft` | Write, audit and diagnose skills, CLAUDE.md and agent prompts |
-| `/release` | Ship a finished branch: sync with the base branch, test, second-opinion gate, pull request, CI. Merges only when you say so |
+| `/release` | Ship a finished branch: sync with the base branch, test, second-opinion gate (also without a plan; Trivial changes are skipped), pull request, CI. Merges only when you say so |
 | `/retrospective` | Look back at how a feature was built. Saves to `docs/retros/` |
 | `/review-feedback` | Check review feedback against the code, then fix it or push back with reasons |
 | `/scope-lock`, `/scope-unlock` | Keep edits to one directory while debugging, and end that. An instruction to Claude, not a technical block |

@@ -11,8 +11,15 @@ You take a finished feature branch to a pull request with green CI, and merge it
 
 | Situation | Start at |
 |---|---|
-| The user says "merge", "land it" or "merge and clean up", and `gh pr view --json number,state -q '.number'` finds a PR for this branch | Step 7, then step 8. If a plan is `in-progress`, step 0 and the check in 4b first, and push the commits they made |
+| The user says "merge", "land it" or "merge and clean up", and `gh pr view --json number,state -q '.number'` finds a PR for this branch, also right after step 7 of this release | "To merge" below |
 | Everything else | Step 1. If a plan is `in-progress`, step 0 first |
+
+**To merge,** with or without a plan, go this way. It is the only way to step 8, and nothing is pushed before 4b:
+
+1. If a plan is `in-progress`, step 0.
+2. Step 1, which sets `$BASE`, then `git fetch origin "$BASE"`.
+3. `git pull --ff-only`, for commits of the pull request that are missing here. If the two have diverged, stop and report.
+4. Step 4b, and on from there to step 8. If the review still holds, 4b takes seconds.
 
 Before step 1, the branch has to be ready:
 
@@ -43,7 +50,7 @@ Before step 1, the branch has to be ready:
 
 4. **Run the linter** with the project's own lint command. Fix what is trivial to fix, run it again, and go on when it is clean.
 
-4b. **Second-opinion gate (active plan only):**
+4b. **Second-opinion gate:**
     Detect the active plan file (the unique plan in `docs/plans/` whose YAML frontmatter declares `status: in-progress`). The frontmatter must start at byte 0 (after an optional UTF-8 BOM), matching the hook's Python helper.
     ```bash
     MAIN_ROOT=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null | sed 's|/.git$||')
@@ -78,7 +85,7 @@ Before step 1, the branch has to be ready:
     fi
     ```
     - **`AMBIGUOUS=1`:** stop and print "BLOCKED: multiple plans claim `status: in-progress` in docs/plans/. Resolve by marking stale plans `status: complete` before retrying /release."
-    - **`ACTIVE_PLAN` is empty:** no plan is running, so this step does not apply. Go on with step 5.
+    - **`ACTIVE_PLAN` is empty:** no plan is running. Follow "Without a plan" in `phases/post-execution-review.md`. When the gate is settled, go on with step 5. While a real defect is open, nothing is pushed or merged; once it is fixed, go on from step 3.
     - **`ACTIVE_PLAN` is set:** look at the line in its Completion Checklist:
       ```bash
       grep -E '^- \[[ x]\] Second-opinion review' "$ACTIVE_PLAN"
@@ -86,7 +93,7 @@ Before step 1, the branch has to be ready:
 
       | The line | What to do |
       |---|---|
-      | There is none, as in older plans | The gate is settled. Go on with step 5 |
+      | There is none, as in older plans | Do the same as when `ACTIVE_PLAN` is empty |
       | It is one of the entries that settle "The Codex gate" in step 1 of `phases/completion.md` | The gate is settled. Go on with step 5 |
       | Anything else, also a `skip:` that no longer holds | Print: "Second-opinion gate not completed. Active plan: $ACTIVE_PLAN. Running `/second-opinion review` now." Then run it. The gate is required, so do not ask |
 
@@ -105,12 +112,14 @@ Before step 1, the branch has to be ready:
    ```
    Summarize: N files changed, M commits, key changes.
 
-6. **Push and create PR:**
+6. **Push and create PR:** if the branch already has an open one, do not create another, and leave its body as it is. If the remote lacks commits, run steps 3 and 4, unless they just ran, and push. Otherwise go on with step 7. For a new PR:
    ```bash
    git push -u origin HEAD
-   gh pr create --title "<title>" --body "<summary with test plan>"
+   gh pr create --title "<title>" --body "<summary with test plan and the record line>"
    ```
-   The body always has a test plan. Force-push only if the user has agreed to it, because it can overwrite commits on the remote.
+   The body always has a test plan. With or without a plan, it also has the record line from "Without a plan" in `phases/post-execution-review.md`: the commit Codex reviewed, or the user's skip. If you do not know the commit, leave the line out; a tick in the plan does not tell you.
+
+   Force-push only if the user has agreed to it, because it can overwrite commits on the remote.
 
 7. **Wait for CI and verify:**
    ```bash
@@ -121,7 +130,7 @@ Before step 1, the branch has to be ready:
    - **A check fails:** follow `phases/ci-fix-protocol.md` from its step 2. It sorts out the failure, says which ones no code change can fix, sends the implementer, and watches CI again after each fix. After 3 failed attempts it asks the user what happens to the PR; do not close it on your own. The one exception is in its last section: if the session ends while CI is red and the user has not chosen to leave the PR open, it is closed. That section also has the order for closing, so that no commit is lost.
    - Send the implementer with the Agent tool. Do not start `/coding-team` from here: it ends in a release itself, and the two would call each other.
 
-8. **Merge, when the user says so.** Green CI alone is not a reason to merge. Merge when the user has asked for it and one of these is true: CI passed in step 7, no CI checks are configured, or the user said "merge" after seeing that CI is red. If a plan is still `in-progress`, first finish steps 6 and 7 in `phases/completion.md`.
+8. **Merge, when the user says so.** You get here only by "To merge" at the top, also right after step 7. Green CI alone is not a reason to merge. Merge when the user has asked for it, the gate in 4b is settled for the commit that is merged, and one of these is true: CI passed in step 7, no CI checks are configured, or the user said "merge" after seeing that CI is red. If code was committed after 4b, such as a CI fix, go back to "To merge". If a plan is still `in-progress`, first finish steps 6 and 7 in `phases/completion.md`.
    ```bash
    PR_NUM=$(gh pr view --json number -q .number)
    FEATURE=$(git rev-parse --abbrev-ref HEAD)

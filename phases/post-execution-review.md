@@ -1,6 +1,6 @@
 # Codex Review of the Finished Diff
 
-> Loaded from `phases/execution.md`, as the last step of Phase 5, when the suite is green and the QA review is settled. It ends by handing over to Phase 6.
+> Loaded from `phases/execution.md`, as the last step of Phase 5, when the suite is green and the QA review is settled. It ends by handing over to Phase 6. Step 4b of `/release`, step 1 of `phases/completion.md` and the local route start at "Without a plan" below, and get control back at its end.
 
 Every review so far came from the model that wrote the code, so it shares the same blind spots. Codex is a different model. That is why this review is required, and why the earlier ones do not replace it.
 
@@ -30,9 +30,9 @@ It tries to break the code, and it does not replace the review. If it is called 
 
 ## 2. Say what you run
 
-These signals show the user why the review matters here. They do not decide whether it runs.
+These signals show the user why the review matters here. They do not decide whether it runs. Mode 1 in `skills/second-opinion/SKILL.md` says what `<base>` is.
 
-| Signal | How to see it in `git diff $(git merge-base HEAD main) --name-only` |
+| Signal | How to see it in `git diff $(git merge-base HEAD <base>) --name-only` |
 |---|---|
 | Size | 5 or more files |
 | Security | Files for auth, payment, encryption, session, token, CORS or CSP |
@@ -67,6 +67,36 @@ The line is now one of these, and otherwise the gate is still open:
 Check this yourself. The hook stops only an open box without a `skip:`, and lets a skip that no longer holds through.
 
 Leave the plan's `status` at `in-progress`. It changes at the very end of Phase 6.
+
+## Without a plan
+
+For a caller named at the top of this file, when no plan is `in-progress` or the running plan has no `Second-opinion review` line. Otherwise go on with section 5.
+
+1. **Commit the work.** The record names a commit.
+2. **Work out the tier** of the actual diff against `<base>` with `phases/task-weight.md`. It is not lower than a tier set for the job before. At Trivial, skip Codex and say so.
+3. **Look for a record that holds.** If there is one, Codex does not run again. Say which record it is.
+4. **Otherwise follow sections 1 to 3,** with the `challenge` where the tier matrix calls for it. The record takes the place of the checklist line.
+5. **Go back to the caller.** The gate is settled when Codex was skipped by these rules, or a record holds and no real defect is open.
+
+**The record** is the full id of the commit Codex reviewed. This session knows it. The one place outside the session is the body of the pull request, where one of these lines is written when it is created:
+
+```
+Second-opinion review: <full commit>
+Second-opinion review: skipped (<reason>) at <full commit>
+```
+
+**It holds** if this exits 0. Any other exit code, errors included, means that it does not:
+
+```bash
+git merge-base --is-ancestor <commit> HEAD && git diff --quiet <commit> HEAD -- ':/' ':(top,exclude)docs/plans' ':(top,exclude)docs/retros' ':(top,exclude)memory/decisions' ':(top,exclude,glob)docs/team-memory*.md'
+```
+
+The left-out paths are the plan and the completion records, which Phase 6 commits after the review.
+
+- **The record moves** in one case: to the commit that fixes a defect left open by round 2, once you have read that diff, the commit holds nothing but that fix, and the suite is green. After any other code commit Codex runs again. Only a CI fix may be pushed to the open pull request before that, because CI has to see it; Codex then runs before the merge. A defect that the user accepts changes no code, so the record holds.
+- **A user's skip** has a reason, and holds for the commit it was given for, by the same check. **Codex not installed** holds while that is true. It and Trivial are checked anew each time, so neither gets a line.
+- **Where a record counts from:** this session, or the body of a pull request that the user opened: `gh pr view --json author -q .author.login` and `gh api user -q .login` both succeed and print the same name. Two failed calls print the same nothing, and that does not count. From a body, take only a full id in hex digits: a name like `HEAD` would always hold. A tick in a closed plan does not count, because it names no commit and no branch.
+- **Otherwise, or in doubt,** Codex runs once more. That costs minutes; leaving it out loses a gate unnoticed.
 
 ## 5. Hand over to Phase 6
 
