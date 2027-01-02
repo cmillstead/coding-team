@@ -33,6 +33,18 @@ READ_ONLY_AGENTS = {
 
 WRITE_TOOLS = {"Edit", "Write"}
 
+# What a ct-* agent would need to start the pipeline again or send out agents of
+# its own. An agent whose `tools:` list leaves out Agent and Skill cannot call
+# either (measured in docs/reports/2027-01-01-one-check-live-checks.md). One with
+# no `tools:` list inherits every tool. "Task" is the older name of Agent.
+DISPATCH_TOOLS = {"Agent", "Task", "Skill"}
+
+# Agents that run the code they judge. Without Bash they could only read it.
+REQUIRED_TOOLS = {
+    "ct-spec-reviewer": {"Bash"},
+    "ct-qa-reviewer": {"Bash"},
+}
+
 MAX_LINES = 250
 
 # Matches standalone TODO/FIXME markers: comment-style (# TODO, // TODO) or
@@ -72,6 +84,43 @@ def _collect_agent_files() -> list[Path]:
 
 AGENT_FILES = _collect_agent_files()
 AGENT_IDS = [_agent_stem(p) for p in AGENT_FILES]
+
+
+def _listed_tools(agent_path: Path) -> set[str]:
+    """Tool names from an agent's `tools:` list; empty when it has no such list.
+
+    `Agent(some-type)` counts as Agent. A comma-separated string is read like a list.
+    """
+    text = agent_path.read_text()
+    frontmatter = _parse_frontmatter(text)[0] if text.startswith("---") else None
+    tools = (frontmatter or {}).get("tools") or []
+    if isinstance(tools, str):
+        tools = tools.split(",")
+    return {str(tool).split("(")[0].strip() for tool in tools}
+
+
+def isolation_errors(agents_dir: Path) -> list[str]:
+    """ct-* agents that could start the pipeline again or send out other agents."""
+    errors = []
+    for path in sorted(agents_dir.glob("ct-*.md")):
+        tools = _listed_tools(path)
+        if not tools or "*" in tools:
+            errors.append(f"{path.stem} has no list of named tools, so it gets every tool")
+        elif tools & DISPATCH_TOOLS:
+            errors.append(f"{path.stem} lists {sorted(tools & DISPATCH_TOOLS)}")
+    return errors
+
+
+def missing_tool_errors(agents_dir: Path) -> list[str]:
+    """Agents in REQUIRED_TOOLS that are gone or lack a tool they cannot work without."""
+    errors = []
+    for stem, required in sorted(REQUIRED_TOOLS.items()):
+        path = agents_dir / f"{stem}.md"
+        if not path.is_file():
+            errors.append(f"{stem}.md does not exist")
+        elif required - _listed_tools(path):
+            errors.append(f"{stem} does not list {sorted(required - _listed_tools(path))}")
+    return errors
 
 
 @pytest.fixture
@@ -151,15 +200,6 @@ class TestStructure:
             "Agent must have an identity block ('You are') in first 30 lines of body"
         )
 
-    def test_pipeline_isolation(self, agent_path: Path):
-        stem = _agent_stem(agent_path)
-        if not stem.startswith("ct-"):
-            pytest.skip("Not a ct-* agent")
-        text = agent_path.read_text()
-        assert "Do NOT invoke" in text or "Do not invoke" in text, (
-            "ct-* agents must have a pipeline isolation block ('Do NOT invoke')"
-        )
-
     def test_read_only_auditors_no_write_tools(self, agent_path: Path):
         stem = _agent_stem(agent_path)
         if stem not in READ_ONLY_AGENTS:
@@ -183,6 +223,75 @@ class TestStructure:
         assert not matches, (
             f"Found TODO/FIXME marker(s) in {agent_path.name}: {matches}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Tool lists
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.smoke
+class TestToolLists:
+    """What the ct-* agents can and cannot call."""
+
+    def test_no_ct_agent_can_start_other_agents(self):
+        assert isolation_errors(AGENTS_DIR) == []
+
+    def test_reviewer_and_qa_have_bash(self):
+        assert missing_tool_errors(AGENTS_DIR) == []
+
+
+@pytest.fixture
+def write_agents(tmp_path):
+    """Return a callable that writes `{stem: frontmatter lines}` as agent files."""
+    def _write(agents: dict[str, str]) -> Path:
+        for stem, frontmatter in agents.items():
+            text = f"---\nname: {stem}\n{frontmatter}---\nYou are a worker.\n"
+            (tmp_path / f"{stem}.md").write_text(text)
+        return tmp_path
+    return _write
+
+
+@pytest.mark.smoke
+class TestToolListChecksCanFail:
+    """The checks above, on agent files written for the purpose."""
+
+    @pytest.mark.parametrize("frontmatter", [
+        "tools:\n  - Read\n  - Bash\n",
+        "tools: Read, Bash\n",
+    ])
+    def test_named_tools_are_fine(self, write_agents, frontmatter):
+        agents_dir = write_agents({"ct-spec-reviewer": frontmatter, "ct-qa-reviewer": frontmatter})
+        assert isolation_errors(agents_dir) == []
+        assert missing_tool_errors(agents_dir) == []
+
+    @pytest.mark.parametrize("frontmatter", [
+        "tools:\n  - Read\n  - Skill\n",
+        "tools:\n  - Agent\n",
+        "tools:\n  - Agent(Explore)\n",
+        "tools:\n  - Task\n",
+        "tools: Read, Skill\n",
+        "tools: '*'\n",
+        "tools:\n",
+        "",
+    ])
+    def test_agent_that_could_start_others(self, write_agents, frontmatter):
+        agents_dir = write_agents({"ct-worker": frontmatter})
+        assert len(isolation_errors(agents_dir)) == 1
+
+    def test_agent_without_frontmatter(self, tmp_path):
+        (tmp_path / "ct-worker.md").write_text("You are a worker.\n")
+        assert len(isolation_errors(tmp_path)) == 1
+
+    @pytest.mark.parametrize("stem", sorted(REQUIRED_TOOLS))
+    def test_reviewer_without_bash(self, write_agents, stem):
+        with_bash = dict.fromkeys(REQUIRED_TOOLS, "tools:\n  - Bash\n")
+        agents_dir = write_agents({**with_bash, stem: "tools:\n  - Read\n"})
+        assert missing_tool_errors(agents_dir) == [f"{stem} does not list ['Bash']"]
+
+    def test_missing_reviewer(self, write_agents):
+        agents_dir = write_agents({"ct-qa-reviewer": "tools:\n  - Bash\n"})
+        assert missing_tool_errors(agents_dir) == ["ct-spec-reviewer.md does not exist"]
 
 
 # ---------------------------------------------------------------------------

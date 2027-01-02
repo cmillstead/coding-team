@@ -259,6 +259,16 @@ def _plan_staleness_note(plan: Path) -> str:
     return ""
 
 
+def _text_after_edit(current: str, tool_input: dict) -> "str | None":
+    """Return `current` with an Edit applied, or None if its strings are not strings."""
+    old_string = tool_input.get("old_string", "")
+    new_string = tool_input.get("new_string", "")
+    if not isinstance(old_string, str) or not isinstance(new_string, str):
+        return None
+    count = -1 if tool_input.get("replace_all") else 1
+    return current.replace(old_string, new_string, count)
+
+
 def _plan_edit_result_not_in_progress(
     tool_name: "str | None", tool_input: "dict | None", target: Path
 ) -> bool:
@@ -287,17 +297,12 @@ def _plan_edit_result_not_in_progress(
             return False
     else:
         try:
-            new_content = target.read_text(encoding="utf-8", errors="replace")
+            current = target.read_text(encoding="utf-8", errors="replace")
         except (OSError, PermissionError):
             return False
-        old_string = tool_input.get("old_string", "")
-        new_string = tool_input.get("new_string", "")
-        if not isinstance(old_string, str) or not isinstance(new_string, str):
+        new_content = _text_after_edit(current, tool_input)
+        if new_content is None:
             return False
-        if tool_input.get("replace_all"):
-            new_content = new_content.replace(old_string, new_string)
-        else:
-            new_content = new_content.replace(old_string, new_string, 1)
     try:
         fm = _parse_frontmatter(new_content[:4096])
     except AmbiguousActivePlanError:
@@ -520,15 +525,20 @@ def check_phase5(
         try:
             allowed = read_instruction_allowlist(active, worktree_root)
         except MalformedInstructionAllowlistError as exc:
+            # The cause only. For an empty entry, _lib/active_plan.py goes on to
+            # say that an edit of the plan is blocked as well, which is wrong:
+            # with one plan armed, check_phase5() lets that edit through.
+            cause = str(exc).split(" STOP and escalate", 1)[0]
             return (
                 f"BLOCKED: the active plan's `{INSTRUCTION_ALLOWLIST_KEY}` "
-                f"declaration is unusable — {exc}\n\n"
+                f"declaration is unusable — {cause}\n\n"
                 f"File:        {file_path}\n"
                 f"Arming plan: {active}\n\n"
-                f"STOP and escalate to the operator. Do NOT edit the plan file "
-                f"yourself to fix this — this is a process-global hook that "
-                f"fires on that edit too, so a self-repair attempt is itself "
-                f"blocked. Accepted `{INSTRUCTION_ALLOWLIST_KEY}` forms "
+                f"Repair the list in the frontmatter of {active}. This guard "
+                f"allows that edit, because one plan is armed and a plan is not "
+                f"an instruction file. List only files that the reviewed plan "
+                f"covers; if you cannot tell which those are, stop and ask the "
+                f"user. Accepted `{INSTRUCTION_ALLOWLIST_KEY}` forms "
                 f"(repo-root-relative paths, no empty entries):\n"
                 f"  - inline comma: {INSTRUCTION_ALLOWLIST_KEY}: "
                 f"agents/ct-qa-reviewer.md, hooks/write-guard.py\n"
@@ -597,14 +607,7 @@ def check_phase5(
             f"  4. EMERGENCY ONLY — set {INSTRUCTION_EDIT_OVERRIDE_ENV}=1. "
             f"This disarms the gate for the WHOLE session and is the recovery "
             f"path for a wedged fail-closed state, not the routine way to "
-            f"edit an instruction file.\n\n"
-            f"Known rationalization: 'This instruction file change is "
-            f"trivial' — impact surface determines routing, not perceived "
-            f"complexity.\n"
-            f"Known rationalization: 'Just set the env var, declaring the "
-            f"file is bureaucracy' — the declaration is scoped to the files "
-            f"the plan names and is visible in the plan; the env var disarms "
-            f"every instruction file for the whole session."
+            f"edit an instruction file."
         )
 
     # Non-instruction source code: allow (orchestrator judges ≤20-line threshold)
@@ -707,15 +710,13 @@ def check_migration(tool_name: str, file_path: str) -> str | None:
     path = Path(file_path)
     return (
         f"BLOCKED: editing deployed migration file '{path.name}'.\n\n"
-        f"Deployed migrations are immutable. Create a new migration instead.\n"
+        f"Deployed migrations are immutable, comments included. Create a new migration instead.\n"
         f"See rules-on-demand/migration-files.md for migration file rules.\n\n"
         f"Golden Principle #9: Ask Before High-Impact Changes.\n"
         f"Modifying a deployed migration can cause:\n"
         f"  - Schema drift between environments\n"
         f"  - Failed rollbacks\n"
         f"  - Data loss\n\n"
-        f"Known rationalization: 'It's just a comment/docstring change' — "
-        f"any edit to deployed migrations risks inconsistency.\n\n"
         f"If this migration edit is explicitly user-approved (e.g. adding idempotency "
         f"guards, not a schema change), set {MIGRATION_EDIT_OVERRIDE_ENV}=1 for the "
         f"approved edit."
@@ -911,8 +912,27 @@ def check_identity_framing(tool_name: str, tool_input: dict) -> str | None:
 # ---------------------------------------------------------------------------
 # SKILL.md line cap constants
 # ---------------------------------------------------------------------------
-SKILL_MD_MAX_LINES = 200
+SKILL_MD_MAX_LINES = 500
 SKILL_MD_PATTERN = re.compile(r"\.claude/skills/.*/SKILL\.md(\.tmpl)?$")
+
+
+def _line_count_after_edit(current: str, tool_input: dict) -> int:
+    """Return how many lines `current` has after an Edit.
+
+    An Edit that cannot be applied here is estimated instead of ignored, so
+    that it does not get past the cap: the Edit tool may accept a near match.
+    """
+    old_string = tool_input.get("old_string", "")
+    new_string = tool_input.get("new_string", "")
+    current_lines = len(current.splitlines())
+    text = _text_after_edit(current, tool_input)
+    if text is None:
+        # A string is missing, so nothing can be taken out.
+        added = new_string if isinstance(new_string, str) else ""
+        return current_lines + len(added.splitlines())
+    if old_string and old_string not in current:
+        return current_lines - old_string.count("\n") + new_string.count("\n")
+    return len(text.splitlines())
 
 
 def check_skill_line_cap(tool_name: str, tool_input: dict) -> str | None:
@@ -923,8 +943,9 @@ def check_skill_line_cap(tool_name: str, tool_input: dict) -> str | None:
     When a .tmpl exists, enforce the cap on the .tmpl only — the generated
     SKILL.md is exempt (its size is driven by preamble expansion, not skill content).
 
-    For Write: checks content directly.
-    For Edit: estimates final line count from current + delta.
+    Counts the lines of the text the file will hold afterwards, in the same way
+    for a Write and an Edit. A final newline ends the last line; it does not
+    add one.
     """
     file_path = tool_input.get("file_path", "")
     if not file_path or not SKILL_MD_PATTERN.search(file_path):
@@ -938,26 +959,24 @@ def check_skill_line_cap(tool_name: str, tool_input: dict) -> str | None:
 
     if tool_name == "Write":
         content = tool_input.get("content", "")
-        line_count = content.count("\n") + 1 if content else 0
+        line_count = len(content.splitlines()) if content else 0
     else:
-        # Edit: estimate final line count
-        old_string = tool_input.get("old_string", "")
-        new_string = tool_input.get("new_string", "")
         try:
-            current_lines = len(Path(file_path).read_text().splitlines())
+            current = Path(file_path).read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            current = ""  # an Edit with an empty old_string creates the file
         except OSError:
             return None
-        old_lines = old_string.count("\n") + 1 if old_string else 0
-        new_lines = new_string.count("\n") + 1 if new_string else 0
-        line_count = current_lines - old_lines + new_lines
+        line_count = _line_count_after_edit(current, tool_input)
 
     if line_count > SKILL_MD_MAX_LINES:
         file_label = "SKILL.md.tmpl" if file_path.endswith(".tmpl") else "SKILL.md"
         return (
             f"BLOCKED: {file_label} would be {line_count} lines (limit: {SKILL_MD_MAX_LINES}).\n"
-            f"Extract detail sections to phases/ or steps/ subdirs.\n"
-            f"Root must stay under {SKILL_MD_MAX_LINES} lines.\n"
-            f"See skill-files.md rule and Case Study 24."
+            f"A long file costs context whenever it is loaded and is read less well; "
+            f"{SKILL_MD_MAX_LINES} lines is the documented guidance.\n"
+            f"Move detail that is needed only sometimes to its own file, in phases/ or "
+            f"steps/ for example, and name that file at the step that needs it."
         )
     return None
 
@@ -1163,9 +1182,9 @@ def check_path_safety(tool_name: str, tool_input: dict) -> str | None:
 
     return (
         f"Path safety advisory: {', '.join(violations)}.\n"
-        f"Case study #35: string operations on paths are bypassable via substring collisions.\n"
-        f"Use Path.is_relative_to(), Path.parts, or Path() for structural path matching.\n"
-        f"Known rationalization: 'startswith is good enough' — it isn't when paths contain '../' or overlapping prefixes."
+        f"Case study #35: string operations on paths are bypassable via substring collisions, "
+        f"'../' and overlapping prefixes.\n"
+        f"Use Path.is_relative_to(), Path.parts, or Path() for structural path matching."
     )
 
 

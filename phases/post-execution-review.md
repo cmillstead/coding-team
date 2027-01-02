@@ -1,67 +1,77 @@
-# Post-Execution Review
+# Codex Review of the Finished Diff
 
-> Loaded by the orchestrator from `phases/execution.md` after all Phase 5 tasks are complete. After following these instructions, proceed to Phase 6 (read `phases/completion.md`).
+> Loaded from `phases/execution.md`, as the last step of Phase 5, when the suite is green and the QA review is settled. It ends by handing over to Phase 6.
 
-After all tasks are executed and verified:
+Every review so far came from the model that wrote the code, so it shares the same blind spots. Codex is a different model. That is why this review is required, and why the earlier ones do not replace it.
 
-0. **Determine the EFFECTIVE tier.** Use the EFFECTIVE tier established at the start of the end-of-execution gate sequence (the single recompute before QA — = max(planned tier, actual-diff tier), semantic checklist from `phases/task-weight.md`, promote-only). If for any reason it was not computed (e.g. entering this phase standalone), compute it now the same way before gating: SIZE = `git diff $(git merge-base HEAD main) --name-only | wc -l` + changed-line count; RISK = re-apply the SEMANTIC risk-signal checklist in `phases/task-weight.md` to what the diff DOES (not a grep).
+## 1. Decide what runs
 
-1. Evaluate risk signals against the completed diff for the offer framing below. Run these commands:
-   a. Count changed files: `git diff $(git merge-base HEAD main) --name-only | wc -l`
-   b. If count is 5+, note for framing.
-   c. Check for security-sensitive files: `git diff $(git merge-base HEAD main) --name-only | grep -iE "auth|payment|encrypt|session|token|cors|csp"`
-   d. If any output, note for framing.
-   e. Check for CC instruction files: `git diff $(git merge-base HEAD main) --name-only | grep -iE "phases/|agents/|skills/|prompts/|CLAUDE.md|SKILL.md"`
-   f. If any output, note for framing.
+Use the final tier from "Final tier" in `phases/execution.md`. If it was not worked out yet, for example because you came straight here, do that step first, with what it says about a `skip: Trivial tier`.
 
-2. Run: `command -v codex >/dev/null 2>&1` to check if Codex CLI is available.
+**The review.** Check whether Codex is there with `command -v codex >/dev/null 2>&1`. The first row that fits decides:
 
-3. **If Codex is available AND the EFFECTIVE tier is Small, Medium, or Large**: run the post-exec Codex `review` (REQUIRED). If the EFFECTIVE tier is Trivial: SKIP the review — proceed directly to step 4. Print this VERBATIM (substitute actual values), then run the review:
+| Situation | What to do |
+|---|---|
+| Final tier Trivial | Skip it. The plan's checklist line keeps `(skip: Trivial tier)` |
+| The user's own skip, with a reason, is on the checklist line | Skip it |
+| Codex is not installed | Skip it and tell the user now that this gate did not run. Write `- [ ] Second-opinion review (skip: Codex not installed)` on the line, and name it under "Gates not run" in Phase 6. This skip holds only as long as it is true |
+| Small, Medium or Large | Run `/second-opinion review` on the whole diff. It is required, so do not ask |
 
-> ---
+**Codex is installed but cannot run,** because it is not logged in, a usage limit is reached or it crashes: tell the user what happened, with the exact error, and wait for their choice: 1. they solve it and you run the review, or 2. they skip it and say why. That skip is the user's override, below. Do not skip it on your own: the review is required, and "Codex not installed" would be untrue.
+
+**The challenge.** Also run `/second-opinion challenge` if one of these is true:
+
+- the tier matrix in `phases/task-weight.md` calls for it: Medium or Large, and the diff touches a trust boundary
+- a task in the plan has the line `**After the build (orchestrator, not the implementer):** /second-opinion challenge on the finished diff`
+
+It tries to break the code, and it does not replace the review. If it is called for and Codex is missing, it goes under "Gates not run" as well.
+
+**The user's override.** If the user wants to skip the review, write `- [x] Second-opinion review (skip: <their reason>)` on the line in the plan's Completion Checklist. Spoken words alone do not open the gate, because the lifecycle hook and `/release` read that line. `skip: Trivial tier` is not an override: it is written with the plan, because of the tier.
+
+## 2. Say what you run
+
+These signals show the user why the review matters here. They do not decide whether it runs.
+
+| Signal | How to see it in `git diff $(git merge-base HEAD main) --name-only` |
+|---|---|
+| Size | 5 or more files |
+| Security | Files for auth, payment, encryption, session, token, CORS or CSP |
+| Instruction files | `phases/`, `agents/`, `skills/`, `CLAUDE.md` or `SKILL.md` |
+
+> **All tasks are built, tested and reviewed.** [N files changed, and the signals that apply]
 >
-> **All tasks executed and verified.**
->
-> [If risk signals fired: "This diff [changes N files / touches security-sensitive code / modifies CC instructions / etc.]."]
-> [If no risk signals: "Clean diff — N files changed."]
->
-> Running `/second-opinion review` on the full diff — required at EFFECTIVE tier Small, Medium, or Large.
->
-> ---
+> Running `/second-opinion review` [and `challenge`] on the whole diff, as tier <tier> requires.
 
-   - Run `/second-opinion review` against the diff. Then continue with step 3a.
-   - If the user has already overridden the gate via the plan checklist (see **User override** below), skip the review and continue with step 4.
+## 3. Review, triage, fix
 
-   3a. **After Codex review completes — findings gate.** If Codex returned ANY P1 or P2 findings:
-   - List every finding with severity
-   - Do NOT proceed to Phase 6. Do NOT dismiss findings as "pre-existing" or "not regressions"
-   - Every finding must be: fixed (dispatch implementer), deferred (with explicit user approval), or explained as false positive (with reasoning)
-   - After fixes, re-run Codex to verify. Only proceed when findings are resolved.
-   - If no P1/P2 findings (only P3 or clean): continue with step 4.
+1. **First round.** Run the review, and then the challenge if it is called for, both on the same diff.
+2. **Triage** all findings together with the table in `phases/audit-loop.md`. That table decides, not the severity Codex gave. A hardening item or an older problem goes to the tracker as the table says. Every finding gets an outcome; that it was there before is not a reason to leave it out.
+3. **Fix once.** Send one implementer the real defects, check its report as in step 4 of `phases/execution.md`, and run the full suite. Putting off a real defect needs the user's approval. If nothing was accepted, there is no second round: go to "Check the checklist line" below.
 
-   **Note:** `/second-opinion` edits the active plan file's Completion Checklist on completion (changes `- [ ] Second-opinion review` to `- [x]`). `/release` checks the same checkbox before pushing — if unchecked inside the pipeline, it stops and asks the user to run `/second-opinion` or explicitly skip via the checkbox.
+   If round 1 leads to fixes, the checklist line says `- [ ] Second-opinion review` from now until round 2 has been triaged. `/second-opinion` leaves it open when a second round is due, but it ticks the line at once when the review found nothing. If the challenge then led to fixes, set it back. A resumed session takes the tick as proof that Codex is finished, and would leave out round 2. A skip by the user stays as it is.
+4. **Second round.** Run the review again on the whole diff, so that Codex sees the fixes, and triage what it raises. Only then is the line ticked. If the user skipped the review and only the challenge ran, check its fixes yourself instead and name them in the completion summary.
 
-4. **If Codex not available OR Codex review done with findings resolved**, print this VERBATIM:
+Two rounds is the limit (`skills/second-opinion/SKILL.md`, Mode 1), because later rounds mostly find flaws in the fixes of the round before. Real defects that are open after the second round go to the user, each with your recommendation: fix it or accept it. Read `~/.claude/reference/user-facing-translation.md` before you write that. Nobody reviews a fix made after this point, so check it yourself, run the full suite, and name it in the completion summary.
 
-> ---
->
-> **All tasks executed and verified.**
->
-> **Continuing to Phase 6** — completion.
->
-> **Preview — offered again in Phase 6:**
-> - `/retrospective` — engineering retrospective
-> - `/doc-sync` — update docs to match shipped code
-> - `/prompt-craft audit` — if this feature changed any skills or prompts
->
-> **Shipping shortcut:** `/release` for automated release instead of manual Phase 6.
->
-> ---
+## 4. Check the checklist line
 
-5. **Verify the gate is marked.** The Codex `review` run should already have updated the active plan file's `- [ ] Second-opinion review` line — `/second-opinion` does the edit on completion; the **User override** below is the manual route. Re-read the plan to confirm the line is now `- [x]` or contains `skip:`. If it isn't, the lifecycle hook will block pipeline completion — fix the plan now.
+Read the plan again. `/second-opinion` ticks `Second-opinion review` in the Completion Checklist when it is done. Only the review may tick it: if a challenge ticked it and the review did not run, put the line back to what it was.
 
-The plan's frontmatter `status` field stays `in-progress` through this phase — it is flipped to `complete` by the orchestrator at the end of Phase 6 (see `phases/completion.md` "Final: mark plan complete"). Post-execution-review only manages the second-opinion checklist line, not the frontmatter status.
+The line is now one of these, and otherwise the gate is still open:
 
-**User override:** If the user wants to skip second-opinion, edit the active plan file's Completion Checklist line to `- [x] Second-opinion review (skip: <reason>)`. The lifecycle hook reads this checkbox — verbal instructions alone will not bypass the gate.
+- `- [x] Second-opinion review`, ticked after the review
+- the user's own skip, with the reason
+- `skip: Trivial tier`, at final tier Trivial
+- `skip: Codex not installed`, and it is not
 
-**Final step — enter Phase 6.** Read `phases/completion.md` now and execute its first step. Do not stop to summarize and do not wait for a go-ahead phrase from the user — the block above is a status print, not a question, and a passing gate verdict is not a completion.
+Check this yourself. The hook stops only an open box without a `skip:`, and lets a skip that no longer holds through.
+
+Leave the plan's `status` at `in-progress`. It changes at the very end of Phase 6.
+
+## 5. Hand over to Phase 6
+
+> **Build finished.** Codex: [what it found and what was fixed, or why it did not run]. Continuing with Phase 6, completion.
+
+Then go straight on. Do not summarise and do not wait for a word to proceed: the user decides in Phase 6.
+
+Read `phases/completion.md` now and start with its first step.

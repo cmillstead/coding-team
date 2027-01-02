@@ -1,5 +1,7 @@
 # Second Opinion — Reference
 
+> Loaded from `skills/second-opinion/SKILL.md`, which names the section for each step. Go back there after reading.
+
 ## Codex Command Examples
 
 ### Review: diff against main
@@ -33,28 +35,24 @@ End with exactly: VERDICT: APPROVED or VERDICT: REVISE" \
 
 #### Verification gate (used by both revision loops)
 
-You are the quality gate. After you apply fixes in response to Codex findings — for a plan revision OR a diff/code fix — run the project's verification command(s) via the Bash tool and confirm GREEN BEFORE you re-dispatch to Codex. This runs before EVERY re-dispatch, on every round.
+After you have applied fixes for Codex findings, in a plan or in code, the project's own checks are green before you re-dispatch to Codex. This holds before every re-dispatch, and for a one-line fix too, because those cause regressions as well. At the end is too late: a regression from one round has to be caught before the next one, which would only find again what you already broke.
 
-1. **Discover the command(s):** find THIS repo's actual test/lint/typecheck commands from whatever build manifest or CI config it uses — e.g. `package.json` scripts, `Cargo.toml` (`cargo test`/`cargo clippy`), `go.mod` (`go test`/`go vet`), `pyproject.toml`, `Makefile`, `pom.xml`/`build.gradle`, or `.github/workflows`/`CLAUDE.md`. Do NOT assume Node/Python only. Do NOT guess a vague "run tests" — find the actual command(s) for this repo's ecosystem.
-2. **Baseline first.** BEFORE applying this round's fixes — or as the first thing in this round — run the discovered command(s) and record the prior state (which tests/checks, if any, were already failing).
+1. **Find the commands.** Look for this repo's real test, lint and typecheck commands in its build manifest or CI config: `package.json` scripts, `Cargo.toml` (`cargo test`/`cargo clippy`), `go.mod` (`go test`/`go vet`), `pyproject.toml`, `Makefile`, `pom.xml`/`build.gradle`, or `.github/workflows`/`CLAUDE.md`. It may be another ecosystem than Node or Python.
+2. **Baseline first.** Before you apply this round's fixes, run the commands and note what already fails.
 3. **Run them again after your fixes** with the Bash tool. Read the full output.
-4. **If GREEN:** proceed to re-dispatch to Codex.
-5. **If a NEW failure appeared (not in the baseline):** it is a regression YOU introduced this round. Fix it locally first, then re-run verification. Do NOT spend a Codex round on a regression you can catch locally — the next round would just rediscover what you already broke.
-6. **If verification stays red ONLY due to pre-existing baseline failures (no new failures from your fixes):** do NOT loop indefinitely. STATE the failing command and which failures are pre-existing vs new, and get USER APPROVAL before re-dispatching without a green run. Do NOT silently treat a pre-existing red as license to skip verifying your own changes. If a failure looks intermittent (passes on a clean re-run with no change), treat it as flaky: re-run once to confirm, and a subsequent green needs no user approval.
-7. **If the project has NO runnable test/lint/typecheck command:** STATE that explicitly (e.g., "No verification command found in the repo's build manifests or CI config — proceeding without local verification") and proceed. Do NOT silently skip, and do NOT block.
+4. **Green:** re-dispatch to Codex.
+5. **A new failure that is not in the baseline:** you caused it in this round. Fix it locally and run the checks again before you re-dispatch.
+6. **Red only because of failures from the baseline:** do not keep looping. Name the failing command and say which failures were there before and which are new, and re-dispatch without a green run only with the user's approval. Old failures do not excuse you from checking your own changes. If a failure looks intermittent (it passes on a clean re-run with no change), treat it as flaky: re-run once to confirm, and a green run then needs no approval.
+7. **The project has no runnable test, lint or typecheck command:** say so, for example "No verification command found in the repo's build manifests or CI config — proceeding without local verification", and go on.
 
-Scope note: this baseline branch governs pre-existing RED TESTS at the verification step (introduced-vs-pre-existing at the TEST level). It is DISTINCT from, and does NOT modify, the SKILL.md Rules entry "ALL findings must be addressed … 'Pre-existing' is NOT valid to skip a finding" — that rule governs CODEX FINDINGS (what Codex flags in code); this baseline branch governs VERIFICATION FAILURES (test/lint/typecheck output). They are orthogonal: a pre-existing failing test does not exempt you from fixing a Codex finding.
-
-Known rationalizations — these are bypasses, not exemptions:
-- "I'll verify at the end" — NO. The gate runs before EACH re-dispatch, not once at the end. A regression introduced in round 2 must be caught before round 3, not after round 5.
-- "The fix was small / a one-liner" — NO. Size does not exempt the gate. One-line fixes cause regressions too. The gate runs every round regardless of fix size.
+The baseline is about failing **checks** only. It says nothing about Codex **findings**: a finding gets an outcome however old the problem is ("Rules" in SKILL.md).
 
 ### Iterative revision (plan review only)
 
 If Codex returns VERDICT: REVISE:
 1. Read Codex's feedback
-2. Revise the plan — address each issue with real improvements
-3. **Verification gate (MANDATORY) — see "#### Verification gate (used by both revision loops)" above.** Run the project's verification command(s) and confirm GREEN (or follow the baseline branch) before re-submitting.
+2. Revise the plan. Address each issue with real improvements
+3. Pass the "Verification gate" above
 4. Summarize revisions for the user
 5. Re-submit using session resume:
 
@@ -66,15 +64,15 @@ Please re-review. End with VERDICT: APPROVED or VERDICT: REVISE" \
   < /dev/null 2>&1 | tee /tmp/second-opinion-review-${REVIEW_ID}.txt
 ```
 
-Max 2 rounds by default (more only at explicit user request — see SKILL.md Mode 1). If `resume` fails (session expired), fall back to a fresh `codex exec` with prior context in the prompt.
+At most 2 rounds (SKILL.md, Mode 1). If `resume` fails (session expired), fall back to a fresh `codex exec` with prior context in the prompt.
 
 ### Record PAUL plan-review PASS
 
-**Trigger:** the Mode 1 review target is a PAUL plan file — path ends in `-PLAN.md` (PAUL plans live under `.paul/phases/<phase>/`) — AND the MOST RECENT Codex verdict is `PASS` or `APPROVED`. Skip entirely for diff reviews and for non-PAUL plans (no artifact needed in either case).
+**When:** the target of the Mode 1 review is a PAUL plan, which means that its path ends in `-PLAN.md` (PAUL plans live under `.paul/phases/<phase>/`), and the most recent Codex verdict is `PASS` or `APPROVED`. A diff review or any other plan needs no record.
 
-**Precondition (freshness — MANDATORY):** the plan bytes on disk at record time MUST be byte-identical to the bytes Codex actually reviewed when it returned that PASS/APPROVED verdict — i.e. NO edit has been made to the plan since that approving review. If you applied ANY change to the plan after the approving review — including fixing "minor findings" Codex listed alongside an APPROVED verdict — you MUST re-dispatch Codex on the edited plan (see "Iterative revision (plan review only)" above) and obtain a clean PASS/APPROVED on the FINAL bytes BEFORE running the recorder. Never record a hash of content Codex did not review: the recorded `plan_sha256` must equal the exact bytes Codex approved, or the artifact silently re-attests unreviewed content and defeats the hash-freshness guarantee the `/paul:apply` gate relies on.
+**Only for the bytes that Codex approved.** When you record, the plan on disk is byte-identical to the one Codex reviewed when it gave that verdict. If you changed anything after that, also to fix "minor findings" that came with an APPROVED verdict, have Codex review the edited plan again ("Iterative revision (plan review only)" above) and get a clean PASS or APPROVED on the final bytes first. The record holds the hash of the plan. A hash of content that Codex has not seen would vouch for unreviewed text, and `/paul:apply` relies on it.
 
-**Action:** run the recorder exactly once, on the final converged PASS whose bytes satisfy the precondition above — never on an intermediate REVISE round, and never on a plan edited post-approval without a fresh re-review:
+**How:** run the recorder exactly once, after the final PASS. Do not run it after a REVISE round.
 
 ```bash
 python3 ~/.claude/skills/coding-team/hooks/_lib/paul_review_record.py \
@@ -90,22 +88,22 @@ python3 ~/.claude/skills/coding-team/hooks/_lib/paul_review_record.py \
 - `<id>` — the current session/review id (e.g. `${REVIEW_ID}`).
 - `--detail` — a one-line summary of the verdict.
 
-The recorder computes the plan hash itself and writes `<plan-basename>.review.json` next to the plan. Exit 0 = success. Never hand-write the hash or the artifact — always invoke the script.
+The recorder computes the hash itself and writes `<plan-basename>.review.json` next to the plan. Exit 0 = success. Always use the script; do not write the hash or the file by hand.
 
-**Why:** `/paul:apply` (via `hooks/paul-apply-review-guard.py`) requires this sibling `<plan>-PLAN.review.json` PASS artifact before it will apply the plan. Without this step the artifact never gets written and `/paul:apply` blocks the plan — this is fail-closed, not a false pass: skipping the step means the gate re-blocks on the next apply attempt, it never lets a bad plan through. Run it so `/paul:apply` can proceed.
+**Why:** `/paul:apply` (via `hooks/paul-apply-review-guard.py`) applies a plan only if this `<plan>-PLAN.review.json` is there with a PASS. If the step is forgotten, the plan stays blocked; a bad plan never gets through because of it.
 
-This is distinct from the coding-team `docs/plans/*.md` Completion Checklist step described in Rules below — that gate is for coding-team pipeline plans, not PAUL plans. A single review may need to satisfy neither, one, or both, depending on what kind of plan/diff was reviewed.
+This record and the checklist line of a coding-team plan in `docs/plans/` are two different gates. A review may need one of them, both or neither ("When the review is finished" in SKILL.md).
 
 ### Iterative revision (diff / code-fix review)
 
 When a diff/code review (`codex review --base main`, `codex review --uncommitted`, or a `codex exec` diff review) returns findings you intend to fix and re-review:
 1. Read Codex's findings.
 2. Apply fixes to the diff.
-3. **Verification gate (MANDATORY) — see "#### Verification gate (used by both revision loops)" above.** Run the project's verification command(s) and confirm GREEN (or follow the baseline branch) before re-dispatching. This is the loop that most often introduces regressions — do NOT skip it.
+3. Pass the "Verification gate" above. This loop introduces regressions more often than any other.
 4. Summarize the fixes you made in response to the findings (so the re-review has visibility into what changed).
 5. Re-dispatch the diff review: `codex review --base main` (or `--uncommitted`), or `codex exec` with the updated `git diff`. Capture output as usual.
 
-Max 2 rounds by default, consistent with the plan-revision loop (more only at explicit user request). If findings persist after the cap, present remaining findings to the user with a fix/accept recommendation per finding rather than looping further.
+At most 2 rounds (SKILL.md, Mode 1, which also says what happens to findings that are still open).
 
 ### Challenge: adversarial review
 ```bash
@@ -147,9 +145,9 @@ For follow-ups: `codex exec resume ${CODEX_SESSION_ID} "FOLLOW-UP QUESTION" < /d
 
 ## Mode 2: Challenge (adversarial)
 
-Codex actively tries to break your code via `codex exec` with an adversarial prompt. Tests for: crash inputs, state corruption sequences, race conditions, validation bypasses, untested edge cases. Use the adversarial prompt template under "Challenge: adversarial review" above.
+Codex tries to break your code, with the prompt under "Challenge: adversarial review" above: inputs that crash it, sequences that corrupt state, race conditions, ways around validation, untested edge cases.
 
-Present results grouped by severity. P1 findings are blockers. P2 must be addressed before proceeding.
+Present the results grouped by severity. P1 findings block, and P2 findings are addressed before you go on. In a pipeline run, the triage table in `phases/audit-loop.md` decides instead.
 
 ### Cleanup
 ```bash
@@ -158,7 +156,7 @@ rm -f /tmp/second-opinion-challenge-${REVIEW_ID}.txt
 
 ## Mode 3: Consult (open-ended)
 
-Ask Codex an open-ended question about the codebase via `codex exec`. Use the prompt template under "Consult: open-ended question" above. For follow-ups, use `codex exec resume ${CODEX_SESSION_ID} "FOLLOW-UP QUESTION" < /dev/null` to maintain conversation context.
+Ask Codex an open question about the codebase, with the prompt under "Consult: open-ended question" above. For follow-ups, use `codex exec resume ${CODEX_SESSION_ID} "FOLLOW-UP QUESTION" < /dev/null`, so that Codex keeps the conversation.
 
 ### Cleanup
 ```bash
@@ -167,11 +165,7 @@ rm -f /tmp/second-opinion-consult-${REVIEW_ID}.txt
 
 ## Cross-Model Analysis
 
-When both Claude and Codex have reviewed the same code, produce a cross-model analysis showing consensus findings, Codex-only findings, Claude-only findings, and disagreements.
-
-### Cross-Model Analysis Template
-
-When both Claude and Codex have reviewed the same code:
+When both Claude and Codex have reviewed the same code, show how their findings compare:
 
 ```
 ## Cross-Model Analysis
@@ -191,61 +185,54 @@ When both Claude and Codex have reviewed the same code:
 
 ## Pipeline Integration Points
 
-### Phase 4: Plan review (optional second gate)
-After coding-team's plan-doc-reviewer passes, offer Codex review. If Codex returns REVISE, iterate up to 5 rounds. Only proceed when both Claude's reviewer and Codex approve (or user overrides).
+The matrix in `phases/task-weight.md` says at which tier each of these runs. Where it says RUN, the gate is required, so run it without asking. Where it says SKIP, do not offer it. Only the user can skip a required gate, and the phase file says how.
 
-### Phase 5: Post-audit cross-model check (optional)
-After all tasks pass audit, offer Codex review of the full diff. Cross-reference findings against Claude's audit.
+| Gate | Phase file |
+|---|---|
+| `review` of the plan, after the plan reviewer and before Phase 5 | `phases/planning-next-steps.md` |
+| `review` of the finished diff, after the QA review | `phases/post-execution-review.md` |
+| `challenge` of the finished diff, when it touches a trust boundary | `phases/post-execution-review.md` |
 
-### Phase 5: Adversarial challenge (optional, for critical code)
-For tasks touching auth/payment/data-deletion, offer Codex adversarial challenge. P1 findings block completion.
-
-### When to offer vs skip
-Offer when: plan touches 5+ files or new security surface, diff touches auth/payment/data-deletion/encryption, user requests it, or borderline audit findings.
-Skip when: mechanical changes, Codex CLI not installed, or user declined in this session. Do NOT offer on every task — it adds 30-60s per invocation.
+A review has at most 2 rounds here too (SKILL.md, Mode 1). If Codex is not installed or cannot run, the phase file says what to do.
 
 ## Post-Review: Learning Capture
 
-After every Codex review (any mode), before cleanup. **Steps 1–3 (pattern capture) run only when the review produced findings; step 4 (run telemetry) runs after every Mode 1 review regardless of findings (on a zero-findings pass, skip steps 1–3 and emit step 4 directly with `findings: []`):**
+After every Codex review (any mode), before cleanup. Steps 1–3 capture patterns, so they need findings. Step 4 logs the run and follows every Mode 1 review: on a pass with zero findings, go straight to it with `findings: []`.
 
 1. Read `skills/second-opinion/codex-learnings.d/_header.md` and every TOP-LEVEL entry file in `codex-learnings.d/` (glob top-level `*.md`, exclude `_header.md`; `_graduated/`/`_retired/` subdirs hold ARCHIVED entries excluded from the live set) to know the live IDs.
 2. For each finding Codex raised: does it match an existing pattern (any existing P## / C## entry)?
-   - **Yes**: no action — pre-flight should have caught it. If it didn't, check why pre-flight missed it and tighten the existing entry file's description.
+   - **Yes**: no new entry. Pre-flight should have caught it. If it didn't, check why and tighten the description in the existing entry file.
    - **No**: is this a one-off or a recurring class of mistake?
      - **One-off** (project-specific logic error): skip
-     - **Recurring** (would apply to other plans/code): write a NEW FILE in `codex-learnings.d/` — NEVER edit a shared file. Filename: `<YYYYMMDD-HHMMSS>-<rand4>-<slug>.md` where the timestamp is the current UTC datetime and `<rand4>` is 4 random hex characters (e.g. `20260619-143022-a3f1-path-equality-mismatch.md`). The `<rand4>` component makes same-second concurrent writes collision-safe: `python3 -c "import secrets; print(secrets.token_hex(2))"`. Never hand-pick the `<rand4>` — generate it. The filename is a collision-safe container, NOT the ID: the canonical ID is the entry's FIRST H1 heading (`# C29`), which is what `build-digest.py` parses for grouping and ordering — a timestamp filename carries no P/C prefix to parse. The file contains: the canonical `# P##`/`# C##` ID as its first H1 heading, the `@tags:` token (category + `provable`/`reasoning-shape` + scope), the pattern description, and the "Check before dispatch" body — born tagged in the same file creation (see the capture footer in `_header.md`). If no existing category fits, add the new category to the enum and battery in `_header.md` in the same session.
+     - **Recurring** (would apply to other plans/code): write a new file in `codex-learnings.d/`. Do not add it to a file that others share.
+       - **Filename:** `<YYYYMMDD-HHMMSS>-<rand4>-<slug>.md`, for example `20260619-143022-a3f1-path-equality-mismatch.md`. The timestamp is the current UTC datetime. Generate `<rand4>`, do not pick it: `python3 -c "import secrets; print(secrets.token_hex(2))"`. It keeps two sessions that write in the same second apart.
+       - **ID:** the canonical ID is the entry's FIRST H1 heading (`# C29`), not the filename. `build-digest.py` groups and orders by that heading.
+       - **Content:** the `# P##`/`# C##` heading, the `@tags:` token (category + `provable`/`reasoning-shape` + scope), the pattern description, and the "Check before dispatch" body, all written when the file is created (see the capture footer in `_header.md`). If no existing category fits, add the new category to the enum and battery in `_header.md` in the same session.
 3. Report: `Learning capture: added C15 (<name>)` or `Learning capture: no new patterns`
 
-4. **Emit run telemetry (every Mode 1 review).** This step runs after **every** Mode 1 review — a
-   plan review or diff/code review that presented a `PASS|FAIL|APPROVED|REVISE` verdict — **including
-   a clean PASS/APPROVED with zero findings** (emit `findings: []` in that case). **Skip the emit
-   entirely for Mode 2 (challenge) and Mode 3 (consult)** — they produce neither a `plan|diff` mode
-   nor a presented verdict, so there is no valid record to write.
+4. **Log the run.** Do this after every Mode 1 review that presented a `PASS|FAIL|APPROVED|REVISE`
+   verdict, for a plan or a diff. Mode 2 (challenge) and Mode 3 (consult) have neither a `plan|diff`
+   mode nor a verdict, so there is no valid record to write for them.
 
-   For a Mode 1 run, build one record and append it via the Task-1 writer
-   (`~/.claude/bin/harness codex --log '<json>'`):
+   Build one record per review, not per round, and append it with
+   `~/.claude/bin/harness codex --log '<json>'`, run from `$REPO_ROOT`:
    - `mode`: `plan` (plan/prose review) or `diff` (code/diff review) — the same mode pre-flight derived.
    - `verdict`: the verdict you presented (`PASS|FAIL|APPROVED|REVISE`).
    - `preflight`: the `applicable` / `dismissed` / `fixed` ID lists from the pre-flight classification
      (Step 1), each as a JSON array of **bare entry IDs** — strip any audit-line annotation, e.g.
-     store `"c01"`, NOT `"c01 N/A(scope-mismatch:diff vs plan)"`. Example: `["c01","p33"]`.
-   - `findings`: one object per Codex finding (empty array `[]` when the review found none). Task 1
-     **requires only a string `class`** per finding and accepts (does not validate) extra fields, so
-     emit `{ "severity": "<P1..P4>", "class": "<id>|novel" }` where `class` is the existing entry ID
-     this finding matched (the yes/no from step 2) or `novel` if it matched none. Keep emitting
-     `severity` even though Task 1 does not require or validate it.
-   - `target` (optional; active plan/target basename or null), `round` (optional; final round number
-     reached for this review — equals `round_count` for a converged review), `round_count` (optional
-     but recommended; total rounds this review took) — `round_count` is what marks the row countable
-     for frontier-spend accounting; a row **without** `round_count` is "not captured" for spend and
-     is never silently miscounted. Emit one record per review (not per round), setting `round` to the
-     final round number and `round_count` to the total rounds the review took (these are equal for a
-     converged review).
-   Run it from `$REPO_ROOT`. **Telemetry is observability only — it MUST NOT block or change the
-   verdict.** If `harness codex` is not found (Task 1 not deployed), state that once and continue.
-   On a non-zero exit: if stderr shows malformed JSON, fix the JSON and re-emit once; if the writer
-   is absent or the emit still fails for any other reason (e.g. a write-path error), state it once
-   and proceed — never block or alter the review on a failed emit.
+     store `"c01"`, not `"c01 N/A(scope-mismatch:diff vs plan)"`. Example: `["c01","p33"]`.
+   - `findings`: one object per Codex finding, or `[]` when there was none:
+     `{ "severity": "<P1..P4>", "class": "<id>|novel" }`. `class` is the ID of the existing entry the
+     finding matched in step 2, or `novel`. The writer requires only `class` and does not check
+     `severity`; give both.
+   - `target` (optional): the basename of the active plan or target, or null.
+   - `round` (optional) and `round_count` (optional but recommended): the number of the final round and
+     the total number of rounds. For a converged review they are equal. A row without `round_count`
+     is "not captured" in the accounting of frontier spend.
+
+   **The log never blocks the review or changes its verdict.** On a non-zero exit: if stderr shows
+   malformed JSON, fix the JSON and log once more. If `harness codex` is not found, or it still
+   fails for another reason such as a write-path error, say so once and go on.
 
 ## Model Selection
 

@@ -5,7 +5,7 @@ description: "Use after shipping a feature to update project documentation. Read
 
 # /doc-sync — Post-Ship Documentation Update
 
-Sync project documentation with the code that just shipped. Catches doc drift that per-task checks and the execution-phase drift scan may have missed.
+Sync project documentation with the code that just shipped. Catches doc drift that the implementers' own updates and the documentation check in the QA review may have missed.
 
 ## When to Use
 

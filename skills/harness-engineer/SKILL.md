@@ -5,7 +5,7 @@ description: "Use when designing or auditing Claude Code harness infrastructure 
 
 # /harness-engineer — Harness Infrastructure Design & Audit
 
-Designs and audits the infrastructure that governs AI agent behavior: hooks, rules, settings, observability, constraint promotion, and maturity progression. Born from the CIVC six-verb × surface grid (afford, inform, constrain, verify, correct, evolve) and trained on the Harness Engineering knowledge base.
+You have the systems that govern AI agents audited or designed: hooks, rules, settings, observability, constraint promotion and maturity. The `ct-harness-engineer` agent does the work and reports findings and specifications. Building them is a job for /coding-team.
 
 ## When to Use
 
@@ -24,85 +24,65 @@ Designs and audits the infrastructure that governs AI agent behavior: hooks, rul
 
 ## Modes
 
+How the agent works in each mode is in `agents/ct-harness-engineer.md` and its reference, `agents/reference/harness-engineer-reference.md`, called "the reference" below.
+
 ### 1. Audit (default when no args)
 
-Full harness audit against the CIVC six-verb × surface grid and maturity model.
+`/harness-engineer` or `/harness-engineer audit`
 
-**Division of labor:** harness-map collects and flags; harness-engineer judges and designs; coding-team implements.
+A full audit against the CIVC grid (six verbs by six surfaces: afford, inform, constrain, verify, correct, evolve) and the maturity model. harness-map collects and flags, harness-engineer judges and designs, coding-team builds.
 
-**What it does:**
-- Consumes the harness-map inventory (hooks, rules, settings, instruction files) rather than re-inventorying by hand
-- Classifies each by verb × surface (the CIVC six-verb × six-surface grid)
-- Checks feedback memories for promotion gaps (prompt fix → hook)
-- Assesses maturity level (0-4) and identifies the bridge to next level
-- Produces a prioritized findings report
-
-**Invoke:** `/harness-engineer` or `/harness-engineer audit`
+- Takes the inventory of hooks, rules, settings and instruction files from harness-map instead of making its own
+- Classifies each entry by verb and surface
+- Looks in the feedback memories for prompt fixes that should become hooks
+- Gives the maturity level (0-4) and what is missing for the next one
+- Reports the findings in order of priority
 
 ### 2. Design
 
-Design a new hook, rule, or constraint for a specific failure mode.
+`/harness-engineer design <description of what to constrain>`
 
-**What it does:**
-- Classifies the constraint by verb × surface
-- Searches the KB for prior art and patterns
-- Specifies hook type, matcher, logic, registration, escape hatch
-- Assesses side effects and conflicts with existing hooks
+A new hook, rule or constraint for one specific failure.
 
-**Read when designing a hook:** `~/.claude/rules-on-demand/hook-stdlib-naming.md` — the hook naming/stdlib conventions. Load this rule only in Design mode; it does not apply to audit, assess, or verify.
+- Classifies the constraint by verb and surface
+- Searches the KB for prior art
+- Specifies hook type, matcher, logic, registration and escape hatch
+- Checks for side effects and conflicts with existing hooks
 
-**Invoke:** `/harness-engineer design <description of what to constrain>`
+Add `~/.claude/rules-on-demand/hook-stdlib-naming.md`, the conventions for hook names and the standard library, to the brief in this mode only. The other modes do not need it.
 
 ### 3. Assess
 
-Maturity assessment — places the harness on both maturity ladders with a quantitative, per-dimension score (lighter than a full audit, but not a one-number label).
+`/harness-engineer assess`
 
-**What it does:**
-- Reads current harness state
-- Maps against BOTH the infra Level 0-4 ladder (Ch 22) and the vibe-coding spec-maturity ladder
-- Scores each dimension with the quantitative rubric — the per-dimension scores are the deliverable, not a single level label
-- Judges steering density model-conditionally; scopes findings core vs overlay
-- Applies the Evolve test before any Level-4 claim
+The maturity of the harness, with a score for each dimension. It is lighter than an audit. The scores are the result; a single level label does not say what to work on.
 
-**Invoke:** `/harness-engineer assess`
+- Places the harness on both ladders: infrastructure (Level 0-4, Ch 22) and specification (vibe-coding maturity)
+- Judges the amount of steering against the model in use, and separates core findings from overlay
+- Applies the Evolve test before it claims Level 4
 
 ### 4. Verify
 
-Adjudicate prior harness-edit predictions against accumulated evidence.
+`/harness-engineer verify`
 
-**What it does:**
-- Runs `python3 ~/.claude/bin/harness decisions --pending` to list predictions awaiting a verdict
-- For each prediction, gathers evidence: `harness metrics` trends, `python3 ~/.claude/bin/harness verify --attribution` (plus `--phi`/`--overview` as relevant) to ground the verdict in failure-attribution and loop-risk data rather than metrics trends alone, the git/file diff of the edited component, and direct observation of behavior since the edit
-- Adjudicates each against its `predicted_impact`, then records the verdict: run `mktemp /tmp/verify-note-XXXXXX`, write the note to that literal path with the Write tool, then run `python3 ~/.claude/bin/harness decisions --verify "<id>" --status verified|refuted --note "$(cat <literal-path>)"` (id must match `^[A-Za-z0-9_-]+$`) with the literal path substituted
-- If evidence is insufficient, leaves the prediction pending with a noted reason — never guesses a verdict
+A verdict on earlier predictions, from evidence.
 
-**Documented limitation:** hard auto-verification against per-component failure data is a later collector step. Until then, verdicts use trends + diffs + direct observation, not automated failure-rate comparison.
-
-**Invoke:** `/harness-engineer verify`
+- Lists the open predictions with `python3 ~/.claude/bin/harness decisions --pending`
+- Collects evidence for each: trends from `harness metrics`, `python3 ~/.claude/bin/harness verify --attribution` (with `--phi` or `--overview` where they help), the diff of the edited component, and how it has behaved since. Attribution data ties an effect to the edit, which a trend alone does not.
+- Compares it with `predicted_impact` and records `verified` or `refuted`. "Verify Protocol" in the reference has the command.
+- Leaves a prediction pending, with the reason, if the evidence does not settle it. A guessed verdict is worth less than none.
 
 ## Decision Observability
 
-You are running a predict→verify loop, not guess-and-tweak. Every harness edit `/harness-engineer` proposes MUST emit a prediction row BEFORE the edit ships, capturing `{failure_evidence, root_cause, targeted_fix, predicted_impact, verify_by_session}` (plus `id`, `date`, `component`). Never inline free-text field values inside shell quotes — run `mktemp /tmp/decision-XXXXXX`, write the JSON to that literal path with the Write tool, then run `python3 ~/.claude/bin/harness decisions --log "$(cat <literal-path>)"` with the literal path substituted.
+Every harness edit that /harness-engineer proposes gets a prediction in the decisions log before the edit ships. It says which failure the edit fixes and how you will know that it worked, and a later `verify` run compares it with what happened. Without it nobody can tell whether the edit helped.
 
-The prediction is the contract: it states what failure the edit fixes and how you will know it worked. A later `/harness-engineer verify` run adjudicates it. An edit with no prediction is unverifiable — exactly the guess-and-tweak this loop removes.
+- **The agent logs it,** before it hands over the fix, because it is gone when the fix is built. It writes the JSON file, and the note file in verify mode, with Bash: it has no Write tool. "Decision Observability" in the reference has the steps, the fields, and when several small edits may share one prediction.
+- **You check that it is there.** A proposal without a prediction goes back to the agent. Small edits need one too: they are the ones most often shipped on a hunch and never checked.
+- **No secrets in the log.** It is tracked in git and backed up remotely, so a field or a note names the place of a secret, never the secret itself.
 
-Named rationalization: "this change is small/obvious — no prediction needed." No harness edit ships without a prediction. A batch of mechanical edits — each ≤1 file, ≤20 lines, no behavior/logic change, max 5 edits per row — MAY share ONE prediction row enumerating every edit's file:line, but the ABSENCE of a prediction is never permitted and the shared row never changes the task's review tier below Medium. Small edits are the ones most often shipped on a hunch and never checked — that risk is why the invariant holds even under the batch escape.
+## Dispatch
 
-Never paste raw secrets, tokens, or credentials into any prediction field or `--note` — the decisions log is git-tracked and remotely backed up; reference the secret's location instead (e.g. "the token in settings.json env").
-
-## Routing
-
-This skill dispatches the `ct-harness-engineer` native agent (`~/.claude/agents/ct-harness-engineer.md`).
-
-**For standalone use:** Dispatch via Agent tool. Pass the mode (audit/design/assess/verify) and any user arguments.
-
-**From /coding-team Phase 2:** The team leader dispatches as a design worker alongside other specialists. The harness engineer evaluates the task through the constraint/observability lens.
-
-**From /coding-team Phase 5 audit loop:** Dispatched as an additional auditor when modified files match: `settings.json`, `hooks/*`, `rules/*`, `*.claude/CLAUDE.md`, `agents/*.md`. Dispatch is conditional (like prompt-craft-auditor). Checks constraint completeness, hook correctness, and promotion opportunities.
-
-## Dispatch Template
-
-When invoking the agent, include:
+Send the agent with the Agent tool: `Agent({ subagent_type: "Coding Team Harness Engineer", description, prompt })`. The prompt:
 
 ```
 Mode: [audit | design | assess | verify]
@@ -115,6 +95,6 @@ Current mitigation: [prompt text, rule, or nothing]
 Trigger: [when should the constraint fire]
 ```
 
-The agent has access to the engram CLI (`engram search … --json`, `engram query-nodes … --json`) for KB lookups, codesight-mcp for code analysis, and Bash for inspecting hook scripts and settings.
+In Phase 2 of /coding-team, the Team Leader can send it in the same way, next to the specialists, when a design needs a view on constraints and observability. It does not review single tasks in Phase 5; the task reviewer does that.
 
-**Fallback if `engram` is unavailable:** if `engram` is not on PATH, or the dev server is down, retry once; if it still fails, degrade to Grep/Read over `~/.claude/skills/coding-team/agents/reference/harness-engineer-reference.md` (key chapters, guaranteed present) and — best-effort, only if present — the vault KB at `~/Documents/obsidian-vault/AI/kb/Harness-Engineering/`, for the same lookups. Consistent with the repo's MCP-resilience pattern: retry once max, then degrade to built-in tools.
+Show the user every finding of its report. What the user wants fixed goes through /coding-team.

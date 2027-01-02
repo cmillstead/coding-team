@@ -10,8 +10,8 @@ Use real implementations in tests — see `~/.claude/reference/test-files.md` fo
 ## 2. Repository Is Source of Truth
 If it's not in the repo, it doesn't exist for agents. Architecture decisions, naming conventions, domain rules — commit them or lose them. Not Slack. Not Confluence. Not tribal knowledge.
 
-## 3. Negative Rules Are Stronger
-"NEVER do X" triggers avoidance. "Do Y" competes with training data. Pair every positive convention with a negative prohibition. Use NEVER and IMPORTANT markers for critical rules.
+## 3. Say What Is Wanted, and Why
+State the wanted behaviour once, with its reason: a reader who knows why can apply a rule to cases it does not mention. State a real limit once as well, exactly, with its reason and what to do instead. Capitals and repetition do not make a rule clearer. The full writing rules are in `~/.claude/skills/coding-team/skills/prompt-craft/language-rules.md`.
 
 ## 4. Progressive Disclosure
 Root instruction files are maps, not manuals. Keep AGENTS.md under 100 lines. Keep CLAUDE.md under 200 lines. Point to `docs/` for depth. Agents load detail on demand via "Read when:" triggers.
@@ -56,4 +56,4 @@ Consistent naming conventions across the codebase are load-bearing, not cosmetic
 
 ## 17. Right-Sized Code
 Code should be "engineered enough" — both under-engineering (fragile, missing guards, hacky) and over-engineering (premature abstraction, unrequested features, speculative complexity) are failures. Decide the right size BEFORE writing, not at review: build only what the spec/AC requires → use the simplest construct that satisfies it → abstract at the second real call site, not the first → if scope balloons (many files, new services), challenge it before coding. NEVER delete a defensive guard (validation, error handling, retry, null/boundary check) to "simplify" — right-sized never means fewer guards. Known rationalization: "YAGNI says skip the validation" — YAGNI governs unbuilt features, never live safety code.
-- **Enforcement**: the `ct-simplify-auditor` PROTECTED set (`agents/ct-simplify-auditor.md:50-119`) is the inline correctness fence — a defensive construct is challengeable only by naming the upstream guarantee that makes it redundant (the `consider` tier), never a bare "remove"; learning C1 (`skills/second-opinion/codex-learnings.d/c01-single-gate-path-trust.md`) is the canonical single-gate-path-trust case.
+- **Enforcement**: the section "Guards" in `agents/ct-spec-reviewer.md` — the reviewer may question a guard only by naming the place upstream that already guarantees the same thing; learning C1 (`skills/second-opinion/codex-learnings.d/c01-single-gate-path-trust.md`) is the canonical single-gate-path-trust case.

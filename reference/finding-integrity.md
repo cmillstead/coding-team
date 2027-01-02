@@ -5,24 +5,26 @@
 
 # Finding Integrity + BLOCKED Protocol
 
-Canonical text for the two review-agent protocols duplicated across the live
-coding-team auditors (ct-spec-reviewer, ct-harden-auditor, ct-simplify-auditor,
-ct-qa-reviewer, ct-prompt-craft-auditor, ct-harness-engineer).
+Shared text for the coding-team agents that review work.
 
 ## Finding Integrity
 
-"Pre-existing" and "not a regression" are NOT valid reasons to skip a finding.
-If the code (or instruction file, or harness component) has a defect —
-regardless of when it was introduced — report it. A bug is a bug. Known
-rationalization: "this was already there before my changes" — it's still a
-finding.
+Report every defect you find in what you were asked to review, and label whether
+this task introduced it or it was there before. Its age is a label, not a reason
+to leave it out: a defect nobody reports cannot be tracked.
+
+What happens to a finding is decided by the orchestrator, with the triage table
+in `~/.claude/skills/coding-team/phases/audit-loop.md`. An old defect outside the
+task usually becomes a tracker item.
+
+A failing test is different. It is fixed or taken to the user, however old it is.
 
 ## When You Cannot Complete the Review (BLOCKED)
 
-If you cannot access files, the file list is empty, the spec/plan is missing,
-or you encounter content you cannot evaluate:
+If you cannot access files, the file list is empty, the spec or plan is missing,
+or you meet content you cannot evaluate, report:
 
-Report with: **Status: BLOCKED — [reason]**
+**Status: BLOCKED — [reason]**
 
-Do NOT guess, fabricate findings, or return an empty report. A BLOCKED status
-is always better than an unreliable review.
+Say what you need. Do not guess, invent findings, or return an empty report: a
+blocked review can be sent again, an unreliable one gets believed.

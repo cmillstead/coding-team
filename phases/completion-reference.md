@@ -1,21 +1,14 @@
-# Completion Reference
+# Decision Log and Memory
 
-On-demand detail extracted from `phases/completion.md`.
+> Loaded from `phases/completion.md`, at its records step, at final tier Small, Medium and Large. Go back there when both parts are done.
 
-## Decision Log
+## Decision log
 
-- **Effective Trivial:** SKIP the decision-log prompt. The matrix specifies "SKIP at Trivial." Proceed to Session Complete.
-- **Effective Small/Medium/Large:** Offer the decision log below.
+Records live in one place: `memory/decisions/`, in the worktree that has the feature branch checked out. They reach the base branch with the merge, and resumed sessions look for them there.
 
-After producing the completion summary, check whether any architectural or design decisions were made during this feature that should be recorded for future sessions.
+The user was asked about decisions together with the four options, in step 3 of `phases/completion.md`. Do not ask again. If the answer names none, go on with "Memory" below.
 
-**Prompt the user:**
-
-> Were any architectural or design decisions made during this feature? (e.g., "chose X over Y because Z", "this API uses polling not webhooks because...", "we keep the old table for backward compat until...")
->
-> If yes, I'll write a decision record to `memory/decisions/`.
-
-**If the user provides decisions**, write each to `memory/decisions/YYYY-MM-DD-<slug>.md` using the Write tool:
+Write each decision the user gave you to `memory/decisions/YYYY-MM-DD-<slug>.md` with the Write tool:
 
 ```markdown
 ---
@@ -40,6 +33,8 @@ type: project
 [What would break if reversed without understanding why]
 ```
 
-**If the user says no or skips**, proceed to Session Complete. Do NOT generate decisions the user didn't identify — this captures human organizational knowledge, not agent observations.
+Record only what the user names. The log holds what people know about their reasons, and a decision you inferred would look just as certain.
 
-Read `phases/memory-nudge.md` and follow its instructions.
+## Memory
+
+Read `phases/memory-nudge.md` and follow it.

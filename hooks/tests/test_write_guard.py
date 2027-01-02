@@ -732,6 +732,23 @@ class TestPhase5AmbiguityRecovery:
         )
         assert "cannot determine active plan state" in reason.lower()
 
+    @pytest.mark.parametrize("null_key", ["old_string", "new_string"])
+    def test_edit_with_a_null_string_is_blocked(self, repo: Path, null_key: str):
+        """An Edit that cannot be worked out does not count as demoting the plan."""
+        plan_a, _plan_b = self._two_in_progress(repo)
+        tool_input = {
+            "file_path": str(plan_a),
+            "old_string": "status: in-progress",
+            "new_string": "status: complete",
+            null_key: None,
+        }
+        event = {"tool_name": "Edit", "tool_input": tool_input}
+        parsed, stdout, _stderr, _rc = _run(event, cwd=repo)
+        assert parsed is not None and parsed.get("decision") == "block", (
+            f"an edit with a null string must fail closed, got {stdout!r}"
+        )
+        assert "cannot determine active plan state" in parsed.get("reason", "").lower()
+
 
 class TestPhase5ReferenceDataFilesAllowed:
     """DEFECT 2: co-located reference/DATA docs under instruction dirs are
@@ -1334,7 +1351,7 @@ class TestPhase5InstructionAllowlistYamlLists:
     """TRK-055 end-to-end: the plan's `instruction_files` may be declared as a
     YAML block list or a flow list, not only the inline comma form. A declared
     file is editable; an undeclared one is blocked; a malformed list fails
-    closed with an escalate-don't-self-repair message."""
+    closed with a message that says how to repair it."""
 
     def _armed(self, repo: Path, allowlist_block: str) -> Path:
         body = (
@@ -1399,8 +1416,9 @@ class TestPhase5InstructionAllowlistYamlLists:
         _assert_allowed(parsed, stdout, stderr, rc,
                         "inline-comma legacy form must still be allowed")
 
-    def test_block_list_empty_item_malformed_blocks_with_escalate(self, repo: Path):
-        self._armed(repo, "instruction_files:\n  - agents/a.md\n  -\n")
+    def test_malformed_list_blocks_and_its_message_names_the_repair(self, repo: Path):
+        """The message says the plan can be repaired, and the guard lets that edit through."""
+        plan = self._armed(repo, "instruction_files:\n  - agents/a.md\n  -\n")
         agent = self._agent(repo, "a.md")
         event = {
             "tool_name": "Edit",
@@ -1415,12 +1433,20 @@ class TestPhase5InstructionAllowlistYamlLists:
         assert "declaration is unusable" in reason, (
             f"message must name the unusable declaration, got {reason!r}"
         )
-        assert "escalate" in reason.lower(), (
-            f"message must tell the agent to escalate, got {reason!r}"
-        )
-        assert "do not edit the plan" in reason.lower(), (
-            f"message must say NOT to self-repair, got {reason!r}"
-        )
+        assert "has an empty entry" in reason, f"message must give the cause, got {reason!r}"
+        assert f"Repair the list in the frontmatter of {plan}" in reason
+        assert "do not edit the plan" not in reason.lower()
+        assert "itself blocked" not in reason
+
+        # What the message says is true: the repair passes, and then the edit does.
+        broken, repaired = "  - agents/a.md\n  -\n", "  - agents/a.md\n"
+        repair = {
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(plan), "old_string": broken, "new_string": repaired},
+        }
+        _assert_allowed(*_run(repair, cwd=repo), "repair of the armed plan")
+        plan.write_text(plan.read_text().replace(broken, repaired))
+        _assert_allowed(*_run(event, cwd=repo), "declared file after the repair")
 
     def test_empty_flow_list_malformed_blocks(self, repo: Path):
         self._armed(repo, "instruction_files: []\n")
@@ -2458,6 +2484,133 @@ class TestDeliveredContext:
             f"Expected exactly 1 JSON line (single-emission), got {len(lines)}: {stdout!r}"
         )
         _assert_blocked_by_phase5(parsed, stdout)
+
+
+# ---------------------------------------------------------------------------
+# SKILL.md line cap — independent of pipeline detection
+# ---------------------------------------------------------------------------
+
+
+def _skill_text(lines: int, ending: str = "\n", body_line: str = "text") -> str:
+    """A framed SKILL.md of exactly `lines` lines whose last line is `last`."""
+    head = ["# Demo", "You are demo."]
+    body = [body_line] * (lines - len(head) - 1)
+    return "\n".join([*head, *body, "last"]) + ending
+
+
+class TestSkillLineCap:
+    """A SKILL.md may have 500 lines, counted the same for a Write and for every Edit."""
+
+    @staticmethod
+    def _skill(repo: Path, text: str | None = None) -> Path:
+        skill = repo / ".claude" / "skills" / "demo" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        if text is not None:
+            skill.write_text(text)
+        return skill
+
+    @staticmethod
+    def _assert_capped_at(lines: int, result: tuple) -> None:
+        """500 lines or fewer pass; more is blocked by the cap, naming the real count."""
+        parsed, stdout, stderr, rc = result
+        if lines <= 500:
+            _assert_allowed(parsed, stdout, stderr, rc, f"{lines} lines")
+            return
+        assert parsed is not None and parsed.get("decision") == "block", (
+            f"{lines} lines must be blocked, got {stdout!r}"
+        )
+        assert f"SKILL.md would be {lines} lines (limit: 500)" in parsed["reason"]
+
+    @pytest.mark.parametrize("ending", ["\n", ""], ids=["final-newline", "no-final-newline"])
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_write(self, repo: Path, lines: int, ending: str):
+        skill = self._skill(repo)
+        tool_input = {"file_path": str(skill), "content": _skill_text(lines, ending)}
+        result = _run(_pretooluse_event("Write", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
+
+    @pytest.mark.parametrize("ending", ["\n", ""], ids=["final-newline", "no-final-newline"])
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_edit_that_adds_a_line(self, repo: Path, lines: int, ending: str):
+        skill = self._skill(repo, _skill_text(lines - 1, ending))
+        tool_input = {"file_path": str(skill), "old_string": "last", "new_string": "last\nmore"}
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
+
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_edit_that_deletes_a_whole_line(self, repo: Path, lines: int):
+        """Taking out `text\\n` removes one line, not two."""
+        skill = self._skill(repo, _skill_text(lines + 1))
+        tool_input = {"file_path": str(skill), "old_string": "text\n", "new_string": ""}
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
+
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_edit_that_replaces_every_occurrence(self, repo: Path, lines: int):
+        """Each `text` line becomes two."""
+        kept = 3 if lines % 2 else 4
+        repeated = (lines - kept) // 2
+        text = _skill_text(3 + repeated) + "extra\n" * (kept - 3)
+        skill = self._skill(repo, text)
+        tool_input = {
+            "file_path": str(skill), "old_string": "text", "new_string": "text\nmore",
+            "replace_all": True,
+        }
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
+
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_edit_that_creates_the_file(self, repo: Path, lines: int):
+        """An Edit with an empty `old_string` creates a file that is not there yet."""
+        skill = self._skill(repo)
+        tool_input = {
+            "file_path": str(skill), "old_string": "", "new_string": _skill_text(lines),
+        }
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
+
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_edit_whose_old_string_is_not_in_the_file(self, repo: Path, lines: int):
+        """The file has a curly apostrophe and the Edit a straight one; the growth still counts."""
+        skill = self._skill(repo, _skill_text(lines - 1, body_line="it\u2019s here"))
+        two_lines = "it's here\nit's here"
+        tool_input = {
+            "file_path": str(skill), "old_string": two_lines, "new_string": f"{two_lines}\nmore",
+        }
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
+
+    @pytest.mark.parametrize("old_string", [None, 5], ids=["null", "number"])
+    def test_edit_whose_old_string_is_not_a_string(self, repo: Path, old_string):
+        """Nothing can be taken out, so the new lines come on top of the old ones."""
+        skill = self._skill(repo, _skill_text(10))
+        tool_input = {
+            "file_path": str(skill), "old_string": old_string, "new_string": "more\n" * 600,
+        }
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(610, result)
+
+    @pytest.mark.parametrize("new_string", [None, 5, ["x"]], ids=["null", "number", "list"])
+    def test_edit_whose_new_string_is_not_a_string(self, plain_repo_dir: Path, new_string):
+        """It takes nothing out, so a file over the cap stays over it.
+
+        In `plain_repo_dir`, because the mock check reads `new_string` first
+        when the path looks like a test path.
+        """
+        _init_repo(plain_repo_dir)
+        skill = self._skill(plain_repo_dir, _skill_text(502))
+        tool_input = {"file_path": str(skill), "old_string": "last", "new_string": new_string}
+        event = _pretooluse_event("Edit", tool_input, plain_repo_dir)
+        result = _run(event, cwd=plain_repo_dir)
+        self._assert_capped_at(502, result)
+
+    @pytest.mark.parametrize("lines", [500, 501])
+    def test_file_that_is_not_valid_utf8_is_counted(self, repo: Path, lines: int):
+        skill = self._skill(repo)
+        skill.write_bytes(_skill_text(lines - 1).encode().replace(b"text", b"\xff\xfe", 1))
+        tool_input = {"file_path": str(skill), "old_string": "last", "new_string": "last\nmore"}
+        result = _run(_pretooluse_event("Edit", tool_input, repo), cwd=repo)
+        self._assert_capped_at(lines, result)
 
 
 # ---------------------------------------------------------------------------

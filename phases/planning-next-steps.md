@@ -1,58 +1,44 @@
-# Planning Next Steps
+# Planning: Codex Review and Hand-Over
 
-After the plan passes review and is saved:
+> Loaded from `phases/planning.md`, when the plan has been saved and, above Trivial, reviewed.
 
-1. Evaluate risk signals against the plan:
+## 1. Codex review of the plan
 
-| Signal | Detection |
+| Planned tier (`phases/task-weight.md`) | What to do |
 |---|---|
-| Plan touches 5+ files | Count files in task list `**Files:**` sections |
-| Plan introduces new security surface | Tasks touch auth, payment, encryption, session, token, CORS, or CSP files |
-| Plan modifies CC instruction files | Tasks touch `phases/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `CLAUDE.md`, `SKILL.md` |
-| Plan includes database migrations | Tasks create or alter schema, migrations, or indexes |
-| User previously requested Codex review | User said "codex", "second opinion", or "cross-model" in this session |
+| Medium, Large | Run `/second-opinion review` on the plan file. It is required, so do not ask |
+| Trivial, Small | Skip it |
 
-2. Run: `command -v codex >/dev/null 2>&1` to check if Codex CLI is available.
+The review of the plan before this one looked for gaps and contradictions, with the same model that wrote the plan. Codex is a different model and sees what this one overlooks, so neither review replaces the other. Only the tier, a missing Codex or the user skips it. That a plan looks small, or that there is a hurry, is not a reason.
 
-3. **If Codex is available AND the planned tier is ≥ Medium** (per `phases/task-weight.md`): run the plan second-opinion (REQUIRED). If the planned tier is Trivial or Small: SKIP the plan second-opinion — proceed directly to step 4. Risk signals determine the framing of the print, not whether to run the gate. Print this VERBATIM (substitute actual values), then run the gate:
+**Is Codex there?** Check with `command -v codex >/dev/null 2>&1`. If it is not, print "Codex unavailable — plan Codex gate skipped" and go on with step 2. If it is installed but cannot run (not logged in, a usage limit, a crash), show the user the exact error and wait for their choice: 1. they solve it and you run the review, or 2. they skip it. Do not skip it on your own, because the review is required. Their skip is not written on the plan's checklist line, which stands for the finished diff.
 
-> ---
->
-> **Plan saved to `docs/plans/<actual-path>`.**
->
-> [If risk signals fired: "This plan [touches N files / modifies security surface / etc.]."]
->
-> Running `/second-opinion review` on the plan — required at tier ≥ Medium.
->
-> ---
+**User override.** If the user has said in this session "never ask about second opinion" or "skip second-opinion gates", skip the review of plans for the rest of the session, and do not argue. This covers plans only. The review of the finished diff is skipped on the plan's checklist line, as `phases/post-execution-review.md` describes.
 
-   - Run `/second-opinion review` against the plan file. After Codex review completes, continue with step 4.
-   - If the user has overridden the gate for this session (see the override below), skip it and continue with step 4.
+**Say what you are doing.** Look for risk signals in the plan, so that the user sees why this review matters. They do not decide whether it runs.
 
-4. **If Codex is not available OR second-opinion review is done**, print this VERBATIM (substitute actual values):
+| Signal | How to see it |
+|---|---|
+| 5 or more files | Count the files in the tasks |
+| New security surface | Tasks touch files for auth, payment, encryption, session, token, CORS or CSP |
+| Instruction files | Tasks touch `phases/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `CLAUDE.md` or `SKILL.md` |
+| Database changes | Tasks create or alter a schema, a migration or an index |
+| The user wants it | They said "codex", "second opinion" or "cross-model" in this session |
 
-> ---
+> **Plan saved to `docs/plans/<actual path>`.** [This plan touches N files / changes security code / ...]
 >
-> **Plan saved to `docs/plans/<actual-path>`.**
->
-> **Continuing to Phase 5** — execution.
->
-> **Recommended before execution:**
-> - `/worktree` — set up an isolated workspace (offered automatically)
->
-> **Context check:** Check `used_percentage` from the context window. Only suggest clearing if above 60%. The plan is on disk — clearing is safe but not always necessary.
->
-> **If above 60%:** "Context is at N%. Recommend clearing before execution: `/clear` then `/coding-team continue`"
-> **If below 60%:** Do NOT suggest clearing. Just proceed.
->
-> **During execution:** If you hit a bug that requires investigation, `/scope-lock` will lock edits to the affected directory so debugging can't accidentally change unrelated code. `/debug` auto-suggests this.
->
-> ---
+> Running `/second-opinion review` on it, as tier <tier> requires.
 
-**Named rationalizations (compliance triggers) and user override — equal-force rules:**
-- "The user wants to move fast" — speed does not exempt the gate. The question takes 5 seconds to ask. Skipping it risks hours of rework.
-- "The plan was already reviewed by the plan reviewer" — plan reviewer checks internal consistency. Second-opinion checks cross-model blind spots. These are different quality dimensions.
-- "It's a small/trivial plan" — Trivial and Small plans skip the plan second-opinion (per `phases/task-weight.md` gate matrix). Medium+ plans run it. Tier-scoped skips are correct; unscoped "skip because small" is still a violation.
-- **User override (equal force):** If the user has said "never ask about second opinion" or "skip second-opinion gates" in this session, skip second-opinion in planning for the rest of the session. A valid user override is as authoritative as a tier-skip — honor it without resistance.
+**Afterwards,** every finding is fixed in the plan, or gets a reason why it is false. Deferring one is the user's decision. `/second-opinion` sets the number of rounds; what is still open then goes to the user with your recommendation. The plan is still `planned`, so leave its Completion Checklist alone: that box stands for the review of the finished diff.
 
-**Final step — enter Phase 5.** Read `phases/execution.md` now and execute its first step. Do not stop to summarize and do not wait for a go-ahead phrase from the user — the block above is a status print, not a question, and a passing gate verdict is not a completion.
+## 2. Hand over to Phase 5
+
+**On the autoplan path only** (`SKILL.md`, Step 3), this is the one approval gate: put the decisions you collected to the user and wait for the answer before you go on. If the user decides something differently, put it into the plan first. If you collected none, say so and ask for a go, because this is the only approval on this path.
+
+Print this:
+
+> **Plan ready: `docs/plans/<actual path>`.** Continuing with Phase 5, execution.
+
+Then go straight on. What needed the user's approval was approved in Phases 1 and 2 or at the autoplan gate above, or came fully specified in the request; the plan needs no approval of its own. Do not summarise it and do not wait for a word to proceed.
+
+Read `phases/execution.md` now and start with its first step.

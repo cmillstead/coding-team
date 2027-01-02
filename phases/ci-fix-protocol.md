@@ -1,84 +1,91 @@
 # CI Fix Protocol
 
-> Loaded by the orchestrator from `phases/completion.md` when CI fails after pushing. Return to completion.md after CI passes or after 3 failed attempts.
+> Loaded from `phases/completion.md`, when a branch has been pushed, and from `/release`. Go back to the step that sent you here when CI is green, or when the user has decided what happens to the pull request.
 
-After pushing, watch CI:
+## 1. Watch CI
 
 ```bash
 PR_NUM=$(gh pr view --json number -q .number)
 gh pr checks "$PR_NUM" --watch --fail-fast
 ```
 
-**When a background CI watcher completes:** Read its output FIRST. Do NOT assume the result based on prior context. "Already handled" is not a valid dismissal — read the actual output, classify the result, then act. A watcher you launched 5 minutes ago may be reporting a new failure, not the one you think.
+When a watcher in the background finishes, read its output before you decide anything. It can report a new failure and not the one you already know.
 
-If all checks pass: report PR URL and summary. Done.
+If all checks pass, report the URL of the pull request with a short summary. You are done here.
 
-If CI fails:
-
-### 1. Read the FULL failure log
+## 2. Read the full log
 
 ```bash
 gh pr checks "$PR_NUM"
 gh run view --log-failed
 ```
 
-Read the COMPLETE output. Do NOT skim or summarize.
+Read all of it. The line that explains the failure is often far from the last one.
 
-### 2. Classify the failure
+## 3. Classify the failure, then act
 
-| Type | Signal keywords | Action |
+| Type | Signals | Action |
 |------|----------------|--------|
-| Lint/format | "eslint", "prettier", "ruff", "clippy", "black" | Run linter locally, dispatch implementer to fix |
-| Type check | "tsc", "mypy", "pyright", "type error" | Run type checker locally, dispatch implementer to fix |
-| Test failure | "FAILED", "AssertionError", "FAIL:", test names | Run the specific failing test locally, dispatch implementer to debug |
-| Build failure | "build failed", "compilation error", "Module not found" | Fix build locally, dispatch implementer |
-| **Infra/billing** | "billing", "minutes exceeded", "rate limit", "quota", "no hosted runner", "usage limit", "402", "spending limit" | **STOP. Not a code problem. Report to user immediately with exact error.** |
-| **Permissions** | "permission denied", "403", "Resource not accessible", "token expired" | **STOP. Not a code problem. Report to user immediately.** |
-| Env/config | "not found" (for env vars), "version", "unsupported engine" | Check CI config vs local env, report difference to user |
-| Unknown | None of the above match | Paste the FULL log output to the user and ask for guidance. Do NOT guess. |
+| Lint or format | "eslint", "prettier", "ruff", "clippy", "black" | Run the linter locally, then step 4 |
+| Type check | "tsc", "mypy", "pyright", "type error" | Run the type checker locally, then step 4 |
+| Test failure | "FAILED", "AssertionError", "FAIL:", names of tests | Run that test locally, then step 4 |
+| Build failure | "build failed", "compilation error", "Module not found" | Run the build locally, then step 4 |
+| **Infrastructure or billing** | "billing", "minutes exceeded", "rate limit", "quota", "no hosted runner", "usage limit", "402", "spending limit" | Not a code problem. Tell the user now, with the exact error |
+| **Permissions** | "permission denied", "403", "Resource not accessible", "token expired" | Not a code problem. Tell the user now, with the exact error |
+| Environment or config | "not found" for an environment variable, "version", "unsupported engine" | Compare the CI config with the local environment and tell the user the difference |
+| Unknown | None of the above | Show the user the full log and ask. Do not guess |
 
-Read ~/.claude/reference/user-facing-translation.md before writing this report to the user.
+**A failure that is not about code is never "fixed" in code.** For infrastructure, billing, permissions and unknown failures, send no implementer, change nothing and do not run CI again. A code change cannot repair them, and it leaves a change nobody needed.
 
-**Non-code failures (infra/billing/permissions/unknown):** Present to user immediately:
+Read `~/.claude/reference/user-facing-translation.md` before you write to the user. Then:
 
-> CI failed with a non-code error. This is not fixable by changing code.
+> CI failed, and [changing code will not fix it | I cannot tell why].
 >
-> **Error type:** [infra/billing/permissions/unknown]
-> **Full error:** [paste verbatim]
+> **Type:** [infrastructure / billing / permissions / unknown]
+> **Full error:** [verbatim]
 >
-> Options:
-> 1. Keep PR open (you handle the infra issue, then re-run CI)
-> 2. Close PR and delete branch
-> 3. Close PR, keep branch (re-open after fixing)
+> 1. Keep the pull request open (you solve the problem, then CI runs again)
+> 2. Close the pull request and delete the branch
+> 3. Close the pull request and keep the branch (open it again later)
 
-Do NOT attempt code fixes for non-code failures. Do NOT retry. Do NOT dispatch an implementer via Agent tool.
+## 4. Send an implementer
 
-### 3. For code failures: dispatch implementer via Agent tool
+For a code failure, dispatch `Coding Team Implementer`. You do not fix it yourself. The brief carries what "CI Fix Context" in `agents/ct-implementer.md` needs:
 
-Pass to the implementer (see `## CI Fix Context` in `~/.claude/agents/ct-implementer.md`):
-- Failing CI step name
-- VERBATIM error output — paste the full log, not a summary
-- Files and lines mentioned in the error
-- What was already tried (if this is retry 2 or 3)
+- the name of the failing step
+- the error output, verbatim. A summary leaves out the detail that explains it.
+- the files and lines it mentions
+- what was already tried, on the second and third attempt
 
-NEVER summarize CI errors — paste them verbatim to the implementer.
-NEVER assume "it passed locally so the CI error is wrong."
-NEVER fix CI failures directly as the orchestrator — dispatch an implementer via Agent tool.
+That it passes locally does not make the CI error wrong. The difference between the two is then what you are looking for.
 
-### 4. After fix: re-push and re-watch
+## 5. Push and watch again
 
 ```bash
 git push
 gh pr checks "$PR_NUM" --watch --fail-fast
 ```
 
-### 5. Max 3 code-fix attempts
+If it fails again, start again at step 2. A new failure caused by the fix counts as the next attempt.
 
-If CI still fails after 3 fix attempts, present:
+## 6. At most 3 attempts
 
-> CI still failing after 3 fix attempts. Options:
-> 1. Close PR and delete branch (`gh pr close --delete-branch`)
-> 2. Keep PR open (you handle it manually)
+After 3 fix attempts that did not turn CI green, ask the user:
+
+> CI still fails after 3 attempts to fix it.
+>
+> 1. Close the pull request and delete the branch
+> 2. Keep the pull request open (you take it from here)
 > 3. Let me try a different approach
 
-Do NOT leave a failing-CI PR open without explicit user choice. If the user does not respond (session ending, context above 80%), close the PR and delete the branch: `gh pr close --delete-branch`. An orphan PR with failing CI generates email noise indefinitely.
+## If the session ends while CI is red
+
+A pull request with failing CI stays open only if the user chose that. If the session ends, CI is red and the user has not chosen to leave it open, close the pull request and delete its branch. This holds whatever the cause, and also when no question was asked yet, such as after a configuration failure or during fix attempt 1 or 2. A forgotten one keeps sending failure mails for as long as it is open.
+
+1. Push what is committed on the branch of the pull request: `git push origin <branch>`. Name the branch (`gh pr view "$PR_NUM" --json headRefName -q .headRefName`), because a plain `git push` pushes the one you are on. The next command deletes the local branch too, and a fix that was never pushed would go with it. If the branch does not exist locally, there is nothing to push.
+2. `gh pr close "$PR_NUM" --delete-branch`. The pushed commits stay with the closed pull request on GitHub, which can restore the branch.
+3. Tell the user what you closed.
+
+If the push is not possible, for example because the guard has not seen the tests pass, close the pull request without `--delete-branch`, keep the local branch, and tell the user that it has commits that are not on GitHub.
+
+The same order holds when the user chooses to close a red pull request and delete its branch.

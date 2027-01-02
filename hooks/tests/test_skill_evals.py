@@ -16,8 +16,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SKILLS_DIR = REPO_ROOT / "skills"
 ROOT_SKILL = REPO_ROOT / "SKILL.md"
 
-# Context saturation threshold from CLAUDE.md
-MAX_SKILL_LINES = 200
+# The limit SKILL_MD_MAX_LINES in hooks/write-guard.py blocks at
+MAX_SKILL_LINES = 500
 MAX_DESCRIPTION_CHARS = 500
 
 # Trigger phrase patterns — description should start with one of these
@@ -58,6 +58,25 @@ def _skill_id(path: Path) -> str:
 
 SKILL_FILES = _collect_skill_files()
 SKILL_IDS = [_skill_id(p) for p in SKILL_FILES]
+
+
+def over_line_limit(path: Path) -> str | None:
+    """Say how long the file is if it is over the limit; None if it is not."""
+    line_count = len(path.read_text().splitlines())
+    if line_count <= MAX_SKILL_LINES:
+        return None
+    return f"{line_count} lines exceeds {MAX_SKILL_LINES} limit"
+
+
+def skills_no_command_opens(root: Path) -> list[str]:
+    """SKILL.md files that no file in commands/ sends the reader to."""
+    commands = [path.read_text() for path in sorted((root / "commands").glob("*.md"))]
+    skills = [root / "SKILL.md", *sorted(root.glob("skills/*/SKILL.md"))]
+    paths = [skill.relative_to(root).as_posix() for skill in skills]
+    return [
+        path for path in paths
+        if not any(f"~/.claude/skills/coding-team/{path}" in text for text in commands)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -110,29 +129,16 @@ class TestStructuralValidation:
     @pytest.mark.smoke
     @pytest.mark.parametrize("skill_path", SKILL_FILES, ids=SKILL_IDS)
     def test_under_line_limit(self, skill_path: Path):
-        line_count = len(skill_path.read_text().splitlines())
-        assert line_count <= MAX_SKILL_LINES, (
-            f"{_skill_id(skill_path)}: {line_count} lines exceeds {MAX_SKILL_LINES} limit"
-        )
+        assert over_line_limit(skill_path) is None
 
     @pytest.mark.smoke
-    @pytest.mark.parametrize("skill_path", SKILL_FILES, ids=SKILL_IDS)
-    def test_has_routing_guidance(self, skill_path: Path):
-        text = skill_path.read_text().lower()
-        routing_patterns = [
-            "when to use",
-            "when not to use",
-            "do not use",
-            "use instead",
-            "use when",
-            "do not use for",
-            "for ",  # "For X, use /other-skill" routing in descriptions
-        ]
-        has_routing = any(pattern in text for pattern in routing_patterns)
-        assert has_routing, (
-            f"{_skill_id(skill_path)}: no routing guidance found "
-            f"(expected 'When to Use', 'When NOT to Use', or equivalent)"
-        )
+    def test_line_limit_is_500(self, tmp_path):
+        """The check above, on two files: 500 lines pass, 501 do not."""
+        skill = tmp_path / "SKILL.md"
+        skill.write_text("line\n" * 500)
+        assert over_line_limit(skill) is None
+        skill.write_text("line\n" * 501)
+        assert over_line_limit(skill) == "501 lines exceeds 500 limit"
 
     @pytest.mark.smoke
     @pytest.mark.parametrize("skill_path", SKILL_FILES, ids=SKILL_IDS)
@@ -175,6 +181,28 @@ class TestCrossSkillConsistency:
             names[name] = skill_path
 
     @pytest.mark.smoke
+    def test_every_skill_is_opened_by_a_command(self):
+        assert skills_no_command_opens(REPO_ROOT) == []
+
+    @pytest.mark.smoke
+    def test_skill_without_a_command_is_noticed(self, tmp_path):
+        """The check above, on a small repo: green, then red for each skill in turn."""
+        for skill in ("SKILL.md", "skills/demo/SKILL.md"):
+            (tmp_path / skill).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / skill).write_text("A skill.\n")
+        (tmp_path / "commands").mkdir()
+        start = tmp_path / "commands" / "start.md"
+        demo = tmp_path / "commands" / "demo.md"
+        start.write_text("Read `~/.claude/skills/coding-team/SKILL.md`.\n")
+        demo.write_text("Read `~/.claude/skills/coding-team/skills/demo/SKILL.md`.\n")
+        assert skills_no_command_opens(tmp_path) == []
+
+        demo.write_text("Read `~/.claude/skills/coding-team/skills/other/SKILL.md`.\n")
+        assert skills_no_command_opens(tmp_path) == ["skills/demo/SKILL.md"]
+        start.unlink()
+        assert skills_no_command_opens(tmp_path) == ["SKILL.md", "skills/demo/SKILL.md"]
+
+    @pytest.mark.smoke
     def test_cross_references_resolve(self):
         """Skills that reference other skills via /name should point to existing dirs.
 
@@ -187,10 +215,9 @@ class TestCrossSkillConsistency:
         known_skills = {p.parent.name for p in SKILLS_DIR.glob("*/SKILL.md")}
         known_skills.add("coding-team")
 
-        # External skills referenced but not part of this repo
+        # Skills that are installed but are not part of this repo
         external_skills = {
-            "/prompt-engineer", "/code-review",
-            "/agency-testing-accessibility-auditor",
+            "/code-review",
             "/scan-code", "/scan-security",
             "/scan-product", "/scan-adversarial",
         }

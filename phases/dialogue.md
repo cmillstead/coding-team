@@ -1,47 +1,36 @@
-# Phase 1: Dialogue (Main Claude)
+# Phase 1: Dialogue
 
-**Tier gate (see `phases/task-weight.md` gate matrix):**
-- **Trivial/Small fully-specified request: SKIP Phase 1 entirely** — per the ladder, not per mood. Do NOT run the question→approach→approval cycle; do NOT create the Team Leader; proceed directly to Phase 4 (planning). The approach is already specified.
-- **Medium/Large request: RUN the full Phase 1 cycle below.**
+You find out what the user wants and agree with them on an approach. The user approves the approach at the end of this phase, and the design at the end of Phase 2. No other step on the way to execution asks for approval.
 
-1. Read project context — files, docs, recent commits, CLAUDE.md. **Tier scope: Medium/Large only.** Trivial/Small SKIP the context re-read and go directly to planning.
-2. Ask clarifying questions **one at a time** — multiple choice preferred, open-ended when needed
-3. If upcoming questions involve visual content (mockups, layouts, diagrams), offer the visual companion as its own standalone message before continuing questions
-4. Propose approaches with trade-offs and your recommendation. **Approach count is tier-scoped:**
-   - **Trivial/Small:** propose 1 approach when only one is sensible — do NOT manufacture alternatives.
-   - **Medium/Large:** propose 2-3 approaches. Structure:
-     - At least one **minimal viable** approach (fewest files, smallest diff)
-     - At least one **ideal architecture** approach (best long-term trajectory)
-     - For complex features, add a **dream state** sketch: current state → this plan → 12-month ideal
-5. Get user approval on direction
+| Tier (`phases/task-weight.md`) | What to do |
+|---|---|
+| Medium, Large | Run the steps below, then Phase 2 |
+| Trivial, Small, with the approach fully specified | Skip this phase and Phase 2. Go on with Phase 4, `phases/planning.md`. The request already settles what you would ask |
+| Trivial, Small, with something left open | Ask only what is missing, propose an approach and get it approved. Then go on with Phase 4, `phases/planning.md` |
 
-**Do NOT create the Team Leader until the user has approved an approach.** Exception: Trivial/Small tasks with a fully-specified approach SKIP approval and go directly to Phase 4 — the approach is already specified.
+## Steps
 
-**Scope check:** If the request describes multiple independent subsystems, flag this immediately. Help decompose into sub-projects before detailed design. Each sub-project gets its own design -> plan -> execution cycle.
+1. **Read the project context:** CLAUDE.md, the relevant files and docs, and recent commits. At Trivial and Small, read only what your question needs.
+2. **Check the scope.** If the request describes several independent subsystems, say so now and help to divide it. Each part then gets its own design, plan and execution.
+3. **Ask what is unclear, one question at a time.** Offer numbered choices where you can, and an open question where you cannot.
+4. **If the next questions are about something visual,** such as a layout or a diagram, first offer to show a sketch. Make the offer a message of its own.
+5. **Propose approaches,** with their trade-offs and your recommendation.
+   - At Medium and Large, propose 2 or 3. One is the smallest that works: fewest files, smallest diff. One is the best architecture in the long run. For a complex feature, also sketch where this leads: today, after this plan, and ideally in 12 months.
+   - At Trivial and Small, one is enough if only one makes sense. Do not invent alternatives.
+6. **Get the user's approval of one approach.** The Team Leader of Phase 2 starts only after that, because the design team builds on the approach.
 
----
+If the user rejects every approach or says "never mind", stay out of Phase 2. Ask whether they want to look in another direction or end the task.
 
-## Next Steps
+## When the user has approved an approach
 
-After the user approves an approach, print this block VERBATIM (do not paraphrase, reorder, or omit lines). Substitute actual feature name where applicable:
+Print this, with the lines in brackets only where they fit:
 
-> ---
+> **Approach approved.** Continuing with Phase 2: a design team works it out, and you review the design.
 >
-> **Approach approved.**
+> [Changes prompts or skills: the team includes a Prompt/Skill Specialist. You can also ask for `/prompt-craft audit` on the existing ones.]
 >
-> **Continuing to Phase 2.**
->
-> [Only if context `used_percentage` is above 60%:]
-> **Context at N%.** Clear first: `/clear` then `/coding-team continue`
->
-> **After Phase 2:** You'll review a design doc, then optionally run `/second-opinion consult` for an independent architecture perspective before proceeding to planning.
->
-> **If this task involves prompt or skill changes:** The Prompt/Skill Specialist will be included in the design team. You can also run `/prompt-craft audit` on any existing skills before proceeding.
->
-> **If this task involves review feedback:** Use `/review-feedback` to evaluate the feedback technically before designing a solution.
->
-> ---
+> [Comes from review feedback: `/review-feedback` checks the feedback against the code first.]
 
-**If the user rejects all approaches** or says 'never mind': acknowledge, do NOT proceed to Phase 2. Ask if they want to explore a different direction or end the task.
+Then go straight on. The approval you just got covers Phase 2, so do not repeat what was approved and do not wait for a word to proceed.
 
-**Final step — enter Phase 2.** The required approval was already given above — that is what triggered this block; it is not a second gate. Read `phases/design-team.md` now and execute its first step. Do not re-summarize what was just approved and do not wait for a go-ahead phrase. **If the tier gate at the top of this file routed this task past the next phase, that routing wins** — enter the phase it named instead. **This step applies only on the approval branch.** If the user rejected all approaches, follow the rejection branch above instead and do not enter any phase.
+Read `phases/design-team.md` now and start with its first step. If the tier table at the top sends this task to Phase 4, go there instead, and name Phase 4 in the message above.
