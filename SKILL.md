@@ -17,7 +17,7 @@ At the start of a session, read `memory/consolidated-feedback.md` with the Read 
 
 **Step 0: Set the tier.** Classify the task as Trivial, Small, Medium or Large with `phases/task-weight.md`, and carry the tier through all phases. Risk overrides size: instruction files, auth, migrations, APIs and dependencies are Medium at least, however small the change.
 
-**Step 1: Is this a continuation?** It is one when the user wants to go on with work that has begun ("continue", "pick up where I left off", a task or phase of running work) and it is unclear where that stands. Then read `phases/session-resume.md` and follow it. Its step 5 says where to go on; it sends you back to Step 3 only when there is no plan or spec.
+**Step 1: Is this a continuation?** It is one when the user wants to go on with work that has begun ("continue", "pick up where I left off", a task or phase of running work), also when a handoff or a summary says where it stands, because that is not proof. Then read `phases/session-resume.md` and follow it. Its step 5 says where to go on; it sends you back to Step 3 only when there is no plan or spec.
 
 A request that fits a more specific row in Step 3 goes by that row, also when work on the feature has begun: PR feedback, a bug or failing tests, several failures, CC behaving wrongly, a finished spec that needs a plan, or a named plan that is ready to build.
 

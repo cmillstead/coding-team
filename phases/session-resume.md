@@ -1,6 +1,6 @@
 # Resuming a Session
 
-> Loaded from `SKILL.md`, Step 1, when the user wants to go on with work that has begun and it is unclear where it stands. A request that fits a more specific row of the routing table there, such as PR feedback or a bug, goes by that row instead. Step 5 says where to go on, in place of the routing table there. If there is no plan or spec for it, go back to `SKILL.md`, Step 3.
+> Loaded from `SKILL.md`, Step 1, when the user wants to go on with work that has begun, also when a handoff or a summary says where it stands. A request that fits a more specific row of the routing table there, such as PR feedback or a bug, goes by that row instead. Step 5 says where to go on, in place of the routing table there. If there is no plan or spec for it, go back to `SKILL.md`, Step 3.
 
 You remember nothing of the earlier session. What it did is in the repo, so look there. A summary or a handoff tells you where to look; it is not proof. Do not guess file names.
 
@@ -27,7 +27,7 @@ If there are any, ask:
 > 2. Fix them first
 > 3. Leave them as they are
 
-- **1:** for each of them, follow the order in the last section of `phases/ci-fix-protocol.md`: first `git push origin <branch>` with the branch in the brackets, which is usually not the one you are on, then close. Closing deletes the local branch too, and commits that were never pushed would go with it. If the branch does not exist locally, there is nothing to push
+- **1:** for each of them, follow the order in the last section of `phases/ci-fix-protocol.md`, with the number from the list as the `$PR_NUM` in its commands: first `git push origin <branch>` with the branch in the brackets, which is usually not the one you are on, then close. Closing deletes the local branch too, and commits that were never pushed would go with it. If the branch does not exist locally, there is nothing to push
 - **2:** look into the CI failures with `phases/ci-fix-protocol.md` before the original task
 - **3:** go on with what the user asked for
 
@@ -70,7 +70,8 @@ A commit shows that something was built. It does not show that it was reviewed. 
 
 | Check | Proof |
 |---|---|
-| Review of the plan, and Codex on the plan | The plan is `in-progress`. It is set to that only after both |
+| Review of the plan | The review table in the plan, with the row "Plan Doc Review", or the plan is `in-progress` |
+| Codex on the plan | The plan is `in-progress`. It is set to that only after both reviews. The review table does not prove this one |
 | Review of a task, with its fix and fix look | The **next** task has commits, because a task starts only when the one before it is closed. So the last task with commits has no proof of its own |
 | Full suite and linter on the finished branch | None. Run them |
 | QA review, and Codex on the finished diff | `- [x] Second-opinion review` in the plan, without a `skip:`. Codex runs after QA, so the tick proves both. If code was committed after the plan file last changed, the tick does not cover it, and both run again. "Is the tick newer than the code" below says how to compare |
@@ -98,7 +99,7 @@ Take the first row that fits.
 | The branch is merged | Tell the user. If the plan is still `in-progress`, finish steps 6 and 7 in `phases/completion.md` |
 | A pull request is open, and the tick in the plan proves QA and Codex | Tell the user, and go on with "CI Fix Protocol" in `phases/completion.md` and the steps after it |
 | A spec (`*-design.md`) and no plan | Step 2 in `phases/spec-review.md`, the review of the spec |
-| The plan is `planned`, and no task has commits | "Review the plan" in `phases/planning.md`, then on from there |
+| The plan is `planned`, and no task has commits | With the review table in the plan: the first step in `phases/planning-next-steps.md`. Without it: "Review the plan" in `phases/planning.md`, then on from there |
 | The plan is `in-progress`, and no task has commits | The first step in `phases/execution.md`. The plan is already armed, so do not arm it again |
 | Some tasks have commits | "Review, triage, fix" in `phases/execution.md` for the last of them, then the next task |
 | All tasks have commits, and nothing proves QA and Codex | "Review, triage, fix" in `phases/execution.md` for the last task, then "After the last task" from its first step |
