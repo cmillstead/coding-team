@@ -9,7 +9,7 @@ PR #82 had a benign one-commit pointer lag: root was pushed before the submodule
 ## The Recipe
 
 1. **Merge the submodule PR first,** once the user has said to merge. Follow "To merge" in `skills/release/SKILL.md` from inside the submodule, on the branch of that PR, and then come back here. The root's own gate does not cover the submodule's code.
-   GATE: do not stage, amend, or push the root repo until the submodule PR shows MERGED:
+   GATE: do not stage, amend, or push the root repo until the submodule PR shows MERGED. Run this inside the submodule too, because in the root it looks up that number in the root repo:
    ```bash
    gh pr view <sub-PR-number> --json state -q .state   # must return "MERGED"
    ```
@@ -48,7 +48,7 @@ Run steps 3–5 from the ROOT repo working directory (not from within skills/cod
    ```bash
    git submodule status
    ```
-   Confirm the recorded tip (the SHA shown) equals the merged submodule tip (`gh pr view <sub-PR-number> --json mergeCommit -q .mergeCommit.oid`). A leading `+` in the output means the working-tree submodule has diverged from the recorded pointer — recheck steps 2–5.
+   Confirm the recorded tip (the SHA shown) equals the merged submodule tip (`gh pr view <sub-PR-number> --json mergeCommit -q .mergeCommit.oid`, run inside the submodule as in step 1). A leading `+` in the output means the working-tree submodule has diverged from the recorded pointer — recheck steps 2–5.
 
 ## When This Applies
 
