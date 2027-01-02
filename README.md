@@ -162,11 +162,26 @@ This deploys hooks to `~/.claude/hooks/`, agents to `~/.claude/agents/`, rules t
 
 ### Hook execution path
 
-`~/.claude/settings.json` does not register the individual hook scripts directly. It registers **4 dispatchers**, each consolidating the per-event hook set into a single matcher="" entry that routes internally by tool name (or, for SessionStart, by subprocess):
+**Deploy does not register the hooks, and it gives no warning if they are missing. Until you add them, no guard runs.** After the deploy, merge this into `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{ "matcher": "", "hooks": [{ "type": "command", "command": "python3 ~/.claude/hooks/pretooluse-dispatcher.py" }] }],
+    "PostToolUse": [{ "matcher": "", "hooks": [{ "type": "command", "command": "python3 ~/.claude/hooks/posttooluse-dispatcher.py" }] }],
+    "UserPromptSubmit": [{ "matcher": "", "hooks": [{ "type": "command", "command": "python3 ~/.claude/hooks/prompt-dispatcher.py" }] }],
+    "SessionStart": [{ "matcher": "", "hooks": [{ "type": "command", "command": "python3 ~/.claude/hooks/session-start-dispatcher.py" }] }]
+  }
+}
+```
+
+**Known limit:** `hooks/prompt-dispatcher.py` lists its hooks by absolute path, for one machine. Change `HOOK_PATHS` there to your own home directory. Otherwise CI failures found by ci-watch are not shown, and the `/paul:apply` prompt gate is off. Some hooks that the prompt and session-start dispatchers call are not part of this repo.
+
+`settings.json` names only these **4 dispatchers**, not the individual hook scripts. Each consolidates the per-event hook set into a single matcher="" entry that routes internally by tool name (or, for SessionStart, by subprocess):
 
 | Dispatcher | Event | Routes to |
 |---|---|---|
-| `pretooluse-dispatcher.py` | PreToolUse | Agent: `paul-apply-agent-guard.py` (blocking — PAUL plan-review gate, runs first), `codesight-hooks.py` (prompt injection). Edit\|Write: `clean-tree-gate.py` (blocking — plan completion clean-tree guard, runs before write-guard), `write-guard.py` (blocking — instruction files the active plan does not list, deployed migrations, mocks in tests, a `SKILL.md` over 500 lines, PAUL phase order), `engram-pretool-inject.py` (runs last). Read: `engram-pretool-inject.py` (non-blocking — injects graph knowledge for the touched file). Bash: `git-safety-guard.py` (blocking — no commit, merge, rebase or plain pull on main; no push to main from any branch; no broad or secret-file staging; a commit or push needs the latest test run and the latest lint run to have passed), then the external `rtk hook claude`, if `rtk` is installed |
+| `pretooluse-dispatcher.py` | PreToolUse | Agent: `paul-apply-agent-guard.py` (blocking — PAUL plan-review gate, runs first), `codesight-hooks.py` (prompt injection). Edit\|Write: `clean-tree-gate.py` (blocking — plan completion clean-tree guard, runs before write-guard), `write-guard.py` (blocking — instruction files the active plan does not list, deployed migrations, mocks in tests, a `SKILL.md` over 500 lines, PAUL phase order), `engram-pretool-inject.py` (runs last). Read: `engram-pretool-inject.py` (non-blocking — injects graph knowledge for the touched file). Bash: `git-safety-guard.py` (blocking — no commit, merge, rebase or plain pull on main; no push to main from any branch; no broad or secret-file staging; a commit or push needs the latest test run and the latest lint run to have passed, except a commit of documentation or submodule pointers only), then the external `rtk hook claude`, if `rtk` is installed |
 | `posttooluse-dispatcher.py` | PostToolUse | Bash: `lint-warning-enforcer.py`, `git-safety-guard.py` (records passing test/lint runs for the commit gate; prints nothing), `ci-watch-arm.py` (arms the post-push CI watcher). Edit\|Write: `codesight-hooks.py` (reindex). Skill: `coding-team-lifecycle.py`. `mcp__codesight__query`: `codesight-hooks.py` (usage logging) |
 | `prompt-dispatcher.py` | UserPromptSubmit | `paul-apply-review-guard.py` (PAUL plan-review gate, `/paul:apply` prompts, runs first), then the prompt-time hook set (including `ci-watch-inject.py`, which surfaces post-push CI-failure markers), run in-process via `runpy` (not subprocessed) |
 | `session-start-dispatcher.py` | SessionStart | `hook-health-check.py` (runs each hook with empty input and reports crashes, syntax errors, timeouts and dangling symlinks; also checks MCP binaries, skill symlinks, the length of instruction files and the size of what every session loads), `engram-session-start.py` (non-blocking — engram briefing: active projects + open handoffs + recent decisions; clears the pre-tool dedup), `ci-orphan-detector.sh`, and other session-start checks, each run as its own subprocess in its own interpreter |
@@ -210,11 +225,19 @@ Disable entirely with `CT_CI_WATCH_DISABLE=1`.
 
 ### Full pipeline only
 
-If you only want the `/coding-team` orchestrated pipeline, you're done after deploy. For the `/build` alias, link its command file:
+The pipeline also uses some of the standalone skills: `/second-opinion` for the Codex gates, and the ones its routing table names. So link at least these:
+
+```bash
+for skill in second-opinion debug review-feedback parallel-fix prompt-craft release; do
+  ln -sfn ~/.claude/skills/coding-team/skills/$skill ~/.claude/skills/$skill
+done
+```
+
+For the `/build` alias, link its command file:
 
 ```bash
 mkdir -p ~/.claude/commands
-ln -s ~/.claude/skills/coding-team/commands/build.md ~/.claude/commands/build.md
+ln -sfn ~/.claude/skills/coding-team/commands/build.md ~/.claude/commands/build.md
 ```
 
 ### Standalone skills (recommended)
@@ -224,7 +247,7 @@ Expose individual protocols as standalone slash commands:
 ```bash
 # All standalone skills
 for skill in debug verify review-feedback worktree parallel-fix tdd prompt-craft harness-engineer second-opinion scope-lock scope-unlock release retrospective doc-sync doc-write dep-audit migration-guide onboard a11y api-qa incident; do
-  ln -s ~/.claude/skills/coding-team/skills/$skill ~/.claude/skills/$skill
+  ln -sfn ~/.claude/skills/coding-team/skills/$skill ~/.claude/skills/$skill
 done
 ```
 
@@ -232,8 +255,8 @@ Or pick just the ones you want:
 
 ```bash
 # Just debugging and verification
-ln -s ~/.claude/skills/coding-team/skills/debug ~/.claude/skills/debug
-ln -s ~/.claude/skills/coding-team/skills/verify ~/.claude/skills/verify
+ln -sfn ~/.claude/skills/coding-team/skills/debug ~/.claude/skills/debug
+ln -sfn ~/.claude/skills/coding-team/skills/verify ~/.claude/skills/verify
 ```
 
 ## External prerequisites
@@ -242,7 +265,7 @@ coding-team references some files and tools it does not itself provide. These mu
 
 - **`~/.claude/rules-on-demand/`** — houses rules that are broader than this repo's always-loaded rule (`rules/hook-bypass.md`). Expected members include precomputation guidance for orchestrators, chunk-taxonomy-work patterns for large analysis tasks, skill & CC instruction file rules, vault-path-resolution rules, multi-pass-audit patterns, migration-file rules and hook naming rules.
 - **`engram` CLI** — structured knowledge search and cross-session memory. Used by the design team's context retrieval, `/debug`, `ct-harness-engineer` and two hooks. Without it their results are left out.
-- **Codex CLI** — used by `/second-opinion` and the Codex gates (`npm install -g @openai/codex`). Without it those gates are skipped and you are told so.
+- **Codex CLI** — used by `/second-opinion` and the Codex gates (`npm install -g @openai/codex`). Without it those gates are skipped and you are told so (the early look in Phase 3 is skipped without a word).
 - **codesight-mcp** — code search and call graphs for the agents. Without it they fall back to Grep and Read.
 - **`gh` CLI** — pull requests and CI.
 
@@ -391,7 +414,7 @@ The skill writes these in the project it works on:
 - `docs/team-memory.md` — facts and known landmines of the project (Phase 6, above Trivial). Full sections rotate to `docs/team-memory-archive.md`
 - `memory/decisions/YYYY-MM-DD-<slug>.md` — decisions you asked to record (Phase 6, `/retrospective`)
 
-Outside the project, Phase 6 adds a record of the run to `~/.claude/harness-metrics.jsonl`. Above Trivial it also saves patterns that hold across projects to `memory/patterns.md` in this repo, and a description of the session to an Obsidian vault (`phases/memory-nudge.md`).
+Outside the project, Phase 6 adds a record of the run to `~/.claude/harness-metrics.jsonl`. Above Trivial it also saves patterns that hold across projects to `memory/patterns.md` in this repo, and a description of the session to an Obsidian vault (`phases/memory-nudge.md`). At Medium and Large, and at Small when a pattern came back, it writes a wiki article to the same vault and adds it to the topic index (`phases/wiki-generation.md`).
 
 ## Troubleshooting: Claude won't use coding-team
 
