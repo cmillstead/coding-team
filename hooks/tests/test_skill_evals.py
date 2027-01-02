@@ -220,9 +220,6 @@ class TestCrossSkillConsistency:
             "/code-review",
             "/scan-code", "/scan-security",
             "/scan-product", "/scan-adversarial",
-            # Not installed. skills/a11y/SKILL.md still points at it; TRK-272
-            # Task 9 removes that pointer, and this line goes with it.
-            "/agency-testing-accessibility-auditor",
         }
 
         broken_refs: list[str] = []

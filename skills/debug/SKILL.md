@@ -1,141 +1,87 @@
 ---
 name: debug
-description: "Use when investigating a bug, test failure, or unexpected behavior. Four-phase root cause investigation: investigate, analyze, hypothesize, implement. Dispatches parallel hypothesis teams for complex bugs. Use instead of guessing at fixes."
+description: "Use when investigating a bug, test failure, or unexpected behavior. Four-phase root cause investigation: investigate, analyze, hypothesize, implement. Checks competing explanations of a complex bug in parallel. Use instead of guessing at fixes."
 ---
 
 # /debug — Root Cause Investigation
 
-When invoked standalone (not from /coding-team), read project context first:
-- CLAUDE.md, recent commits (`git log --oneline -10`), failing test output
-- If the user provided an error message, start at Phase 1 with that as input
-- If the user said "debug" without specifics, ask what's broken
+You find out why something is broken before you change it. A fix made without the cause hides the symptom, and the bug comes back somewhere else. So no fix is proposed until Phase 1 is done.
 
-When invoked from /coding-team Phase 5, the lead provides full context. Skip the above.
+**What you start from:**
 
----
-
-## The Iron Law
-
-```
-NO FIXES WITHOUT ROOT CAUSE INVESTIGATION FIRST
-```
-
-If you haven't completed Phase 1, you cannot propose fixes.
+- **From /coding-team:** the lead gives you the context. Go to Phase 1.
+- **On its own:** read CLAUDE.md, the recent commits (`git log --oneline -10`) and the output of the failing test. If the user gave an error message, take it into Phase 1. If they said "debug" and nothing more, ask what is broken.
 
 ## Phase 1: Root Cause Investigation
 
-1. **Read error messages carefully** — don't skip past errors. Read stack traces completely. Note line numbers, file paths, error codes.
+1. **Read the error messages in full,** stack traces included. Note line numbers, file paths and error codes.
+2. **Reproduce it.** Find the exact steps that trigger it every time. If it cannot be reproduced, collect more data; do not guess.
+3. **Check what changed recently:** commits, dependencies, configuration. In a regression the cause is in the diff, and recent changes are the most likely cause of any new bug.
+   - `git log --oneline --since="3 days ago"` narrows the window, and `git show <sha>` shows one commit.
+   - Without a local checkout, use `gh api repos/{owner}/{repo}/commits` and `gh api repos/{owner}/{repo}/commits/{sha}`.
+4. **With several components, measure at each boundary.** Add diagnostic output where one hands over to the next, and run once to see where it breaks. Analyse after that.
+5. **Trace the data flow.** Where does the bad value come from, and what passed it on? Go up until you find the source, and fix it there.
 
-2. **Reproduce consistently** — can you trigger it reliably? What are the exact steps? If not reproducible, gather more data — don't guess.
+**Tools for this:**
 
-3. **Check recent changes** — what changed that could cause this? Git diff, recent commits, new dependencies, config changes. A regression means the root cause is in the diff.
+| Question | Tool |
+|---|---|
+| What does the failing function call? The bug may be further down | `mcp__codesight__query`, operation `get-callees` |
+| What are the main symbols of this module? | `mcp__codesight__query`, operation `get-key-symbols` |
+| Where does this error text, value or config key occur? | `mcp__codesight__query`, operation `search-text` |
+| Was there a bug like this before? | `engram search "<bug symptoms>" --json` |
 
-4. **Gather evidence in multi-component systems** — before proposing fixes, add diagnostic instrumentation at each component boundary. Run once to see WHERE it breaks, THEN analyze.
+Without codesight, trace with Grep and Read.
 
-5. **Trace data flow** — where does the bad value originate? What called this with the bad value? Keep tracing up until you find the source. Fix at source, not at symptom.
-
-**Recent change analysis:** Use `git log` (for a local checkout) or `gh api repos/{owner}/{repo}/commits` to see recent commits. For regressions, narrow the window with `git log --oneline --since="3 days ago"`. Use `git show <sha>` (or `gh api repos/{owner}/{repo}/commits/{sha}`) to inspect suspicious commits in detail. Recent changes are the most likely cause of new bugs.
-
-**Trace downstream:** Use `mcp__codesight__query` with operation `get-callees` on failing functions to understand what they call — the bug may be in a downstream dependency, not the function itself.
-
-**Prior bug search:** Use `engram search "<bug symptoms>" --json` to find similar past bugs with root causes and fix patterns.
-
-**Find entry points:** Use `mcp__codesight__query` with operation `get-key-symbols` to identify the most significant symbols in the affected module.
-
-**Full-text code search:** Use `mcp__codesight__query` with operation `search-text` for fast full-text search across indexed code — faster than grep for error strings, magic values, or config keys.
-
-If the codesight MCP server is not available, fall back to Grep/Read for call-site and symbol searches. Do NOT skip tracing — use whichever tools are available.
-
-**After forming a hypothesis, lock scope:** Identify the narrowest directory containing the affected files. Restrict edits to that directory for the rest of the debug session. This prevents accidentally "fixing" unrelated code while investigating.
+**Once you have a hypothesis, narrow the scope.** Find the smallest directory that holds the affected files and edit only there for the rest of the session, so that unrelated code is not "fixed" along the way.
 
 ## Phase 2: Pattern Analysis
 
-Check if this bug matches a known pattern (race condition, nil/null propagation, state corruption, integration failure, configuration drift, stale cache). See `skills/debug/reference.md` → "Phase 2: Pattern Analysis" for the full signature table, error-research guidance, and git-log/prior-fix checks.
+See whether the bug fits a known pattern: race condition, nil or null propagation, state corruption, integration failure, configuration drift, stale cache. "Phase 2: Pattern Analysis" in `skills/debug/reference.md` has the signs of each, and how to look for earlier fixes and for the error on the web.
 
 ## Phase 3: Hypothesis and Testing
 
-**Frontend/UI bugs:** When investigating bugs that affect the user interface (HTML, JSX, TSX, CSS, SCSS, templates, React components), use the Browse tool to screenshot the current state of the affected page BEFORE making changes. Include screenshots as evidence in your hypothesis. After applying a fix, screenshot again to show the before/after difference.
+**Bugs in the user interface** (HTML, JSX, TSX, CSS, SCSS, templates, React components): take a screenshot of the page before you change anything and another one after the fix, with the browser tool of this session. Put them in the evidence. If there is no browser tool, ask the user for the screenshots.
 
-**Simple bugs (single plausible cause):** Sequential approach.
-1. **Form single hypothesis** — "I think X is the root cause because Y." Be specific.
-2. **Test minimally** — smallest possible change, one variable at a time.
-3. **Verify** — did it work? Yes -> Phase 4. No -> form NEW hypothesis. Don't stack fixes.
-4. **When you don't know** — say so. Don't pretend. Ask for help or research more.
+### One plausible cause
 
-**Complex bugs (multiple plausible causes):** Parallel hypothesis investigation.
+1. **State one hypothesis:** "I think X is the root cause because Y."
+2. **Test it with the smallest possible change,** one variable at a time.
+3. **If it holds,** go on with Phase 4. If not, take the change back and form a new hypothesis. Fixes that are stacked on each other cannot be told apart.
+4. **If you do not know, say so,** and look further or ask.
 
-**Check AGENT_TEAMS_AVAILABLE before dispatching any parallel investigation.**
+### Several plausible causes
 
-**If AGENT_TEAMS_AVAILABLE = true and 3+ competing hypotheses (default):**
+Check them at the same time, one subagent for each. "Several Agents at Once" in `~/.claude/skills/coding-team/SKILL.md` has the rules for this.
 
-Use agent teams for parallel investigation.
+1. **Start them together:** one Agent call for each hypothesis, all in one message, `Agent({ subagent_type: "general-purpose", description: "Check: <hypothesis>", prompt })`. Keep each agent id. The prompt carries:
+   - the hypothesis, the code paths it concerns, and the error with its context
+   - "Collect evidence for and against this hypothesis. Report confirmed, refuted or inconclusive, with the evidence. You only investigate: change no files, and start neither other agents nor /coding-team."
+2. **Wait for all reports.** They arrive later, as separate messages.
+3. **Pass the findings on.** The agents cannot see each other, and what one found may refute what another believes. Send each one the findings of the others with SendMessage to its agent id, and ask whether its verdict still stands. Leave this out only if no finding touches another hypothesis.
+4. **Decide.** The hypothesis with the strongest evidence for it, and none against it, goes into Phase 4. If the answers point to a cause that nobody started with, take that one.
 
-1. Create team:
-   `TeamCreate({ team_name: "debug-<feature>-<timestamp>" })`
+### After 3 failed hypotheses
 
-2. Create tasks (one per hypothesis):
-   ```
-   TaskCreate({
-     subject: "Hypothesis N: <description>",
-     description: "Investigate whether <hypothesis>. Gather evidence for AND against. Message other teammates if you find evidence that affects their hypothesis. Report: confirmed, refuted, or inconclusive with evidence.",
-     activeForm: "Investigating..."
-   })
-   ```
+Stop and ask the user:
 
-3. Spawn investigators (one per hypothesis, all read-only Explore):
-   `Agent({ subagent_type: "Explore", name: "<hypothesis-slug>", team_name: "debug-<feature>-<timestamp>", run_in_background: true, prompt: "<hypothesis, relevant code paths, error context>" })`
-   - Spawn prompt includes: the hypothesis, relevant code paths, error context, and instruction to message peers when finding cross-cutting evidence
-   - Explicit instruction: "If you find evidence that refutes another teammate's hypothesis, message them immediately via SendMessage. If another teammate sends you evidence against your hypothesis, pivot your investigation."
-   - All teammates run in Explore (read-only) mode
-
-4. Monitor via lead:
-   - Watch for idle notifications (teammate finished investigating)
-   - Check inbox for cross-team findings via `SendMessage`
-   - Track per-hypothesis status with `TaskUpdate`
-   - When all teammates report or idle: collect results
-
-5. Synthesize:
-   - The hypothesis with the strongest confirming evidence (and no refuting evidence from peers) informs Phase 4
-   - If debate produced convergence on a root cause not in any original hypothesis, use that
-
-6. Shutdown and cleanup (lead only):
-   `TaskStop` each remaining task for the team.
-   Lead performs team cleanup once all teammates have reported or been stopped.
-
-**If AGENT_TEAMS_AVAILABLE = false, or 2 hypotheses only:**
-
-Fall back to Agent tool when agent teams are unavailable, only 2 hypotheses exist, or hypotheses are trivially independent.
-
-Dispatch a **debug team** — one agent per hypothesis, all investigating in parallel (read-only Explore agents). Each agent:
-- States the hypothesis clearly
-- Gathers evidence for/against
-- Reports: confirmed, refuted, or inconclusive with evidence
-
-The agent that confirms its hypothesis (or the strongest evidence) informs Phase 4.
-
-**3-strike rule:** If 3 hypotheses fail, STOP and escalate to user with options:
-- Continue with a new hypothesis (user provides direction)
-- Escalate for human review (needs system knowledge)
-- Add logging and wait (instrument the area, catch it next occurrence)
+> 1. Go on with a new hypothesis (you give the direction)
+> 2. Have someone look at it who knows the system
+> 3. Add logging and wait for the next occurrence
 
 ## Phase 4: Implementation
 
-1. **Create failing test case** — simplest possible reproduction, automated if possible.
-2. **Implement single fix** — address the root cause, ONE change at a time. No "while I'm here" improvements.
-3. **Blast radius check** — if the fix touches >5 files, flag it to the user before proceeding. A large blast radius for a bug fix is a smell.
-4. **Verify fix** — apply verification gate:
-   1. IDENTIFY: What command proves this?
-   2. RUN: Execute it fresh
-   3. READ: Full output, check exit code
-   4. VERIFY: Does output confirm the claim?
-   5. ONLY THEN: Make the claim
-5. **If fix doesn't work** — count attempts. If < 3, return to Phase 1 with new information. If >= 3, STOP.
+1. **Write a failing test first,** the simplest one that reproduces the bug, automated if possible.
+2. **Make one fix, for the root cause.** Leave other improvements out of it.
+3. **Check the blast radius.** If the fix touches more than 5 files, tell the user before you go on: that is a lot for a bug fix, and often a sign of a deeper problem.
+4. **Verify.** Run the command that proves the fix, read the full output and the exit code, and only then say that it works.
+5. **If it does not work,** count the attempts. After the first and the second, go back to Phase 1 with what you learned. After the third, stop.
+
+**After 3 failed fixes the architecture is in question.** The signs are that each fix uncovers new shared state or coupling, needs "massive refactoring", or causes new symptoms elsewhere. That is not one more wrong hypothesis, so take it to the user. "After 3+ Failed Fixes" in `skills/debug/reference.md` describes the pattern.
 
 ## Phase 5: Report
 
-Read ~/.claude/reference/user-facing-translation.md before writing this report to the user.
-
-Every debug session produces a structured report:
+Read `~/.claude/reference/user-facing-translation.md` before you write this to the user. Every session ends with this report:
 
 ```
 DEBUG REPORT
@@ -149,35 +95,17 @@ Related:         [prior bugs in same area, architectural notes]
 Status:          DONE | DONE_WITH_CONCERNS | BLOCKED
 ```
 
-**Save debug report to disk:**
-- Determine `$REPO_ROOT` via `git rev-parse --show-toplevel`. Create `$REPO_ROOT/docs/debug/` if needed.
-- Write the report to `$REPO_ROOT/docs/debug/YYYY-MM-DD-<symptom-slug>.md` (e.g., `2026-03-22-null-ref-in-auth-handler.md`).
-- **Architectural note trigger:** If the fix touches more than 5 files (blast radius > 5) OR the "Related" field mentions prior bugs in the same area, append an `## Architectural Note` section to the saved report. The note must describe the structural pattern that makes this area bug-prone and what architectural change would prevent recurrence.
-- **Eval feed-forward:** If the architectural note identifies a check that auditors should verify in future sessions, append it to `$REPO_ROOT/docs/project-evals.md` as a checklist item.
-  - If `$REPO_ROOT/docs/project-evals.md` does not exist, create it using the Write tool with this exact template:
+**Save it.**
 
-    ```markdown
-    # Project-Specific Eval Criteria
+1. Write it to `$REPO_ROOT/docs/debug/YYYY-MM-DD-<symptom-slug>.md`, for example `2026-03-22-null-ref-in-auth-handler.md`. `$REPO_ROOT` comes from `git rev-parse --show-toplevel`. Create the directory if it is missing.
+2. **Add an `## Architectural Note`** if the fix touched more than 5 files, or if "Related" names earlier bugs in the same area. It says which structure makes this area prone to bugs, and what change would prevent the next one.
+3. **Feed it forward.** If that note names something reviewers should check in future, add it to `$REPO_ROOT/docs/project-evals.md` as a checklist item. Read the file first, and add nothing that is already there. If the file does not exist, create it with the Write tool from exactly this template:
 
-    > Accumulated from retrospectives and debug sessions. The planning worker loads these as seed criteria for auditors.
-    > Each item is a check that agents missed in a prior session.
+   ```markdown
+   # Project-Specific Eval Criteria
 
-    - [ ] [criterion]
-    ```
+   > Accumulated from retrospectives and debug sessions. The planning worker loads these as seed criteria for auditors.
+   > Each item is a check that agents missed in a prior session.
 
-  - Before appending, read the existing file and check for duplicates. Do NOT add a criterion that is already present.
-
-## After 3+ Failed Fixes: Question Architecture
-
-If each fix reveals new shared state/coupling, requires "massive refactoring," or creates new symptoms elsewhere — **STOP and escalate to user.** This is not a failed hypothesis, it's a wrong architecture. See `skills/debug/reference.md` → "After 3+ Failed Fixes" for the full pattern description.
-
-## Red Flags — STOP and Follow Process
-
-- "Quick fix for now, investigate later"
-- "Just try changing X and see if it works"
-- "Add multiple changes, run tests"
-- "It's probably X, let me fix that"
-- Proposing solutions before tracing data flow
-- "One more fix attempt" when already tried 2+
-
-All of these mean: STOP. Return to Phase 1.
+   - [ ] [criterion]
+   ```

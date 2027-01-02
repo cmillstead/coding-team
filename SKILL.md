@@ -126,8 +126,6 @@ Dispatch plain subagents with the Agent tool, several calls in one message when 
 - **Two agents never edit the same files at the same time.** Their changes would conflict.
 - If SendMessage or a Task tool is not in your tool list, load it with ToolSearch (`select:SendMessage,TaskStop`). Not loaded does not mean not available.
 
-There is no separate team tool. Where a skill still describes one, work as described here.
-
 ---
 
 ## Rules for Every Phase

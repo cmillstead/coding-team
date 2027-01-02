@@ -1,23 +1,28 @@
 ---
 name: release
-description: "Push and create PR from within the coding-team pipeline — syncs branch, runs tests, reviews diff, pushes, creates PR, and optionally merges. Does NOT version bump or update CHANGELOG."
+description: "Use when a finished branch should ship, with or without the coding-team pipeline: 'ship it', 'create a PR', 'release this', 'merge', 'land it', 'merge and clean up'. Syncs with the base branch, runs tests and linter, checks the second-opinion gate, reviews the diff, pushes, creates the PR and watches CI. Merges only when you say so. Does NOT version bump or update CHANGELOG."
 ---
 
-# /release — Automated Release Workflow
+# /release — Ship a Finished Branch
 
-Ship the current branch with full verification. More thorough than the manual Phase 6 PR flow.
+You take a finished feature branch to a pull request with green CI, and merge it when the user says so. This is the way to ship any branch, whether the pipeline built it or not.
 
-## Entry Point
+## Where to start
 
-If the user says "merge", "land it", or "merge and clean up" and a PR already exists for this branch:
-1. Detect the PR: `gh pr view --json number,state -q '.number'`
-2. Skip to step 7 (CI verification) → step 8 (merge).
+| Situation | Start at |
+|---|---|
+| The user says "merge", "land it" or "merge and clean up", and `gh pr view --json number,state -q '.number'` finds a PR for this branch | Step 7, then step 8 |
+| Everything else | Step 1. If a plan is `in-progress`, step 0 first |
 
-If no PR exists, start from step 1.
+Before step 1, the branch has to be ready:
+
+- **It is a feature branch.** On main or master, create one first. Nothing is pushed to those directly.
+- **Everything is committed.** Otherwise part of the work stays behind.
+- **The tests pass.** If you know that one fails, fix that first.
 
 ## Workflow
 
-0. **Reap lingering Phase-5 agents (when entering from the pipeline):** If `/release` is entered right after Phase 5 (an active `status: in-progress` plan exists), first reap any Phase-5 subagents/teammates still alive — follow the **Agent Teardown** step in `phases/completion.md`: `TaskStop` the implementer / auditors / QA reviewer by their dispatch `agentId`s (agent-team teammates by ID + lead cleanup if applicable). `TaskStop` on an already-finished agent is a safe no-op. This mirrors completion.md so the `/release` exit path doesn't leak the agents the manual Phase-6 path reaps.
+0. **Stop agents that are still running** if you come straight from Phase 5, with a plan `in-progress`. "Agent Teardown" in `phases/completion.md` says how. When the release is done, go back to that file: it saves the records and closes the plan.
 
 1. **Detect base branch:**
    ```bash
@@ -29,19 +34,11 @@ If no PR exists, start from step 1.
    git fetch origin "$BASE"
    git merge "origin/$BASE" --no-edit
    ```
-   If merge conflicts: stop and report. Do NOT force-resolve.
+   If there are merge conflicts, stop and report them. Do not force a resolution: which side is right is often the user's decision.
 
-3. **Run full test suite:**
-   ```bash
-   # Detect and run the project's test command
-   ```
-   If tests fail: stop and report. Do NOT proceed with failing tests.
+3. **Run the full test suite** with the project's own test command. If tests fail, stop and report. A PR is never created with failing tests.
 
-4. **Run linter:**
-   ```bash
-   # Detect and run the project's lint command
-   ```
-   If lint errors: fix trivially fixable ones, re-run, confirm clean.
+4. **Run the linter** with the project's own lint command. Fix what is trivial to fix, run it again, and go on when it is clean.
 
 4b. **Second-opinion gate (active plan only):**
     Detect the active plan file (the unique plan in `docs/plans/` whose YAML frontmatter declares `status: in-progress`). The frontmatter must start at byte 0 (after an optional UTF-8 BOM), matching the hook's Python helper.
@@ -77,18 +74,25 @@ If no PR exists, start from step 1.
         fi
     fi
     ```
-    - If `AMBIGUOUS=1`: STOP and print "BLOCKED: multiple plans claim `status: in-progress` in docs/plans/. Resolve by marking stale plans `status: complete` before retrying /release." Do NOT proceed.
-    - If `ACTIVE_PLAN` is empty (no in-progress plan — standalone `/release`): skip this step, continue to step 5.
-    - If `ACTIVE_PLAN` is set, check the Completion Checklist for the Second-opinion review line:
+    - **`AMBIGUOUS=1`:** stop and print "BLOCKED: multiple plans claim `status: in-progress` in docs/plans/. Resolve by marking stale plans `status: complete` before retrying /release."
+    - **`ACTIVE_PLAN` is empty:** no plan is running, so this step does not apply. Go on with step 5.
+    - **`ACTIVE_PLAN` is set:** look at the line in its Completion Checklist:
       ```bash
       grep -E '^- \[[ x]\] Second-opinion review' "$ACTIVE_PLAN"
       ```
-      - If the matched line is `- [x]` OR contains `skip:` → gate satisfied, continue to step 5.
-      - If the matched line is `- [ ]` and does NOT contain `skip:`:
-        Print: "Second-opinion gate not completed. Active plan: $ACTIVE_PLAN. Running `/second-opinion review` now." Then RUN it — the gate is required, so running it is the resolution; asking permission to satisfy a required gate is a stall.
-        - On PASS: mark the checklist line `- [x]` and continue to step 5.
-        - On FAIL: STOP and report the findings. Do NOT push with an unresolved gate — that is a genuine blocker, not a decision point.
-      - If no `Second-opinion review` line is present in the plan (back-compat with older plans): gate satisfied, continue to step 5.
+
+      | The line | What to do |
+      |---|---|
+      | There is none, as in older plans | The gate is settled. Go on with step 5 |
+      | It is one of the entries that settle "The Codex gate" in step 1 of `phases/completion.md` | The gate is settled. Go on with step 5 |
+      | Anything else, also a `skip:` that no longer holds | Print: "Second-opinion gate not completed. Active plan: $ACTIVE_PLAN. Running `/second-opinion review` now." Then run it. The gate is required, so do not ask |
+
+      Check a skip against the facts, not against its wording. `skip: Trivial tier` counts only if the final tier is still Trivial ("Final tier" in `phases/execution.md`), and `skip: Codex not installed` only if Codex is still not installed.
+
+      After the review:
+      - **PASS:** the line is now `- [x]`. `/second-opinion` ticks it; do it yourself if it is still open. Go on with step 5.
+      - **FAIL:** stop and report the findings. Nothing is pushed while the gate is open.
+      - **Codex is missing or cannot run:** section 1 of `phases/post-execution-review.md` says what to do.
 
 5. **Review diff:**
    ```bash
@@ -102,32 +106,29 @@ If no PR exists, start from step 1.
    git push -u origin HEAD
    gh pr create --title "<title>" --body "<summary with test plan>"
    ```
+   The body always has a test plan. Force-push only if the user has agreed to it, because it can overwrite commits on the remote.
 
 7. **Wait for CI and verify:**
    ```bash
    PR_NUM=$(gh pr view --json number -q .number)
    gh pr checks "$PR_NUM" --watch --fail-fast
    ```
-   - **All checks pass:** Report PR URL and summary. Done.
-   - **Any check fails:** Follow the **CI Fix Protocol** in `phases/completion.md`.
-     Read that protocol, classify the failure, and act accordingly.
-     Key rules: read full logs, classify before acting, NEVER fix infra/billing issues with code changes, paste verbatim errors to implementers.
-     Do NOT invoke `/coding-team` from within `/release` (recursive invocation).
-   - **After pushing a CI fix:** re-run `gh pr checks "$PR_NUM" --watch --fail-fast` to verify the fix. Do NOT declare success until CI passes. If the fix introduced NEW failures, this counts toward the 3-attempt cap. After 3 total failed fix attempts, close the PR (`gh pr close "$PR_NUM" --delete-branch`) and report to user.
+   - **All checks pass,** or the repo has no CI: report the PR URL and a summary, and wait. The user decides when to merge.
+   - **A check fails:** follow `phases/ci-fix-protocol.md` from its step 2. It sorts out the failure, says which ones no code change can fix, sends the implementer, and watches CI again after each fix. After 3 failed attempts it asks the user what happens to the PR; do not close it on your own. Its last section has the order for closing one, so that no commit is lost.
+   - Send the implementer with the Agent tool. Do not start `/coding-team` from here: it ends in a release itself, and the two would call each other.
 
-8. **Merge:**
-   Merge only when: (a) CI passed in step 7, or (b) no CI checks configured, or (c) user explicitly says "merge" after seeing CI status.
+8. **Merge, when the user says so.** Green CI alone is not a reason to merge. Merge when the user has asked for it and one of these is true: CI passed in step 7, no CI checks are configured, or the user said "merge" after seeing that CI is red.
    ```bash
    PR_NUM=$(gh pr view --json number -q .number)
    FEATURE=$(git rev-parse --abbrev-ref HEAD)
    gh pr merge "$PR_NUM" --merge --delete-branch
    ```
-   `gh pr merge --delete-branch`, run from inside the repo, already switches you to `$BASE` and deletes the local feature branch — so normally you land back on the base automatically. Confirm where gh left you, and only act if it did not clean up:
+   Run from inside the repo, this normally switches you to `$BASE` and deletes the local feature branch as well. Confirm where gh left you, and act only if it did not clean up:
    ```bash
    git rev-parse --abbrev-ref HEAD   # expect "$BASE"
    ```
-   - If on `$BASE`: you are returned. If base is behind origin, catch up with `git pull --ff-only origin "$BASE"` (the git-safety-guard permits `--ff-only` pulls on base; it blocks a plain `git pull`/merge on base).
-   - If NOT on `$BASE` (e.g. you merged with `-R` or from outside the repo, so gh touched only the remote): return guard-safely — a fetch is not blocked, and it must run BEFORE the checkout so you don't land on a stale base:
+   - **On `$BASE`:** you are back. If it is behind origin, catch up with `git pull --ff-only origin "$BASE"`. The git-safety-guard allows `--ff-only` there and blocks a plain `git pull` or a merge.
+   - **Not on `$BASE`,** for example because you merged with `-R` or from outside the repo, so that gh changed only the remote: fetch before the checkout, otherwise you land on a stale base. The guard does not block a fetch.
    ```bash
    git fetch origin "$BASE":"$BASE"   # fast-forward LOCAL base to the merged origin/base via a FETCH
    git checkout "$BASE"
@@ -135,33 +136,4 @@ If no PR exists, start from step 1.
    ```
    Report: "Merged PR #N into $BASE. Branch deleted."
 
-   **Do NOT auto-merge.** Step 8 only runs when the user explicitly requests merge. After step 7 succeeds, report the PR URL and wait. The user decides when to merge.
-
-   **If this change spans both the submodule and the root repo (two-repo change):** follow `pointer-amend-recipe.md` (sibling of this SKILL.md in `skills/release/` within the coding-team submodule) before pushing root.
-   Known rationalization: "the pointer will update later" — it will NOT; an un-amended root pointer records a stale submodule tip. Always amend before pushing root.
-
-## When to Use
-
-- After Phase 5 execution completes — as an alternative to manual Phase 6
-- After Phase 6 when user chose "Push and create PR" but wants more automation
-- Anytime the user says "ship it", "create a PR", "release this"
-- When the user says "merge", "land it", "merge and clean up"
-- After CI passes on a PR created by /release
-
-## When NOT to Use
-
-- If tests are failing — fix first
-- If on the base branch (main/master) — need a feature branch
-- If there are uncommitted changes — commit first
-
-## Red Flags
-
-- NEVER push to main/master directly
-- NEVER create a PR with failing tests
-- NEVER force-push without explicit user consent
-- ALWAYS include a test plan in the PR body
-- NEVER fix CI failures directly in the orchestrator — dispatch an implementer via Agent tool. Do NOT invoke `/coding-team` from within `/release` (recursive invocation).
-- NEVER leave a PR with failing CI without explicit user choice — close it after 3 failed fix attempts
-- NEVER attempt code fixes for infra/billing/permissions CI failures — report to user immediately
-- NEVER merge a PR with failing CI unless the user explicitly overrides
-- NEVER auto-merge after CI passes — always wait for user to say "merge"
+   **If the change spans both the submodule and the root repo,** follow `pointer-amend-recipe.md` (next to this file, in `skills/release/`) before you push root. The pointer does not update itself: without the amend, root records a stale submodule tip.

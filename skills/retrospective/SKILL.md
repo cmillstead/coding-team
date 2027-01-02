@@ -5,13 +5,12 @@ description: "Per-feature retrospective within the coding-team pipeline. Analyze
 
 # /retrospective — Engineering Retrospective
 
-Post-ship analysis of what happened during the feature build. Looks at commit patterns, test health, audit findings, and process efficiency.
+You look back at how a feature was built: commit patterns, test health, review findings, and where the time went. The result is a retro file, and checks that later work is measured against.
 
 ## When to Use
 
-- After Phase 6 completion — review what just shipped
-- End of sprint or work week — broader retrospective
-- After a difficult debug session — capture lessons
+- After Phase 6, for what was just shipped. Small features have lessons too.
+- After a difficult debug session, to keep what it taught.
 
 ## Workflow
 
@@ -27,14 +26,14 @@ Post-ship analysis of what happened during the feature build. Looks at commit pa
    git log main..HEAD --name-only --format="" | sort | uniq -c | sort -rn | head -20
    ```
 
-2. **Analyze patterns:**
-   - **Commit hygiene:** Are commits atomic (one concern per commit)? Are messages descriptive?
-   - **Test coverage:** Did every feature commit include tests? Any commits that only fix tests?
-   - **Audit findings:** If a completion summary exists, extract recurring patterns.
-   - **Rework:** How many fix/fixup commits? High rework suggests plan gaps.
-   - **Velocity:** How many tasks completed per session? Where did time concentrate?
+2. **Analyze patterns.** Look at the process, not at people.
+   - **Commit hygiene:** is each commit about one thing, with a message that says what?
+   - **Test coverage:** did every feature commit include tests? Do some commits only repair tests?
+   - **Review findings:** if there is a completion summary (`docs/retros/YYYY-MM-DD-<feature-slug>-completion.md`), take the recurring patterns from it.
+   - **Rework:** how many fix and fixup commits are there? Many of them point to gaps in the plan.
+   - **Velocity:** how many tasks were finished per session, and where did the time go?
 
-3. **Produce structured retro:**
+3. **Write the retro** in this form. The numbers come from what `git log` shows; leave out what it does not show.
 
 ```
 ## Retrospective: <feature name>
@@ -46,7 +45,7 @@ Post-ship analysis of what happened during the feature build. Looks at commit pa
 - [specific actionable improvements]
 
 ### Recurring patterns
-- [patterns from audit findings that appeared across multiple tasks]
+- [patterns from review findings that appeared across multiple tasks]
 
 ### Metrics
 - Commits: N total (N feature, N fix, N test, N docs)
@@ -58,16 +57,15 @@ Post-ship analysis of what happened during the feature build. Looks at commit pa
 - [ ] [concrete next step]
 ```
 
-4. **Save retro to disk:**
-   - Determine `$REPO_ROOT` via `git rev-parse --show-toplevel`.
-   - Create directory `$REPO_ROOT/docs/retros/` if it does not exist using Bash tool: `mkdir -p "$REPO_ROOT/docs/retros/"`.
-   - Write the structured retro from step 3 to `$REPO_ROOT/docs/retros/YYYY-MM-DD-<feature-slug>.md` using the Write tool. Use today's date and a kebab-case slug of the feature name.
-   - If a completion summary exists from Phase 6, append it to the retro file as a `### Completion Summary` section using the Edit tool. Do NOT overwrite the retro content — append only.
+4. **Save it.**
+   - `$REPO_ROOT` comes from `git rev-parse --show-toplevel`. Create the directory with Bash if it is missing: `mkdir -p "$REPO_ROOT/docs/retros/"`.
+   - Write the retro to `$REPO_ROOT/docs/retros/YYYY-MM-DD-<feature-slug>.md` with the Write tool, with today's date and the feature name in kebab-case.
+   - If there is a completion summary from Phase 6, add it at the end as a `### Completion Summary` section with the Edit tool. The retro above it stays as it is.
 
-5. **Eval feed-forward:**
-   - Review the "What to improve" and "Recurring patterns" sections from the retro.
-   - For each item that represents a check agents should have caught during implementation or audit (e.g., "missed null check pattern", "forgot to update schema after migration"), append it to `$REPO_ROOT/docs/project-evals.md` as a checklist item.
-   - If `$REPO_ROOT/docs/project-evals.md` does not exist, create it using the Write tool with this exact template:
+5. **Feed it forward.** Go through "What to improve" and "Recurring patterns". Each item that is a check agents should have made while building or reviewing, such as "missed null check pattern" or "forgot to update schema after migration", goes into `$REPO_ROOT/docs/project-evals.md` as a checklist item.
+   - Read the file first. An item that is already there, also in other words, is not added again.
+   - Add only what an agent can check mechanically. "Write better tests" is not such an item.
+   - If the file does not exist, create it with the Write tool from exactly this template:
 
      ```markdown
      # Project-Specific Eval Criteria
@@ -78,16 +76,6 @@ Post-ship analysis of what happened during the feature build. Looks at commit pa
      - [ ] [criterion]
      ```
 
-   - Before appending, read the existing file and check for duplicates. Do NOT add a criterion that is already present (same meaning, even if worded differently). If all items are duplicates, skip this step.
-   - Do NOT add generic criteria like "write better tests" — only add items that encode a specific check an agent could mechanically verify.
-
-6. **Decision capture prompt:**
-   - Ask the user: "Were any architectural or design decisions made during this feature that should be recorded? If yes, I'll save them as decision logs."
-   - If the user provides decisions, write each to `$REPO_ROOT/docs/decisions/YYYY-MM-DD-<slug>.md` using the Write tool.
-   - If the user says no or skips, proceed. Do NOT generate decisions the user did not identify.
-
-## Red Flags
-
-- Do NOT fabricate metrics — only report what git log shows
-- Do NOT blame — focus on process, not people
-- Do NOT skip if the feature was small — even small features have lessons
+6. **Ask about decisions:** "Were any architectural or design decisions made during this feature that should be recorded? If yes, I'll save them as decision logs." Leave the question out if Phase 6 has just asked it for this feature.
+   - Write each decision the user names to `$REPO_ROOT/memory/decisions/YYYY-MM-DD-<slug>.md` with the Write tool, in the format of "Decision log" in `phases/completion-reference.md`.
+   - Record only what the user names. If they name none, you are done.
