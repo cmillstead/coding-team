@@ -1,24 +1,23 @@
-# Handoff: TRK-272, all tasks built, closing gates, Codex is next
+# Handoff: TRK-272, built and checked, waiting for the user's word on push
 
-> **Update before the Codex review. Where anything further down differs, this note is right.**
+> **Update after the Codex review. Where anything further down differs, this note is right.**
 >
 > ## Do this next
 >
-> **All 10 tasks are built. The branch is in its closing gates, at the Codex step. Not pushed, no approval yet to push or merge.**
+> **All 10 tasks are built and every gate has passed at `400a7fa`. Not pushed. No approval yet to push or merge.**
 >
-> 1. **The last small correction is committed:** `440adfd`, texts only, diff read by the orchestrator, no further review round.
-> 2. **Full suite at `440adfd` or later,** in 6 parts at once, each as its own background Bash call (sum is 3872 passed, 19 skipped, 1 xfailed). At `84e94e0` all 6 parts were green (170, 1224, 302, 361, 1057, 758). Parts, all with `python3 -m pytest -q` and files from `hooks/tests/`:
+> 1. **Codex is done, one round, no fixes.** The review had 1 finding, which was false. The challenge had 7, none accepted: 4 are the agreed design, 1 is harmless, 2 are small hardening items on TRK-361. Details are in the last note on TRK-272. The plan's Completion Checklist is ticked.
+> 2. **Ask the user: may the branch be pushed and a PR opened?** After a yes: follow `phases/completion.md` from step 4 (completion summary in `docs/retros/`, commit, then `/release`), record the run with `scripts/log-run.py`, set the plan to `complete` last. Merge only on the user's own word.
+> 3. **Two questions that can wait until after the PR,** each its own small job:
+>    - TRK-326: a routing row in `SKILL.md` for simple code jobs to the local model. The item quotes a user approval; confirm it
+>    - TRK-359 a: `/release` without a plan skips Codex and does not say so, while the user's global rules want that review for every real change
+> 4. Corrected after a fix look and checked by the orchestrator only: `f0b0cdc`, `dea5c50`, `c47986c`, `60e388a` (all four were then in the whole-diff QA) and `440adfd` (only Codex saw it after that).
+> 5. Full suite: 6 parts at once, each its own background Bash call, `python3 -m pytest -q` with files from `hooks/tests/`. Expected 170, 1224, 302, 361, 1057, 758.
 >    - 1: `test_probe_live_hooks.py`; 2: `test_git_safety_guard.py`
 >    - 3: `test_hook_health_check.py`, `test_hook_contract_probe.py`, `test_deploy_symlinks.py`, `test_session_start_dispatcher.py`, `test_prompt_dispatcher.py`
 >    - 4: `test_clean_tree_gate.py`, `test_write_guard.py`, `test_active_plan.py`, `test_graduated_checks.py`, `test_c5_detect.py`
 >    - 5: `test_ci_watch.py`, `test_ci_orphan_detector.py`, `test_lib.py`, `test_engram_pretool_inject.py`, `test_engram_session_start.py`, `test_codesight_hooks.py`, `test_lint_warning_enforcer.py`
 >    - 6: the repo root with `--ignore=<path>` for every file above
-> 3. **Codex on the whole diff, at most 2 rounds** (`phases/post-execution-review.md`, `skills/second-opinion/`). Run BOTH the review (`codex review --base main`) and the challenge (`hooks/write-guard.py` is a permission check, so a trust boundary is touched). Pre-flight is done: 37 live entries, 6 dismissed because they are plan-only (P1, P2, P3, P4, P32, P34), 31 checked, nothing to fix. Codex must not change files. Triage with `phases/audit-loop.md`, one fix, full suite, round 2, then tick `Second-opinion review` in the plan. Log the run with `harness codex --log`.
-> 4. **Then the plan's Completion Checklist** (tick what is proven: live hook probe, both checker scripts and ruff passed at `d7c9c84`; `agents/ct-spec-reviewer.md` is unchanged since `05479bb`, so the replay score of 11 of 14 stands), a completion summary, and this file. Corrected after a fix look and checked by the orchestrator only: `440adfd`.
-> 5. **Then ask the user, in plain words:**
->    - may the branch be pushed and a PR opened?
->    - another session wants a routing row in `SKILL.md` (simple code jobs to the local model, `~/.claude/skills/local/coding-team-route.md`). It says the user approved it; the user has not said so here
->    - `/release` without a plan skips Codex and does not say so, while the user's global rules want that review for every real change (TRK-359 a)
 >
 > ## Results so far
 >
