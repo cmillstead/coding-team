@@ -32,6 +32,11 @@ Then ask whether the domains could share a cause after all: they use the same da
 
 ### 2. Dispatch
 
+First record `git status --porcelain`. If it shows uncommitted work, that was there before the agents, and staging a file by name in step 4 would put it into a fix commit. Ask the user before you dispatch:
+
+1. You commit their work first, in a commit of its own. If the commit guard refuses because tests still fail, ask them to commit it themselves.
+2. Everything stays uncommitted, the fixes too. The reviewer is then skipped, because it sees only commits.
+
 Make one Agent call for each domain, all in one message, `Agent({ subagent_type: "general-purpose", description: "Fix: <domain>", prompt })`. "Several Agents at Once" in `~/.claude/skills/coding-team/SKILL.md` has the rules for this. Keep each agent id.
 
 | The domains | What the agents do |
@@ -82,9 +87,9 @@ Do this when the domains could share a cause, or when a report says that its fai
 
 1. Read each summary, so that you know what changed.
 2. Check for conflicts: did two agents edit the same code? Look at some of the changes yourself as well. Agents can make the same mistake everywhere.
-3. Run the full test suite, to see that the fixes work together. Read the whole output and the exit code.
-4. **You commit,** one commit for each domain, with its files staged by name. The agents share one checkout, so commits of their own would get in each other's way. On main or master, create a branch first.
-5. For a complex fix, have a reviewer check the commit: `subagent_type: "Coding Team Spec Reviewer"`. It sees only what is committed, and it reports BLOCKED without a task text or a commit range. The brief carries the task text you gave the agent, the agent's report, the repo path, the commit range (`<commit>^..<commit>`), and a scratch path: a new, empty directory outside the repo. Send an agent to fix the real defects it finds, then run the suite and commit again.
+3. Run the full test suite and the linter, to see that the fixes work together. Read the whole output and the exit codes. The commit guard wants both to have passed.
+4. **You commit,** one commit for each domain, with its files staged by name. The agents share one checkout, so commits of their own would get in each other's way. On main or master, create a branch first. If the user chose in step 2 that everything stays uncommitted, skip this item and the next, and tell them that no reviewer checked the fixes.
+5. For a complex fix, have a reviewer check the commit: `subagent_type: "Coding Team Spec Reviewer"`. It sees only what is committed, and it reports BLOCKED without a task text or a commit range. The brief carries the task text you gave the agent, the agent's report, the repo path, the commit range (`<commit>^..<commit>`), and a scratch path: a new, empty directory outside the repo. Send an agent to fix the real defects it finds, then run the suite and the linter and commit again.
 
 Say that the failures are fixed only after the last full run was green.
 

@@ -11,7 +11,7 @@ You take a finished feature branch to a pull request with green CI, and merge it
 
 | Situation | Start at |
 |---|---|
-| The user says "merge", "land it" or "merge and clean up", and `gh pr view --json number,state -q '.number'` finds a PR for this branch | Step 7, then step 8 |
+| The user says "merge", "land it" or "merge and clean up", and `gh pr view --json number,state -q '.number'` finds a PR for this branch | Step 7, then step 8. If a plan is `in-progress`, step 0 and the check in 4b first, and push the commits they made |
 | Everything else | Step 1. If a plan is `in-progress`, step 0 first |
 
 Before step 1, the branch has to be ready:
@@ -94,7 +94,7 @@ Before step 1, the branch has to be ready:
 
       After the review, read the line again. It decides, and not the word PASS or FAIL: triage may have found that a FAIL holds no real defect.
       - **`- [x]` without a `skip:`, and no real defect is open:** the gate is settled. Go on with step 5.
-      - **A real defect is open after triage:** stop and report it, also if the line is ticked. Go on when it is fixed or the user has accepted it.
+      - **A real defect is open after triage:** stop and report it, also if the line is ticked. Once it is fixed, go on from step 3, because the tests and the linter have to run again on the fixed code. If the user accepted it instead, nothing changed, so go on with step 5.
       - **The line is still open, or still has a `skip:` that no longer holds:** "The line in the plan's checklist" in `skills/second-opinion/SKILL.md` says what is missing. Nothing is pushed while the gate is open.
       - **Codex is missing or cannot run:** section 1 of `phases/post-execution-review.md` says what to do.
 
