@@ -42,7 +42,7 @@ Make one Agent call for each domain, all in one message, `Agent({ subagent_type:
 Each prompt is specific to one domain. "Fix all the tests" gives an agent nothing to hold on to.
 
 ```
-Fix the N failing tests in [file]:
+[first line]
 
 1. "[test name]" - [error description]
 2. "[test name]" - [error description]
@@ -52,16 +52,21 @@ Fix the N failing tests in [file]:
 Your task:
 1. Read the test file and understand what each test verifies
 2. Identify root cause
-3. Fix the issue   [if the domains could share a cause: "Report the cause and wait. Change no files yet."]
-4. Do not change code outside [scope]
+3. [third step]
 
 If the cause lies outside your scope, or a fix would depend on how another part behaves,
 stop and report that instead of fixing it.
 
-You do this work yourself. Start neither other agents nor /coding-team.
+You do this work yourself. Start neither other agents nor /coding-team. Do not commit.
 
-Return: summary of root cause and what you fixed.
+[last line]
 ```
+
+| Part | They share nothing | They could share a cause |
+|---|---|---|
+| First line | Fix the N failing tests in [file]: | Find out why these N tests in [file] fail. Do not fix them yet: |
+| Third step | Fix the issue. Do not change code outside [scope] | Change no files |
+| Last line | Return: summary of root cause and what you fixed. | Return: the root cause with your evidence, and what a fix would have to change. |
 
 ### 3. Pass the findings on
 
@@ -69,13 +74,18 @@ Do this when the domains could share a cause, or when a report says that its fai
 
 1. Wait for the reports.
 2. Send each agent the findings that concern it with SendMessage to its agent id.
-3. If the domains are independent after all, tell each agent to go on with its fix. If they share a cause, make one investigation out of them: one agent gets all the findings and fixes the cause, and the others get nothing more to do.
+3. Send the order to fix, which replaces the one in the first prompt:
+   - **The domains are independent after all:** each agent fixes its own cause, changes nothing outside [scope], and returns what it fixed.
+   - **They share a cause:** one agent fixes it. Send it all the findings and its new scope, which is the place where the cause lies, and say that the scope in its first prompt no longer applies. The others get nothing more to do.
 
 ### 4. Review and integrate
 
 1. Read each summary, so that you know what changed.
-2. Check for conflicts: did two agents edit the same code?
-3. Look at some of the changes yourself. Agents can make the same mistake everywhere. For a complex fix, have a reviewer check its diff: `subagent_type: "Coding Team Spec Reviewer"`.
-4. Run the full test suite, to see that the fixes work together. Read the whole output and the exit code. Only then say that the failures are fixed.
+2. Check for conflicts: did two agents edit the same code? Look at some of the changes yourself as well. Agents can make the same mistake everywhere.
+3. Run the full test suite, to see that the fixes work together. Read the whole output and the exit code.
+4. **You commit,** one commit for each domain, with its files staged by name. The agents share one checkout, so commits of their own would get in each other's way. On main or master, create a branch first.
+5. For a complex fix, have a reviewer check the commit: `subagent_type: "Coding Team Spec Reviewer"`. It sees only what is committed, and it reports BLOCKED without a task text or a commit range. The brief carries the task text you gave the agent, the agent's report, the repo path, the commit range (`<commit>^..<commit>`), and a scratch path: a new, empty directory outside the repo. Send an agent to fix the real defects it finds, then run the suite and commit again.
+
+Say that the failures are fixed only after the last full run was green.
 
 If something still fails, send an agent with a tighter prompt.

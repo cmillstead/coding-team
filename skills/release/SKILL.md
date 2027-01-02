@@ -22,7 +22,10 @@ Before step 1, the branch has to be ready:
 
 ## Workflow
 
-0. **Stop agents that are still running** if you come straight from Phase 5, with a plan `in-progress`. "Agent Teardown" in `phases/completion.md` says how. When the release is done, go back to that file: it saves the records and closes the plan.
+0. **If a plan is `in-progress`,** this release is the option "Push and create a Pull Request" of `phases/completion.md`, and that file is in charge before and after it:
+   - **Before step 1:** stop agents that are still running ("Agent Teardown" there), and do its steps 1 to 4 if they are not done yet. Step 4 commits the records, so they have to be on the branch before the push. If the user has already asked to ship, that is their choice for step 3.
+   - **After step 7:** go back there, to its steps 6 and 7, which close the plan on this branch.
+   - **Step 8 comes last.** It deletes the branch, and what is not committed by then cannot be added to it any more.
 
 1. **Detect base branch:**
    ```bash
@@ -89,9 +92,10 @@ Before step 1, the branch has to be ready:
 
       Check a skip against the facts, not against its wording. `skip: Trivial tier` counts only if the final tier is still Trivial ("Final tier" in `phases/execution.md`), and `skip: Codex not installed` only if Codex is still not installed.
 
-      After the review:
-      - **PASS:** the line is now `- [x]`. `/second-opinion` ticks it; do it yourself if it is still open. Go on with step 5.
-      - **FAIL:** stop and report the findings. Nothing is pushed while the gate is open.
+      After the review, read the line again. It decides, and not the word PASS or FAIL: triage may have found that a FAIL holds no real defect.
+      - **`- [x]` without a `skip:`, and no real defect is open:** the gate is settled. Go on with step 5.
+      - **A real defect is open after triage:** stop and report it, also if the line is ticked. Go on when it is fixed or the user has accepted it.
+      - **The line is still open, or still has a `skip:` that no longer holds:** "The line in the plan's checklist" in `skills/second-opinion/SKILL.md` says what is missing. Nothing is pushed while the gate is open.
       - **Codex is missing or cannot run:** section 1 of `phases/post-execution-review.md` says what to do.
 
 5. **Review diff:**
@@ -113,11 +117,11 @@ Before step 1, the branch has to be ready:
    PR_NUM=$(gh pr view --json number -q .number)
    gh pr checks "$PR_NUM" --watch --fail-fast
    ```
-   - **All checks pass,** or the repo has no CI: report the PR URL and a summary, and wait. The user decides when to merge.
-   - **A check fails:** follow `phases/ci-fix-protocol.md` from its step 2. It sorts out the failure, says which ones no code change can fix, sends the implementer, and watches CI again after each fix. After 3 failed attempts it asks the user what happens to the PR; do not close it on your own. Its last section has the order for closing one, so that no commit is lost.
+   - **All checks pass,** or the repo has no CI: report the PR URL and a summary. If a plan is `in-progress`, close it now (step 0). Then wait: the user decides when to merge.
+   - **A check fails:** follow `phases/ci-fix-protocol.md` from its step 2. It sorts out the failure, says which ones no code change can fix, sends the implementer, and watches CI again after each fix. After 3 failed attempts it asks the user what happens to the PR; do not close it on your own. The one exception is in its last section: if the session ends while CI is red and the user has not chosen to leave the PR open, it is closed. That section also has the order for closing, so that no commit is lost.
    - Send the implementer with the Agent tool. Do not start `/coding-team` from here: it ends in a release itself, and the two would call each other.
 
-8. **Merge, when the user says so.** Green CI alone is not a reason to merge. Merge when the user has asked for it and one of these is true: CI passed in step 7, no CI checks are configured, or the user said "merge" after seeing that CI is red.
+8. **Merge, when the user says so.** Green CI alone is not a reason to merge. Merge when the user has asked for it and one of these is true: CI passed in step 7, no CI checks are configured, or the user said "merge" after seeing that CI is red. If a plan is still `in-progress`, first finish steps 6 and 7 in `phases/completion.md`.
    ```bash
    PR_NUM=$(gh pr view --json number -q .number)
    FEATURE=$(git rev-parse --abbrev-ref HEAD)

@@ -155,7 +155,7 @@ When it is red, send a fix agent, check its report as in step 4, and run the sui
 
 ## When a task fails
 
-Follow the `/debug` skill (`skills/debug/SKILL.md`): no fix without finding the root cause. `/scope-lock <directory>` keeps the debugging to the affected module, and `/scope-unlock` ends that. `/debug` may bring in agents that work as a team when 3 or more explanations compete. When it is solved, go on with the review of that task.
+Follow the `/debug` skill (`skills/debug/SKILL.md`): no fix without finding the root cause. `/scope-lock <directory>` keeps the debugging to the affected module, and `/scope-unlock` ends that. When 2 or more explanations compete, `/debug` sends one agent for each and passes their findings on. When it is solved, go on with the review of that task.
 
 Before you claim that anything is complete, here and at every phase change, follow the `/verify` skill (`skills/verify/SKILL.md`): fresh output, not a report.
 
@@ -173,7 +173,7 @@ These steps come before Phase 6, in this order. They catch what a review of one 
 
 Work out the effective tier once, here, as `phases/task-weight.md` describes: effective tier = max(planned tier, actual-diff tier). Size comes from the diff (`git diff $(git merge-base HEAD main) --name-only | wc -l`, plus the changed lines). Risk comes from applying the semantic risk checklist in that file to what the diff does, not from searching file names. The tier only ever moves up. Every later gate uses this tier: QA, Codex and Phase 6.
 
-A plan written as Trivial carries `(skip: Trivial tier)` on the `Second-opinion review` line of its Completion Checklist. If the effective tier is above Trivial, set that line back to `- [ ] Second-opinion review` now, before the gates below. The lifecycle hook and `/release` take any `skip:` as settled, so a skip left there lets the job end without the Codex review it now needs. A skip with the user's own reason stays.
+A plan written as Trivial carries `(skip: Trivial tier)` on the `Second-opinion review` line of its Completion Checklist. If the effective tier is above Trivial, set that line back to `- [ ] Second-opinion review` now, before the gates below. The lifecycle hook takes any `skip:` as settled, so a skip left there can let the job end without the Codex review it now needs. A skip with the user's own reason stays.
 
 ### 3. Full suite and linter
 

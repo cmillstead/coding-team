@@ -118,7 +118,7 @@ Then commit the new and changed files in that worktree: `docs: completion record
 2. Merge, and run the tests on the result. If they fail, stop and tell the user. The feature branch is still there.
 3. Remove the worktree if there is one (`skills/worktree/SKILL.md`), then delete the feature branch.
 
-**Push and create a pull request:**
+**Push and create a pull request.** With `/release`, its steps 1 to 7 take the place of items 1 to 3; go on here with item 4, and merge with its step 8.
 
 1. At Small, Medium and Large, first run the full tests, the linter, and type checking if the project has it. If one fails, an implementer fixes it before the push: CI will not see it differently. At Trivial the earlier run is enough.
 2. Push, and create the pull request with a summary and a test plan.

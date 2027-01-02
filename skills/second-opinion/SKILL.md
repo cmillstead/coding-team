@@ -204,7 +204,7 @@ The Completion Checklist of a pipeline plan has the line `Second-opinion review`
    - **None:** this is a standalone run. There is nothing to tick.
    - **More than one:** tick nothing. Stop and ask the user which plan is the running one and which should be closed.
 2. **Wait until the review is settled:** the findings are presented and the fixes they need are made. If this round led to fixes and a second round is due, the line stays open until round 2 has been triaged. A resumed session takes the tick as proof that Codex is finished.
-3. **Tick it** with the Edit tool: change `- [ ] Second-opinion review` to `- [x] Second-opinion review`. If a challenge ran as well, add a note: `- [x] Second-opinion review (challenge: <one-line summary>)`.
+3. **Tick it** with the Edit tool: change `- [ ] Second-opinion review` to `- [x] Second-opinion review`. Take out a `(skip: Trivial tier)` or `(skip: Codex not installed)` behind it: the review has now run, and a tick with a `skip:` does not count as one. A skip with the user's own reason is theirs, so leave that line as it is. If a challenge ran as well, add a note: `- [x] Second-opinion review (challenge: <one-line summary>)`.
 
 ### The record for a PAUL plan
 
