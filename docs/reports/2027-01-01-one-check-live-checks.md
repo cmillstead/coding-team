@@ -112,7 +112,7 @@ Task 9 changed skills and hooks; `scripts/probe-live-hooks.sh` passed on the liv
 | pipeline skills | 14 | 14 | 1785 | 1574 | 142 | 24 |
 | **Total** | 50 | 44 | 6009 | 4844 | 367 | 26 |
 
-The three parked agents are left out. The README was corrected after this count and grew by about 30 lines. Of the 24 left in the skills, 17 are in the digest of review lessons for Codex, where capitals mark a technical point; the others are examples of the old style, a fixed output, or a skill description.
+The three parked agents are left out. The README was corrected after this count and grew by about 25 lines. Of the 24 left in the skills, 17 are in the digest of review lessons for Codex, where capitals mark a technical point; the others are examples of the old style, a fixed output, or a skill description.
 
 ## Not checked
 

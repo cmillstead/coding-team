@@ -28,7 +28,7 @@ If there are any, ask:
 > 3. Leave them as they are
 
 - **1:** for each of them, follow the order in the last section of `phases/ci-fix-protocol.md`, with the number from the list as the `$PR_NUM` in its commands: first `git push origin <branch>` with the branch in the brackets, which is usually not the one you are on, then close. Closing deletes the local branch too, and commits that were never pushed would go with it. If the branch does not exist locally, there is nothing to push
-- **2:** look into the CI failures with `phases/ci-fix-protocol.md` before the original task
+- **2:** before the original task, for each of them: with a clean tree, check out its branch (the one in the brackets), because the CI protocol works on the pull request of the current branch. Then look into the failure with `phases/ci-fix-protocol.md`
 - **3:** go on with what the user asked for
 
 If there are none, or `gh` is not available, say so in one line and go on.

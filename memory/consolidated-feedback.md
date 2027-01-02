@@ -10,7 +10,7 @@ type: feedback
 
 1. Dispatch agent work BEFORE doing self-executable tasks (memory saves, doc writes). Agent work takes longer.
 2. NEVER suggest /ship — always suggest /release. Same for /retrospective not /retro, /doc-sync not /document-release.
-3. Agent teams when COORDINATION=yes. Subagents when independent work.
+3. Agents are plain subagents; there are no agent teams. Where one agent's findings could change another's work, the lead passes them on with SendMessage ("Several Agents at Once" in `SKILL.md`).
 4. Use /prompt-craft audit before writing or modifying skill instructions.
 5. Update symlinks in ~/.claude/skills/ when renaming or creating standalone skills.
 6. List docs/plans/ directory first when resuming work — never guess filenames.
@@ -19,12 +19,12 @@ type: feedback
 9. CI failures require classification before action. Non-code failures (infra/billing/permissions) go to the user immediately — NEVER attempt code fixes.
 10. When a background CI watcher completes, read its output before dismissing. "Already handled" is a rationalization — read the log, then decide.
 11. Never retry a failed MCP tool more than once. Mark it unavailable for the rest of the session and degrade to built-in tools (Glob, Grep, Read). This applies to every agent and to the orchestrator. Named rationalizations, all false: "Maybe it's back up now" — it isn't; "I need this specific MCP tool" — the built-ins do the same job less efficiently; "Let me try a different query" — the server is down, not the query. Degrading is not skipping: perform the underlying check with Grep/Read.
-12. Run multi-pass audits with distinct focus per pass: (1) agent-internal, (2) cross-file consistency, (3) behavioral executability, (4) migration residue. Stop when a pass comes back clean.
+12. For an audit the user asked for, such as a scan, run several passes with a distinct focus each: (1) agent-internal, (2) cross-file consistency, (3) behavioral executability, (4) migration residue. Stop when a pass comes back clean. In the pipeline a task gets one review, one fix and one look at the fix instead (`phases/audit-loop.md`).
 13. Subagent prompts must explicitly override inherited CLAUDE.md rules that conflict with the subagent's role. Agents cannot infer exemptions from context.
 14. Do not pause for user confirmation between severity phases during scan-fix workflows. Print a progress summary, then continue automatically. User has Esc to interrupt.
-15. When diagnosing behavioral issues, try identity framing and named rationalizations first (prompt-craft tiers 1-2). Only escalate to prohibitions and restructuring if those don't hold.
+15. When an agent does not follow an instruction, first rewrite the instruction: say what is wanted and why, and where the agent's work ends. Restructure only if that does not hold. Keep a prohibition for a real limit (`skills/prompt-craft/language-rules.md`).
 16. Delegation is the default, not a choice. Do NOT offer self-execution as an option ("should I just execute directly?"). Spec clarity is not a reason to self-execute — all code changes delegate regardless. Named rationalization: "the spec is already clear."
-17. For any hook change, edit the canonical SOURCE (`skills/coding-team/hooks/<file>`) then run `scripts/deploy.sh` — NEVER hand-edit the deployed copy at `~/.claude/hooks/`. `~/.claude/hooks/` is a generated artifact; the next `deploy.sh` overwrites it from source, silently reverting any edit made only there. A hotfix applied to the deployed copy looks fixed but reverts on next deploy (this recurred in a fix on 2026-06-06). Verify both: tests run against source (`conftest.HOOKS_DIR`), the live hook is the deployed copy — `deploy.sh` between source edit and "done" is mandatory. Named rationalization: "the deployed file is the one that runs, so I'll just edit it there."
+17. For any hook change, edit the source in the repo (`skills/coding-team/hooks/<file>`). The files in `~/.claude/hooks/` are symlinks to it, so a saved edit is live at once, in every open session. Run `scripts/probe-live-hooks.sh` after each edit, because a broken hook takes effect just as fast. Run `scripts/deploy.sh` when a file is added or removed, because only then do the links change.
 18. Report every defect you find, regardless of when it was introduced. "Pre-existing" and "not a regression" are NOT valid reasons to skip a finding — a bug is a bug. If you cannot complete a review (files inaccessible, empty file list, missing spec/plan), report **Status: BLOCKED — [reason]**. Do NOT guess, fabricate findings, or return an empty report; BLOCKED is always better than an unreliable review.
 
 ## Case Study Principles
@@ -37,7 +37,7 @@ type: feedback
 4. **Format-vs-function** — Define exceptions by purpose (documentation vs config), not format (.md). Agents classify ambiguously in whichever direction is easier. (Case 4)
 5. **Context inheritance** — Shared reference files (style guides, principles, memory) must be audited as a matrix: agents × files. Every code-touching agent needs the style guide. (Case 5)
 6. **Serialization anti-pattern** — Agents do easy self-tasks first. Rule: dispatch long-running work first, lightweight work second. (Case 6)
-7. **Rationalization override** — When rules are explicit and agent still bypasses, name the specific rationalization and make it a compliance trigger. (Case 7)
+7. **Rationalization override** — When a rule is explicit and an agent still bypasses it, the rule is missing its reason. Give the wanted behaviour and why it also holds in the case the agent took for an exception. (Case 7)
 8. **Tool reversion** — Agents revert to trained defaults (Read/Grep/Bash) under pressure. Frame new tools as primary, trained tools as fallback. First-mentioned wins. (Case 8)
 9. **Structural demotion** — Tools in a separate "Additional" section are treated as optional. Colocate all mandatory items in the same block. Separation = demotion. (Case 9)
 10. **Silent drop** — Agents can't self-verify completeness. External verification with hard count from dispatcher is the only reliable pattern. (Case 10)
@@ -54,7 +54,7 @@ type: feedback
 21. **Orphaned resource** — Workflows creating external resources (PRs, infra) need cleanup paths for session abandonment: retry cap + cleanup + session-resume detection. (Case 21)
 22. **Structure-not-behavior tests** — Agents write tests that read source files and check strings. Require behavioral assertions: call function, assert output. (Case 22)
 23. **Unpropagated fix** — Fixing one instance doesn't fix the class. After fixing a vulnerability, search for the same pattern at all analogous sites. (Case 23)
-24. **Context saturation** — Beyond ~300-400 lines, MANDATORY labels stop working. Fix structurally: required output fields, checkpoints at headroom layer, pre-computation. (Case 24) *(enforced by hook: hook-health-check.py — instruction files >200 lines)*
+24. **Context saturation** — Beyond ~300-400 lines, MANDATORY labels stop working. Fix structurally: required output fields, checkpoints at headroom layer, pre-computation. (Case 24) *(hook-health-check.py only warns, at session start: about an agent, phase or skill file over 500 lines, and when `~/.claude/CLAUDE.md` and `~/.claude/rules/*.md` together are over 200)*
 25. **Incomplete refactor** — Add new pattern, verify it works, REMOVE the old pattern. Skipping step 3 creates contradictory instructions. (Case 25)
 26. **Tool overload** — 21 tools in one prompt creates selection ambiguity. Cap at 5-6 primary tools, pre-compute results from secondary tools at orchestrator level. (Case 26)
 27. **Trust inversion** — Verification gates defaulting to trust are decoration. Invert: verify always, skip under narrow explicit conditions. (Case 27)
@@ -67,8 +67,8 @@ type: feedback
 34. **Scaffold without activation** — A hook registered and deployed but missing its runtime state producer is a no-op through graceful degradation. Test the full activation chain: state producer → hook reads → hook acts. Ship activation with scaffold. (Case 34)
 35. **Adversarial path inputs** — Path-based allowlists using string operations (`in`, `startswith`) are bypassable via substring collisions. Use structural path APIs (`Path.parts`, `is_relative_to`). Adversarial review catches input classes the author's mental model doesn't include. (Case 35) *(enforced by hook: write-guard.py — path safety advisory)*
 36. **Warn→block escalation** — If a hook warning is routinely ignored under context pressure, escalate from `allow` (inform) to `block` (constrain). The question isn't "is this too aggressive?" but "does the warning prevent the failure?" If not, it's decoration. (Case 36)
-37. **Enumerated item completion** — Agents process ~50% of enumerated items (files to modify, hooks to migrate) then report DONE. Named rationalizations: "The pattern is established, remaining items follow the same approach" and "I've done the representative ones." Fix: explicit item count in dispatch, count verification by orchestrator, named rationalizations in implementer prompt. (Case 37)
-38. **Selective-fix costumes (advisor-mode rationalization)** — Selective-fix has four costumes: P1-only, P3-deferral, critical-first, and advisor-mode. Tiered recommendations and "what I'd skip" lists are selective-fix wearing consultancy clothes. Name all variants. (Case 41)
+37. **Enumerated item completion** — Agents process ~50% of enumerated items (files to modify, hooks to migrate) then report DONE. Fix: state the number of items in the dispatch, have the agent report how many it did, and have the orchestrator check that count. (Case 37)
+38. **Selective-fix costumes (advisor-mode rationalization)** — Selective-fix has four costumes: P1-only, P3-deferral, critical-first, and advisor-mode. Tiered recommendations and "what I'd skip" lists are selective-fix wearing consultancy clothes. Say that every finding in scope gets an outcome and that only the user defers one; that covers all four. (Case 41)
 39. **Second-opinion gate skip** — Inform-verb enforcement degrades under context pressure. Any gate that matters needs a Verify-verb checkpoint — a structural check that blocks progression if the gate was skipped. (Case 42)
 40. **Hook bypass rationalization** — Hooks are not obstacles. If a hook blocks, comply. If a hook errors, STOP and report. Never work around a hook — "the hook is broken" is a bypass rationalization, not permission. (Case 43)
 41. **Hooks fail-open** — Safety-critical hooks must fail-closed. Wrap main() in try/except that outputs a block decision on ANY exception. A hook that crashes and allows is worse than no hook — it creates false confidence. (Case 44)

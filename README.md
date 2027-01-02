@@ -68,7 +68,7 @@ The plan gets one review and one fix. At Medium and Large, Codex reviews it too.
 
 ### Phase 5: Execution
 
-The main session is the **orchestrator**. It sends out agents, runs the full test suite itself, and decides what happens to findings. It may edit source code itself up to 20 lines in one file. Anything larger, and every instruction file or hook, goes to an implementer.
+The main session is the **orchestrator**. It sends out agents, runs the full test suite itself, and decides what happens to findings. It may make a small correction to source code itself while a task is being worked on or settled, up to 20 lines in one file. Every task of the plan, anything larger, and every instruction file or hook goes to an implementer.
 
 The test suite has to be green before the first task. Failures that were there before are fixed first; only you can defer one.
 
@@ -162,7 +162,7 @@ This deploys hooks to `~/.claude/hooks/`, agents to `~/.claude/agents/`, rules t
 
 ### Hook execution path
 
-**Deploy does not register the hooks, and it gives no warning if they are missing. Until you add them, no guard runs.** After the deploy, merge this into `~/.claude/settings.json`:
+**Deploy does not register the hooks. Until you add them, no guard runs.** Do not rely on its warnings: it gives them only if `settings.json` already exists, and never for `prompt-dispatcher.py`. After the deploy, merge this into `~/.claude/settings.json`:
 
 ```json
 {
@@ -418,7 +418,7 @@ Outside the project, Phase 6 adds a record of the run to `~/.claude/harness-metr
 
 ## Troubleshooting: Claude won't use coding-team
 
-If the main session writes code that should go through `/coding-team`, another instruction is usually telling it to. Edits of its own during Phase 5 can also be within the limits: "Phase 5 Edit Routing" in `SKILL.md` allows up to 20 lines of source code in one file.
+If the main session writes code that should go through `/coding-team`, another instruction is usually telling it to. Edits of its own during Phase 5 can also be within the limits: "Phase 5 Edit Routing" in `SKILL.md` allows a small correction of up to 20 lines of source code in one file, but not a task of the plan.
 
 `/prompt-craft diagnose` looks for the cause. Describe the symptom, such as "the agent uses Edit directly instead of invoking /coding-team". It finds the line that should produce the behavior you want, checks its wording against `skills/prompt-craft/language-rules.md`, looks for instructions that compete with it, and proposes a fix.
 

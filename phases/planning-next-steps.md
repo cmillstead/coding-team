@@ -11,7 +11,7 @@
 
 The review of the plan before this one looked for gaps and contradictions, with the same model that wrote the plan. Codex is a different model and sees what this one overlooks, so neither review replaces the other. Only the tier or the user's override below skips it. That a plan looks small, or that there is a hurry, is not a reason.
 
-**Is Codex there?** Check with `command -v codex >/dev/null 2>&1`. If it is not, print "Codex unavailable — plan Codex gate skipped" and go on with step 2.
+**Is Codex there?** Check with `command -v codex >/dev/null 2>&1`. If it is not, print "Codex unavailable — plan Codex gate skipped" and go on with step 2. If it is installed but cannot run (not logged in, a usage limit, a crash), show the user the exact error and wait for their choice: 1. they solve it and you run the review, or 2. they skip it. Do not skip it on your own, because the review is required. Their skip is not written on the plan's checklist line, which stands for the finished diff.
 
 **User override.** If the user has said in this session "never ask about second opinion" or "skip second-opinion gates", skip the review of plans for the rest of the session, and do not argue. This covers plans only. The review of the finished diff is skipped on the plan's checklist line, as `phases/post-execution-review.md` describes.
 
@@ -33,10 +33,12 @@ The review of the plan before this one looked for gaps and contradictions, with 
 
 ## 2. Hand over to Phase 5
 
+**On the autoplan path only** (`SKILL.md`, Step 3), this is the one approval gate: put the decisions you collected to the user and wait for the answer before you go on.
+
 Print this:
 
 > **Plan ready: `docs/plans/<actual path>`.** Continuing with Phase 5, execution.
 
-Then go straight on. What needed the user's approval was approved in Phases 1 and 2, or came fully specified in the request; the plan needs no approval of its own. Do not summarise it and do not wait for a word to proceed.
+Then go straight on. What needed the user's approval was approved in Phases 1 and 2 or at the autoplan gate above, or came fully specified in the request; the plan needs no approval of its own. Do not summarise it and do not wait for a word to proceed.
 
 Read `phases/execution.md` now and start with its first step.
