@@ -47,7 +47,7 @@ A named plan is ready to build while nobody has begun on it: its `status:` is no
 
 - **It needs** three things: `command -v claude-local` succeeds, the route file exists, and no plan in `docs/plans/` of the main checkout is `in-progress`, because `/second-opinion` would tick the box of that plan. If one is missing, use the other rows without mentioning it.
 - **After the local edit,** in this order: read the whole diff; run the full suite and the linter; commit; work out the final tier; at Medium or above, run the reviews that `phases/task-weight.md` names for this route; follow "Without a plan" in `phases/post-execution-review.md`; go on with `phases/completion.md`.
-- **If the local attempt fails,** set its files aside as step 4 of the route file says, and do not try the local route again for this job. In place of the implementer named there, the row that fits otherwise applies, from its start, because an implementer needs a plan.
+- **If the local attempt fails,** set its files aside as step 4 of the route file says, and do not try the local route again for this job. It has also failed when `claude-local` exits 0 but the full suite is red or the diff is not right. Do not repair it yourself, because you would then approve your own code; only what the linter fixes by itself stays. In place of the implementer named there, the row that fits otherwise applies, from its start, because building the job with an implementer starts from a plan.
 
 To ship, use `/release`. For a look back at the work, use `/retrospective`. To bring the docs up to date after shipping, use `/doc-sync`.
 
