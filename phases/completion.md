@@ -100,15 +100,21 @@ Save them in the worktree that has the feature branch checked out, also when you
 
 Then commit the new and changed files in that worktree: `docs: completion records for <feature>`. Stage and commit in two separate calls, so that the guard can see that only documentation is staged.
 
-**The plan goes into this commit too, at every tier, if git does not ignore it** (`git check-ignore -q <plan>` exits 1). It was armed and ticked since its last commit, and a changed plan stops the checkout in step 5. It is still `in-progress` here; step 7 closes it. If the plan is in another checkout, copy it to the same path in this worktree and commit the copy. Leave the original for now, because the hooks read that one.
+**The plan stays where it is,** because the hooks read it there: do not copy, move or delete it. Git tracks it if `git -C <checkout with the plan> ls-files --error-unmatch <plan>` exits 0. At every tier and for every choice:
 
-**If the user chose "Discard",** the branch goes and its files with it. Write no records into the repo and no wiki article. Commit only the plan, and only if it is in the same checkout as the branch. Write the episode, step 3 in `phases/memory-nudge.md`, and put the summary and the decisions worth keeping in it. At Trivial, skip the episode too.
+| The plan | In this step | In step 7 |
+|---|---|---|
+| Not tracked: ignored, or never committed | Do not commit it | Mark it `complete` |
+| Tracked, in the same checkout as the feature branch | Commit it with the records, still `in-progress`. Uncommitted, it can stop the checkout in step 5 | Mark it `complete` and commit that |
+| Tracked, and the work is in a linked worktree | Do not commit it | Mark it `complete`. Tell the user that this one changed file is left in the main checkout to commit |
+
+**If the user chose "Discard",** the branch goes and its files with it. Write no records into the repo and no wiki article. Commit only the plan, if the table says so. Write the episode, step 3 in `phases/memory-nudge.md`, and put the summary and the decisions worth keeping in it. At Trivial, skip the episode too.
 
 ## 5. Carry out the choice
 
 **Merge locally,** only if the base branch is not main or master:
 
-1. If you copied the plan in step 4, put the original back first: `git checkout -- <plan>`, or delete it if git does not track it there. Git refuses the merge otherwise, and the merge brings the plan back. Then check out the base branch and run `git pull --ff-only`. A plain pull can create a merge nobody asked for.
+1. Check out the base branch in the main checkout and run `git pull --ff-only`. A plain pull can create a merge nobody asked for. If git refuses because of a changed plan there, stop and tell the user.
 2. Merge, and run the tests on the result. If they fail, stop and tell the user. The feature branch is still there.
 3. Remove the worktree if there is one (`skills/worktree/SKILL.md`), then delete the feature branch.
 
@@ -118,11 +124,11 @@ Then commit the new and changed files in that worktree: `docs: completion record
 2. Push, and create the pull request with a summary and a test plan.
 3. Follow "CI Fix Protocol" below.
 4. When CI is green, there is no CI, or the user has decided what happens to a red pull request, go on with step 6. Do not wait for the merge: it may come days later, and until then the metrics would be missing and the plan would stay open.
-5. Merge only when the user says so, also when CI is green. If they say so before step 7 is done, finish steps 6 and 7 first, so that the merge includes the closed plan.
+5. Merge only when the user says so, also when CI is green. If they say so before step 7 is done, finish steps 6 and 7 first, so that a plan on the branch is closed.
 
 **Keep as-is:** tell the user the name of the branch and the path of the worktree.
 
-**Discard:** tell the user which branch and commits will be gone, and ask them to type "discard". Only that word confirms it. Then remove the worktree if there is one, and delete the branch.
+**Discard:** tell the user which branch and commits will be gone. The plan goes too if you committed it in step 4 and the base branch does not have it (`git -C <checkout with the plan> cat-file -e <base-branch>:<plan, from the repo root>` fails); say so. Ask them to type "discard". Only that word confirms it. Then remove the worktree, or check out the base branch if there is none, and delete the branch.
 
 ### CI Fix Protocol
 
@@ -201,17 +207,16 @@ You do this yourself, after everything above. With the Edit tool, change `status
 
 `hooks/clean-tree-gate.py` refuses the edit while a worktree has uncommitted work that is new since the plan was armed. "Check the report" in `phases/execution.md` says what counts as new. Commit that work, or discard it if it is garbage, and try again.
 
-If git does not ignore the plan (`git check-ignore -q <plan>` exits 1), commit this edit too, as `docs: close plan <feature>`. Otherwise the history keeps an `in-progress` plan, and the next job finds it.
+If the table in step 4 says to commit this edit, do it with `git -C <checkout with the plan>`, as `docs: close plan <feature>`:
 
 | Choice | Where the edit is committed |
 |---|---|
 | Merge locally | On the base branch. The merge brought the plan there |
 | Pull request | On the feature branch. Then push, and watch CI once more. The push needs a test and a lint run that passed in the last 30 minutes |
-| Keep as-is | On the feature branch, without a push |
-| Discard, or a red pull request closed with its branch | On the base branch, if the plan is still there. If it went with the branch, there is nothing to mark |
+| Keep as-is, or a closed pull request whose branch is kept | On the feature branch, without a push |
+| Discard, or a red pull request closed with its branch | On the base branch. If the plan there is not `in-progress`, or went with the branch, there is nothing to mark |
 
-- **You copied the plan into a worktree in step 4, and the choice was "Pull request" or "Keep as-is":** edit the original, because the hooks read that one. Copy it over again and commit it in the worktree. Then put the original back with `git checkout -- <plan>`, or delete it if git does not track it there. Left as it is, it blocks the later pull that brings the merged plan.
-- **The commit would land on main or master,** after "Discard" or because the pull request is already merged: the guard refuses it there. Commit on a new branch, `docs/close-<feature>`, and tell the user that it needs a pull request.
+The guard refuses this commit on main or master, where it would land after "Discard" or a pull request that is already merged. Commit on a new branch, `docs/close-<feature>`, and tell the user that it needs a pull request.
 
 ### Tell the user
 

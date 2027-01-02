@@ -80,4 +80,12 @@ After 3 fix attempts that did not turn CI green, ask the user:
 
 ## If the session ends while CI is red
 
-A pull request with failing CI stays open only if the user chose that. If the session ends, CI is red and the user has not chosen to leave it open, close the pull request and delete its branch: `gh pr close "$PR_NUM" --delete-branch`. This holds whatever the cause, and also when no question was asked yet, such as after a configuration failure or during fix attempt 1 or 2. A forgotten one keeps sending failure mails for as long as it is open. The commits stay with the closed pull request on GitHub, which can restore the branch. Tell the user what you closed.
+A pull request with failing CI stays open only if the user chose that. If the session ends, CI is red and the user has not chosen to leave it open, close the pull request and delete its branch. This holds whatever the cause, and also when no question was asked yet, such as after a configuration failure or during fix attempt 1 or 2. A forgotten one keeps sending failure mails for as long as it is open.
+
+1. Push what is committed: `git push`. The next command deletes the local branch too, and a fix that was never pushed would go with it.
+2. `gh pr close "$PR_NUM" --delete-branch`. The pushed commits stay with the closed pull request on GitHub, which can restore the branch.
+3. Tell the user what you closed.
+
+If the push is not possible, for example because the guard has not seen the tests pass, close the pull request without `--delete-branch`, keep the local branch, and tell the user that it has commits that are not on GitHub.
+
+The same order holds when the user chooses to close a red pull request and delete its branch.

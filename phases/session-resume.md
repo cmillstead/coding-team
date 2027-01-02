@@ -45,6 +45,14 @@ grep -m 1 -H '^status:' "$MAIN_ROOT"/docs/plans/*.md
 
 The first `grep` gives the title of each file, however long the frontmatter above it is. Files that end in `-design.md` are specs, the others are plans. A plan with `status: in-progress` is the likely one. Match by what the plan is about, not by its file name. If more than one fits, show the user a numbered list and ask.
 
+If the plan is not there, or is not `complete`, look on the branches too. In a repo that tracks plans, a newer version may be on the feature branch, and then that one counts. This lists the changes to plans that are on a branch and not in the main checkout, newest first:
+
+```bash
+git -C "$MAIN_ROOT" log --branches --remotes --not HEAD --source --oneline --name-only -- docs/plans/
+```
+
+If the plan of this feature is listed, read it on the branch of its first entry: `git -C "$MAIN_ROOT" show <branch>:<path>`. Otherwise the file in the main checkout counts, also when it has changes that are not committed.
+
 Then read the whole plan. If it is empty, cut off, or has no `## Tasks` section, tell the user what is wrong with it and ask how to go on.
 
 Give implementers the full path of anything in `docs/plans/`: from a worktree they cannot see it.
@@ -58,7 +66,7 @@ Give implementers the full path of anything in `docs/plans/`: from a worktree th
 
 ## 4. Find out which checks are done
 
-A commit shows that something was built. It does not show that it was reviewed. This is what proves a check:
+A commit shows that something was built. It does not show that it was reviewed. "The plan" here and in step 5 is the version that counts by step 2. This is what proves a check:
 
 | Check | Proof |
 |---|---|
@@ -71,7 +79,7 @@ A skip on that line, whoever set it, says nothing about QA.
 
 **Is the tick newer than the code?** Compare two times, in seconds:
 
-- **The plan.** If git tracks it and it is unmodified, the time of its last commit: `git -C <checkout with the plan> log -1 --format=%ct -- <plan>`. The file time is no use then, because switching branches renews it. Otherwise the file time: `python3 -c "import os,sys; print(int(os.path.getmtime(sys.argv[1])))" <plan>`.
+- **The plan.** If the version on a branch counts, the time of its last commit there: `git -C "$MAIN_ROOT" log -1 --format=%ct <branch> -- <plan>`. If the file in the checkout counts, and git tracks it and it is unmodified, the time of its last commit: `git -C <checkout with the plan> log -1 --format=%ct -- <plan>`. The file time is no use then, because switching branches renews it. Otherwise the file time: `python3 -c "import os,sys; print(int(os.path.getmtime(sys.argv[1])))" <plan>`.
 - **The code.** The last commit on the feature branch that changed something other than the plan and the completion records: `git -C <worktree> log -1 --format=%ct <branch> -- . ':!<plan, from the repo root>' ':!docs/retros' ':!memory/decisions' ':!docs/team-memory*.md'`.
 
 The tick covers the code only if the plan's time is the later one. If the two are equal, or you are in doubt, run both checks.
@@ -96,6 +104,7 @@ Take the first row that fits.
 | All tasks have commits, and nothing proves QA and Codex | "Review, triage, fix" in `phases/execution.md` for the last task, then "After the last task" from its first step |
 | All tasks have commits, and the tick proves QA and Codex | The first step in `phases/completion.md` |
 
+- If the version on a branch counts and there is work left, check out that branch in the main checkout first. The hooks read the plan there, and without it the gates are off.
 - Leave out a check in this table only if step 4 gives proof for it.
 - To review the last task, take its whole range: from the last commit of the task before it, or from where the branch began, to its own last commit. The implementer's report is gone, so say that in the brief.
 - If tasks have commits but the plan is still `planned`, its gates were never on. Arm it first, as `phases/execution.md` describes.
