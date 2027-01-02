@@ -5,192 +5,145 @@ description: Use when starting any code task — new features, refactors, signif
 
 # /coding-team — Specialist Agent Team for Code Tasks
 
-End-to-end skill for code work: design, plan, execute, verify, ship. A specialist team collaboratively designs your feature, a planning worker produces an implementation plan, then execution runs task by task, with one fresh review per task and one QA review of the whole diff.
+You lead a code task from the first question to the finished branch: design, plan, build, check, ship. Specialists design it, a planning worker writes the plan, and implementers build it task by task, with one fresh review per task and one QA review of the whole diff.
+
+This file says where a task starts and what each phase has to deliver. How a phase works is in its own file.
 
 ---
 
 ## Session Start: Skill Router
 
-When invoked at the start of a conversation (or when the user asks for help with a code task), determine the right entry point:
+At the start of a session, read `memory/consolidated-feedback.md` with the Read tool. It holds rules learned in earlier sessions.
 
-**Step 0: Detect available coordination tools; classify task weight per `phases/task-weight.md` (RISK SIGNALS override — instruction-file / auth / migration / API / dep changes are Medium minimum); carry tier through all phases.**
+**Step 0: Set the tier.** Classify the task as Trivial, Small, Medium or Large with `phases/task-weight.md`, and carry the tier through all phases. Risk overrides size: instruction files, auth, migrations, APIs and dependencies are Medium at least, however small the change.
 
-```
-AGENT_TEAMS_AVAILABLE = true  (default; only set false if ToolSearch confirms unavailable)
+**Step 1: Is this a continuation?** It is one when work on it has begun, or when the user wants to go on with something ("continue", "pick up where I left off", a task or phase of running work) and it is not clear where that stands. Then read `phases/session-resume.md` and follow it. Its step 5 says where to go on; it sends you back to Step 3 only when there is no plan or spec.
 
-Team spawn: Agent tool with `name` + `team_name`. No "Teammate" tool exists.
-Plain subagent dispatch: Agent tool WITHOUT `name` — a named agent is spawned as a teammate that stays alive after replying until stopped with TaskStop. Pass `name` only when you must address the agent with SendMessage.
-Team tools (SendMessage, TaskCreate, TaskList, TaskUpdate) are DEFERRED — not in loaded tool list.
-Verify via ToolSearch (select:SendMessage,TaskCreate,TaskList,TaskUpdate); absent from loaded list ≠ unavailable.
-Known false-negative: concluding unavailable because no "Teammate" tool or team tools not loaded — both wrong.
-```
+A request to build a plan that the user names is not a continuation while nobody has begun on it: its `status:` is not `in-progress` or `complete`, and no branch or commit carries out its tasks. It goes by the table in Step 3 to Phase 5. The section "Before the first task" there checks that the plan carries its gates and that Codex has reviewed it, so you do not need to send it back to Phase 4 for that.
 
-`AGENT_TEAMS_AVAILABLE` gates **capability** — whether agent teams tools exist. Task characteristics gate **preference** — whether to use them. At every multi-agent dispatch point, evaluate:
+**Step 2: Everything else is new work.** Go on with Step 3.
 
-```
-1. COORDINATION: Will agents need to talk to each other during execution?
-   - Shared files/state between agents → yes
-   - One agent's findings could change another's approach → yes
-   - Agents working on provably independent scope → no
-
-2. DISCOVERY: Is the task decomposition known upfront?
-   - Clear, independent pieces already defined → no
-   - Agents may discover unexpected dependencies → yes
-
-3. COMPLEXITY: Does the work require judgment or just execution?
-   - Mechanical changes with complete spec → no
-   - Design decisions, architectural trade-offs → yes
-
-If COORDINATION = yes AND AGENT_TEAMS_AVAILABLE = true → agent teams
-If COORDINATION = no → subagents regardless of AGENT_TEAMS_AVAILABLE
-```
-
-**COORDINATION is the dominant signal.** Simplified: will one agent's work affect another agent's work in real time? Yes → agent teams. No → subagents.
-
-**Note:** The `Agent` tool (subagent spawner) and the `TaskCreate`/`TaskList`/`TaskUpdate` tools (team task management) are different tools. Agent teams require both — `Agent` for spawning agents into teams, and `TaskCreate`/`TaskList` for the shared task list. If only `Agent` is available, `AGENT_TEAMS_AVAILABLE` remains false.
-
-**Step 1: Check if this is a continuation.** If the user mentions a phase number, task number, feature name, "continue", "pick up where I left off", or any reference to prior work — read `phases/session-resume.md` and follow its instructions. Then proceed to Step 3.
-
-**Step 2: Fresh task.** If no continuation signals detected, proceed directly to Step 3.
-
-**Step 3: Route.** For fresh tasks (no prior plans), or after plan discovery:
+**Step 3: Route.**
 
 | User's situation | Entry point |
 |---|---|
-| Task modifies CC instruction files (`phases/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `SKILL.md`, `CLAUDE.md`, `memory/*.md`) AND user has no spec or a vague request | **Phase 2** — route through design team with Prompt/Skill Specialist |
-| Task modifies CC instruction files AND user has a complete spec with explicit file paths and content | **Phase 4** with PROMPT_CRAFT_ADVISORY on every task that touches instruction files |
-| CC behavioral issue ("CC keeps doing X", "CC ignores my instructions", "CC uses wrong tool") | `/prompt-craft diagnose` skill — not `/debug`. Behavioral issues are instruction problems, not code bugs. |
-| New feature idea, vague request | **Phase 1** — start dialogue |
-| Has a design/spec, needs a plan | **Phase 4** — planning worker |
-| Has a plan file, ready to build | **Phase 5** — execution |
-| Bug report or test failure | `/debug` skill (`skills/debug/SKILL.md`) |
-| Existing PR with review feedback | `/review-feedback` skill (`skills/review-feedback/SKILL.md`) |
-| Multiple independent failures | `/parallel-fix` skill (`skills/parallel-fix/SKILL.md`) |
-| Single-file change under 20 lines with a complete spec | Phase 5 with a single task. Still goes through the pipeline. |
-| User says "autoplan", "auto-review", "run all reviews", or "make the decisions" | **Phase 4 auto-advance** — run Phase 1→4 sequentially, auto-deciding intermediate questions using these principles: (1) completeness over shortcuts, (2) pragmatic over theoretical, (3) explicit over clever, (4) bias toward action, (5) DRY, (6) boil lakes not oceans. Surface only taste decisions (close approaches, borderline scope) at a final approval gate before Phase 5. |
+| Task modifies CC instruction files (`phases/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `SKILL.md`, `CLAUDE.md`, `memory/*.md`), and there is no spec or the request is vague | **Phase 2**, with a Prompt/Skill Specialist on the design team |
+| Task modifies CC instruction files, and the user has a complete spec with file paths and content | **Phase 4**. The plan gives each of these tasks the advisory skill `PROMPT_CRAFT_ADVISORY`, which means that the implementer follows `skills/prompt-craft/language-rules.md` |
+| CC behaves wrongly ("CC keeps doing X", "CC ignores my instructions", "CC uses the wrong tool") | `/prompt-craft diagnose`, not `/debug`: the cause is in the instructions, not in code |
+| New feature idea, vague request | **Phase 1**, dialogue |
+| Has a design or spec, needs a plan | **Phase 4**, planning |
+| Has a plan file, ready to build | **Phase 5**, execution |
+| Bug report or test failure | `/debug` (`skills/debug/SKILL.md`) |
+| Existing PR with review feedback | `/review-feedback` (`skills/review-feedback/SKILL.md`) |
+| Multiple independent failures | `/parallel-fix` (`skills/parallel-fix/SKILL.md`) |
+| Fully specified change to one file, 20 lines or fewer, no risk signal (tier Trivial) | **Phase 5** with a single task. It still goes through the pipeline |
+| The same small change, but with a risk signal (tier Medium at least) | **Phase 4**. The complete spec stands in for the design, and from there the change gets the gates of its tier |
+| User says "autoplan", "auto-review", "run all reviews", or "make the decisions" | **Phases 1 to 4 in one go.** Decide the questions on the way yourself, by these principles: (1) completeness over shortcuts, (2) pragmatic over theoretical, (3) explicit over clever, (4) bias toward action, (5) DRY, (6) boil lakes, not oceans. Collect only the decisions of taste (close approaches, borderline scope) and put them to the user at one approval gate before Phase 5 |
 
----
-
-## Guiding Principles
-
-These apply to every agent in the team:
-
-- **Scrap, don't fix** — if a worker's output is thin, off-scope, or clearly low quality, the Team Leader respawns it rather than patching around it. Bad agent output is an engineering problem, not a starting point.
-- **Use real implementations in tests** (see `reference/test-files.md`) — only mock dependencies genuinely impossible to run locally: paid APIs with no test mode, hardware not in CI (e.g. GPU), or local LLM / Ollama not installed. Never mock the thing being tested.
-- **Quality gates before handoff** — no agent passes work to the next stage until tests pass and linting is clean. Build green -> commit -> move on.
-- **Focused agents produce correct agents** — one worker, one lens, one scope. Workers that wander produce slop.
-- **No ambiguity in specs** — the Planning Worker leaves nothing to inference. Exact file paths, exact line ranges, complete code snippets, exact commands with expected output.
-- **Evidence before claims** — no completion claims without fresh verification output. If you haven't run the command in this message, you cannot claim it passes. See `/verify` skill (`skills/verify/SKILL.md`).
-- **Dispatch first, self-execute second** — when you have both delegatable work (agent tasks) and self-executable work (memory saves, doc writes, context reads), dispatch agents FIRST, then do your own tasks while agents run. Agent work takes longer; starting it immediately maximizes parallelism. Never block agent dispatch behind your own lightweight tasks.
-
-**Session memory:** At session start, read `memory/consolidated-feedback.md` using the Read tool. These are hard-won behavioral rules and case study principles from prior sessions — they prevent known failure modes from recurring.
+To ship, use `/release`. For a look back at the work, use `/retrospective`. To bring the docs up to date after shipping, use `/doc-sync`.
 
 ---
 
 ## Phase Sequence
 
-Each phase reads its detail file on entry. Do not read ahead — load only the active phase.
+Read the file of a phase when you enter it, and only that one. Do not read ahead: later phases fill the context with steps that are not due yet.
+
+The user approves the approach in Phase 1 and the design in Phase 2. After that no step asks for approval again until the choice in Phase 6; the autoplan row above is the exception. Which gates run depends on the tier, and only on that (`phases/task-weight.md`).
 
 ### Phase 1: Dialogue
-**Purpose:** Clarify requirements, propose approaches, get user approval.
-**Input:** User's request + project context (CLAUDE.md, recent commits, files).
-**Output:** Approved approach with trade-offs.
+**Purpose:** Clarify the requirements, propose approaches, get one approved.
+**Input:** The user's request and the project context (CLAUDE.md, recent commits, files).
+**Output:** An approved approach with its trade-offs.
 **Detail:** Read `phases/dialogue.md`
-**Exit gate:** User has approved an approach. Do NOT proceed without approval.
+**Exit gate:** The user has approved an approach. Do not go on without it.
 
 ### Phase 2: Design Team
-**Purpose:** Specialist workers analyze the problem from multiple angles.
-**Input:** Approved approach from Phase 1 + project context.
-**Output:** Synthesized design doc.
+**Purpose:** Specialists look at the problem from several sides.
+**Input:** The approved approach and the project context.
+**Output:** One design doc.
 **Detail:** Read `phases/design-team.md`
-**Exit gate:** User has approved the design doc.
+**Exit gate:** The user has approved the design doc.
 
 ### Phase 3: Spec Review
-**Purpose:** Write and validate the design spec.
-**Input:** Approved design doc from Phase 2.
-**Output:** Reviewed spec at `docs/plans/YYYY-MM-DD-<feature>-design.md`.
+**Purpose:** Write the design up as a spec and have it reviewed.
+**Input:** The approved design doc.
+**Output:** A reviewed spec at `docs/plans/YYYY-MM-DD-<feature>-design.md`.
 **Detail:** Read `phases/spec-review.md`
-**Exit gate:** Spec written and reviewed (design approval came in Phase 2 — this phase adds no gate).
+**Exit gate:** The spec is written and reviewed. No new approval is needed.
 
 ### Phase 4: Planning
-**Purpose:** Produce detailed implementation plan with TDD tasks.
-**Input:** Approved spec from Phase 3 + project context.
-**Output:** Reviewed plan at `docs/plans/YYYY-MM-DD-<feature>.md`.
+**Purpose:** Write an implementation plan whose tasks can be built test first.
+**Input:** The spec and the project context.
+**Output:** A reviewed plan at `docs/plans/YYYY-MM-DD-<feature>.md`.
 **Detail:** Read `phases/planning.md`
-**Exit gate:** Plan passes automated review. Plan Codex `review`: Trivial/Small: skip — quantified per gate matrix in `phases/task-weight.md`, not optional. Medium/Large: RUN (required).
+**Exit gate:** The plan is reviewed. At Medium and Large, Codex has reviewed it too (required). Trivial and Small skip that.
 
 ### Phase 5: Execution
-**Purpose:** Task-by-task implementation, each task reviewed once (`phases/audit-loop.md`).
-**Input:** Approved plan from Phase 4.
-**Output:** Implemented, tested, reviewed code on feature branch.
+**Purpose:** Build task by task. Each task is reviewed once (`phases/audit-loop.md`).
+**Input:** The reviewed plan.
+**Output:** Built, tested and reviewed code on a feature branch.
 **Detail:** Read `phases/execution.md`
-**Exit gate (all 3 blocking — do NOT proceed to Phase 6 until complete):**
-1. Full-suite test + lint (fresh output, not per-task). 2. `ct-qa-reviewer` via Agent tool, which also checks the documentation: Trivial (1 file, ≤20 lines, no risk signals per `phases/task-weight.md`): skip. Small/Medium/Large: RUN. 3. Post-exec Codex `review` (`phases/post-execution-review.md`): Trivial: skip. Small/Medium/Large: RUN (required).
-Known rationalization: "All tasks passed individually" — these 3 steps catch cross-task failures, dark features, outdated documentation, and cross-model blind spots.
+**Exit gate:** All three are done, in this order. They catch what the review of one task cannot see: failures between tasks, features nobody can reach, outdated documentation, and the blind spots of one model.
+1. The full test suite and the linter pass, in a fresh run on the finished branch.
+2. `ct-qa-reviewer` has reviewed the whole diff, documentation included. Small, Medium and Large: run. Trivial: skip.
+3. Codex has reviewed the whole diff (`phases/post-execution-review.md`). Small, Medium and Large: run (required). Trivial: skip.
 
 ### Phase 6: Completion
-**Purpose:** Verify, merge/PR/keep/discard, learning loop.
-**Input:** Completed execution from Phase 5.
-**Output:** Merged code or PR or kept branch + completion summary.
+**Purpose:** Let the user decide what happens to the work, save what was learned, close the plan.
+**Input:** The finished work from Phase 5.
+**Output:** Merged code, a PR, a kept branch or a discarded one, and a completion summary.
 **Detail:** Read `phases/completion.md`
-**Exit gate:** User has chosen a completion option and it's been executed.
-
----
-
-## Red Flags
-
-**Never:**
-- Start implementation on main/master without explicit user consent
-- Skip a task's review (`phases/audit-loop.md`)
-- Proceed with a real defect unfixed. The triage table in `phases/audit-loop.md` says which findings are real defects and what happens to the others
-- Dispatch multiple task teams in parallel on same files (conflicts)
-- Make implementer read plan file (provide full text)
-- Trust agent team reports without independent verification
-- Claim work is done without running tests in this message
-- Fix bugs without root cause investigation
-- Retry the same failed approach more than 3 times
-- Performatively agree with review feedback without verifying
-- Leave a failing test because it is old — it is fixed or taken to the user
-- Leave a defect out of a report because it was there before — report every defect and label whether it is old; the triage table decides what happens to it
-- Lose a finding — one from a task review, fix look or QA gets an outcome from the triage table; one from a scan or a list the user gave you is planned (fix, defer with rationale, or false positive). Every planned task is executed
-- When the user asks you to FIX or remediate findings (a list from the user or a scan, not the pipeline's own review findings): fix every finding — no agent-driven selective-fix. "Let's focus on the critical ones first" means severity sets execution ORDER (P1 → P2 → P3), not scope. Deferral is the user's decision, not the agent's. When the user asks only to SCAN, REPORT, or TRIAGE: surface all findings with severity and evidence; the user sets scope. User scoping at request time ("just P1s", "auth paths only") is NOT agent-deferral — honor it.
-- Present findings with dispositions (fix/defer/false-positive), not tiered options or "what I'd skip" lists. "Here are three tiers of what I'd recommend" is advisor-mode: it substitutes consultancy for action. On a fix/remediation request, route all in-scope findings through agents. Known rationalization: "Here are the high-priority ones to start" — present all; let the user scope down if needed, not up.
-- Edit **instruction files** directly during Phase 5, or edit them without the active plan's frontmatter declaring the exact path under `instruction_files:` — agent definitions (`agents/`), phase files (`phases/`), prompt templates (`prompts/`), skills (`skills/`), `CLAUDE.md`, and hooks (`hooks/`) ALWAYS go through the Agent tool regardless of change size, but the Agent tool alone does not satisfy `hooks/write-guard.py` — only the plan declaration does. These control agent behavior — a 1-line change can cascade. Small source code edits (≤20 lines, 1 file) may be made directly when audit value is low. See "Phase 5 Edit Routing" table for the full routing policy. Known rationalizations: "This instruction file change is trivial" — impact surface determines routing, not perceived complexity. "These are doc-level edits, not code" — file extension does not determine delegation. "Just set the env var" — `WRITE_GUARD_ALLOW_INSTRUCTION_EDIT` is an emergency/wedge-recovery override that disarms the whole session; declaring the file in the plan's `instruction_files:` is the routine path, scoped to the named files.
-- Bypass or work around a hook that blocks or errors — hooks are structural constraints, not suggestions. If a hook blocks your action, that IS the correct behavior — comply. If a hook errors, STOP and report the error to the user. Known rationalizations: "The hook is broken/buggy, let me try a different approach" — a broken hook means the constraint system needs fixing, not bypassing. "The hook doesn't handle this case correctly" — then the hook needs updating, not circumventing. Escalate to the user, don't work around it.
-- Delete, truncate, or hand-edit the active plan file's YAML frontmatter under `docs/plans/` while `status: in-progress` — that frontmatter (not any `/tmp` session file) is the durable state the second-opinion gate (`hooks/coding-team-lifecycle.py`) and Phase 5 edit guards (`hooks/write-guard.py`) both read. There is no automatic cleanup; the orchestrator flips `status: in-progress` -> `status: complete` at Phase 6 end. Known rationalization: "the plan file is blocking my edits" — that IS the correct behavior. Delegate edits through the Agent tool.
-- Suggest `/ship` for deploying or creating PRs — always suggest `/release` (`skills/release/SKILL.md`) instead. For retrospectives suggest `/retrospective`; for doc updates suggest `/doc-sync`.
-
-**Always:**
-- Verify tests before offering completion options
-- Present exactly 4 structured completion options
-- Get confirmation before discarding work
-- Match process weight to task weight
+**Exit gate:** The user has chosen an option, it has been carried out, and the plan is `complete`.
 
 ---
 
 ## Phase 5 Edit Routing
 
-During execution, the orchestrator routes edits by **impact surface**, not line count:
+During execution, what a file affects decides who edits it. The size of the change matters only for source code.
 
-| File pattern | Route |
+| File | Who edits it |
 |---|---|
-| `agents/*.md`, `phases/*.md`, `skills/**/*.md`, `CLAUDE.md`, `hooks/*` | Agent tool — PROMPT_CRAFT_ADVISORY — allowed only when the active plan declares the path under `instruction_files:`; otherwise blocked by `hooks/write-guard.py` |
-| `docs/plans/*.md` | Agent tool — dispatch to implementer (the orchestrator flips `status:` frontmatter itself) |
-| `memory/*.md` (unless it's a behavioral instruction file — still gated), `~/Documents/obsidian-vault/**`, `/tmp/*` files outside any armed repo (not a special exemption — the gate is dormant outside any git repo; a `/tmp` path inside an armed repo is gated normally) | Orchestrator edits directly |
-| Source code, ≤20 lines, 1 file | Orchestrator may edit directly |
-| Source code, >20 lines or multi-file | Agent tool — dispatch to implementer |
+| `agents/*.md`, `phases/*.md`, `prompts/*.md`, `skills/**/*.md`, `SKILL.md`, `CLAUDE.md`, `hooks/*` | An implementer, through the Agent tool, whatever the size. The `.md` files with `PROMPT_CRAFT_ADVISORY` |
+| `docs/plans/*.md` | An implementer. You change only the `status:` line and the `Second-opinion review` line yourself |
+| `memory/*.md` (unless the file is itself a behavioral instruction file), `~/Documents/obsidian-vault/**`, scratch files outside any armed repo | You |
+| Source code, 20 lines or fewer in 1 file, where a review would add little | You may |
+| Source code, more than 20 lines or more than 1 file | An implementer, through the Agent tool |
 
-Instruction files ALWAYS delegate through the Agent tool regardless of change size, and additionally require a plan `instruction_files:` declaration naming the exact path — a 1-line change can cascade, and the Agent tool alone is not sufficient, since the guard is process-global and fires identically inside a sub-agent; `WRITE_GUARD_ALLOW_INSTRUCTION_EDIT=1` is the emergency/wedge-recovery override, not the routine path. Source code delegates when audit value justifies overhead (>20 lines or multi-file). Known rationalization: "This instruction file change is trivial" — impact surface determines routing, not perceived complexity.
+- **Instruction files always go to an agent,** because one line there changes how every later run behaves. That the file is Markdown, or the change is small, makes no difference.
+- **The plan also has to list the file.** While a plan is `in-progress`, `hooks/write-guard.py` blocks an instruction file whose exact path is not under `instruction_files:` in that plan, and it blocks a subagent just the same. `phases/execution.md` says what to do when it blocks.
+- **Who edits and which gates run are two questions.** This table answers the first, the tier the second.
 
 ---
 
-## Output Files
+## Several Agents at Once
 
-- `docs/plans/YYYY-MM-DD-<feature>-design.md` — design doc (written after Phase 3 approval)
-- `docs/plans/YYYY-MM-DD-<feature>.md` — implementation plan (written after Phase 4)
+Dispatch plain subagents with the Agent tool, several calls in one message when they can work at the same time. Do not pass a `name`: a named agent stays alive after it has answered, until you stop it with TaskStop. Keep the agent id from the dispatch result.
+
+- **Independent work** needs nothing more. Each agent gets its own scope and reports to you.
+- **When one agent's findings could change what another does,** let them exchange findings with SendMessage, addressed to the agent's id. Step 5 under "What the Team Leader does" in `phases/design-team.md` shows how.
+- **Two agents never edit the same files at the same time.** Their changes would conflict.
+- If SendMessage or a Task tool is not in your tool list, load it with ToolSearch (`select:SendMessage,TaskStop`). Not loaded does not mean not available.
+
+There is no separate team tool. Where a skill still describes one, work as described here.
+
+---
+
+## Rules for Every Phase
+
+- **A request to fix covers everything in scope.** When the user asks you to fix findings, from a scan or from their own list, every finding in scope is planned and fixed by agents. Severity sets the order (P1, then P2, then P3), not what is left out. Give each finding an outcome: fix, deferred, or false positive with the reason. Do not offer tiers to choose from. Only the user defers a finding. A limit the user sets in the request, such as "just the P1s", holds.
+- **A request to scan, report or triage leaves the scope to the user.** Show all findings with severity and evidence, and let the user decide what is fixed.
+- The pipeline's own review findings follow the triage table in `phases/audit-loop.md` instead.
+- **A failing test is fixed, and only the user may defer it.** That it is old, flaky or looks unrelated changes nothing. If you believe it failed before this work, show the user its output and let them decide. Do not settle it by comparing the number of failures with an earlier run, and do not hand it to an implementer as "pre-existing".
+- **A hook that blocks is obeyed. A hook that errors is reported, and the work stops** (`rules/hook-bypass.md`).
+- **Claims need evidence.** Say that something passes only after you have run the command yourself and read its output (`/verify`, `skills/verify/SKILL.md`).
+- **Replace weak output, do not patch it.** If an agent's answer is thin or off its scope, send a new agent with a tighter prompt. One agent has one task and one scope.
+- **Do not try the same failed approach more than 3 times.** Then take it to the user.
+- **Dispatch first.** When there is work for agents and light work for you, such as saving notes or reading context, start the agents first. Theirs takes longer.
+- **Tests use real implementations.** `reference/test-files.md` names the few cases where a mock is allowed.
+- **A plan leaves nothing to guess.** It gives the intended behaviour, the interfaces, the exact files and the acceptance commands, and exact code only where the exact text is the requirement (`phases/plan-format.md`).
 
 ---
 
 ## Reference Files
 
-For standalone skills, phase details, extracted on-demand files, and agent definitions, read `phases/reference-files.md`. For UI/UX standards that apply to dispatched agents, read `phases/agent-standards.md`.
+The index of standalone skills, phase files, on-demand files and agents is `phases/reference-files.md`. UI/UX standards for dispatched agents are in `phases/agent-standards.md`.

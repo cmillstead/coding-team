@@ -45,17 +45,17 @@ Loaded on demand by the skill router. Not needed during active phase work.
 
 **Extracted on-demand files** (loaded by phase files when needed):
 
-| File | Extracted from | Purpose |
+| File | Loaded by | Purpose |
 |------|---------------|---------|
 | `phases/audit-loop.md` | execution.md | The review loop: one review per task, triage, one fix, one look at the fix; safeguards for review runs on this repo's hooks |
-| `phases/memory-nudge.md` | completion.md | Session learning extraction |
+| `phases/ci-fix-protocol.md` | completion.md, session-resume.md, skills/release/SKILL.md | Watching CI after a push, sorting out a failure, at most 3 fix attempts, and closing a red pull request without losing commits |
+| `phases/memory-nudge.md` | completion-reference.md; completion.md after "Discard" | What the session learned: team memory in the project, patterns across projects, and the episode in the vault |
 | `phases/plan-format.md` | planning.md | Plan template with its Completion Checklist, the status values, and the `instruction_files:` list |
 | `phases/planning-next-steps.md` | planning.md | Codex review of the plan by tier, the user's override, and the hand-over to execution |
 | `phases/design-team-context-retrieval.md` | design-team.md | Team memory and episodes for the design team |
 | `phases/reference-files.md` | SKILL.md | Standalone skills, phase details, on-demand files, agent definitions |
-| `phases/agent-standards.md` | global CLAUDE.md (moved 2026-05-20) | UI/UX standards for dispatched agents |
-| `phases/task-weight.md` | SKILL.md / referenced by all gates | Single source of truth for task tier classification and per-tier gate matrix |
-| `phases/named-rationalizations.md` | cross-phase | Coding-team-specific known rationalizations, cross-referencing the global failure taxonomy |
+| `phases/agent-standards.md` | SKILL.md | UI/UX standards for dispatched agents |
+| `phases/task-weight.md` | SKILL.md; every gate refers to it | How the tier is worked out, and which gates run at each tier |
 | `phases/wiki-generation.md` | completion.md | Tier-gated vault wiki article generation |
 | `agents/reference/implementer-reference.md` | ct-implementer.md | Code exploration and organization, the four forms of RED evidence, when to stop, self-review, CI fix context |
 | `agents/reference/harness-engineer-reference.md` | ct-harness-engineer.md | Report template, CIVC grid, promotion counts, prediction log, and the protocols for hook design, assess and verify |
@@ -67,9 +67,9 @@ Loaded on demand by the skill router. Not needed during active phase work.
 | `reference/engram-cli.md` | global CLAUDE.md | Engram knowledge-graph CLI command reference |
 | `reference/skill-suggestions.md` | global CLAUDE.md | Proactive skill-suggestion trigger table |
 | `reference/obsidian-vault.md` | global CLAUDE.md | Obsidian vault structure and `/save` convention |
-| `reference/process-rules-enforcement-design.md` | planning.md, audit-loop.md, execution.md (gate lines) | Bodies of the six M2.0 process rules + purpose-over-letter; decision-memo format; proportionality exemption |
+| `reference/process-rules-enforcement-design.md` | planning.md, audit-loop.md, execution.md | The reasons behind the six process rules and "purpose over letter", the format of a decision memo, and why Trivial changes are exempt |
 | `skills/debug/reference.md` | debug/SKILL.md | Pattern-analysis signature table, after-3-failed-fixes detail |
-| `phases/completion-reference.md` | completion.md | Decision Log (tier gate, decision-record template) |
+| `phases/completion-reference.md` | completion.md | Template for decision records, and the hand-over to `phases/memory-nudge.md` |
 | `phases/planning-reference.md` | planning.md | The codesight and GitHub lookups for the planning worker |
 
 **Agent definitions** (used by the execution loop):

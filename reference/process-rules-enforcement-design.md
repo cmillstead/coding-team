@@ -1,84 +1,43 @@
-# Process Rules — Enforcement Design (on-demand reference)
+# Process Rules: The Reasons
 
-The gate lines in `phases/planning.md`, `phases/audit-loop.md`, and `phases/execution.md` are
-compact imperatives. This file holds their bodies, failure examples, and the two supporting
-mechanisms (decision-memo format, proportionality exemption). Narrative and origin story:
-vault note `by-construction-over-policing`.
+> Referred to by `phases/planning.md`, `phases/execution.md` and `phases/audit-loop.md`, which say what to do. Read this when you need to know why, or how to write a decision memo.
 
-Origin: the local-lora-pipeline M2.0 verification-wall saga — 9 paper-review passes rediscovered a
-single flaw class ("works if someone remembers to declare it") at 9 successive floors. Each pass
-caught a real would-be-Critical at ~1/10 the cost of a full code review, but 4 of the 9 were
-avoidable with these rules in place up front. The rules push the catch earlier — into planning and
-triage — instead of re-discovering the same generator at every floor.
+The rules come from the verification work of M2.0 in the local-lora-pipeline project. Nine reviews on paper found the same kind of flaw, "works if someone remembers to declare it", in nine places one after the other. Each review caught what would have been a critical defect, at about a tenth of the cost of a full code review. Four of the nine would not have been needed with these rules. They move the catch forward, into planning and triage. The full story is in the vault note `by-construction-over-policing`.
 
-## The six process rules
+## The six rules
 
-1. **Inventory before estimate.** No scope label ("mechanical", "small", "broad") without a
-   grep/AST site inventory linked in the plan. An estimate without an inventory is a vibe with a
-   word attached. *(Prevented failure: a "mechanical move" grew 3× because nobody enumerated the
-   touch points first.)*
+1. **Inventory before estimate.** A plan calls work "mechanical", "small" or "broad" only with a list of the places it touches, from a grep or AST search, linked in the plan. Without the list the word is a guess. *What happened without it: a "mechanical move" grew to three times its size, because nobody had listed the places first.*
 
-2. **Prototype the falsifier.** Any "the test/guard shall verify X" sentence in a plan or spec
-   ships with a throwaway spike proving the check is computable against the real codebase, BEFORE
-   the rule freezes. Unbuildable rules otherwise get frozen, cited, then un-ratified at ceremony
-   cost. *(Prevented failure: a frozen source-scan rule caught 2 of N sites when finally run; two
-   models had to prove it undecidable.)*
+2. **Prototype the falsifier.** When a plan or spec says "the test or guard shall verify X", a throwaway try on the real codebase first shows that the check can be computed. Only then is the rule frozen. Otherwise a rule that cannot be built gets frozen and cited, and taking it back is expensive. *What happened without it: a frozen source-scan rule caught 2 of N sites when it was finally run, and it took two models to prove that it was undecidable.*
 
-3. **Hunt the generator.** The **second** finding that rhymes with a prior one (same shape,
-   different site) STOPS instance-fixing; name the generating class before continuing, then sweep
-   for every instance of that class. Upstream twin of the existing "pattern-sweep not list-fix"
-   review rule. *(Prevented failure: declare-it-yourself was fixed six times at six floors before
-   anyone named it.)*
+3. **Hunt the generator.** When a second finding has the same shape as an earlier one in a different place, stop fixing single cases. Name the class that produces them, then look for every instance of it. This is the earlier counterpart of the review rule to sweep for the pattern and not just fix the list. *What happened without it: "declare it yourself" was fixed six times in six places before anyone named it.*
 
-4. **Pre-commit stop-lines.** Before entering any review loop — the harness-defined ones (the Plan
-   Review Loop and the audit loop) count, not only custom loops — write down which finding-type
-   ends the loop and what happens then (who rules, what gets escalated). Decided before pass 1,
-   honored when tripped. *(This one already worked: both armed wires fired and ended loops that
-   would otherwise have drifted.)*
+4. **Set the stop line in advance.** Before any review loop starts, write down which kind of finding ends it and what happens then: who decides, and what goes to them. This holds for the harness's own loops, the plan review and `phases/audit-loop.md`, as well as for custom ones. Decide it before the first pass, and keep to it when it is reached. *This one has already worked: both stop lines that were set were reached, and they ended loops that would have drifted on.*
 
-5. **Paper before code for structural components.** Enforcement layers, walls, gates, and trust
-   boundaries get design-sheet review (cross-model) BEFORE implementation. Ordinary features don't.
-   The tell: if the component's job is to constrain other code, it's structural.
+5. **Paper before code for structural components.** Enforcement layers, walls, gates and trust boundaries get a design sheet, reviewed by a different model, before anyone builds them. Ordinary features do not. A component is structural if its job is to constrain other code.
 
-6. **Construction over policing.** Prefer deleting the possibility (private module, API deletion,
-   directory ownership, keys-not-paths) over detecting the violation. Falsifiers must be decidable —
-   no judgment calls ("safe vs unsafe file") inside a test; if a test needs judgment, change the
-   code layout until it doesn't.
+6. **Construction over policing.** Prefer removing the possibility (a private module, a deleted API, one owner per directory, keys instead of paths) to detecting the violation. A falsifier has to be decidable, so a test contains no judgement calls such as "safe or unsafe file". If a test needs judgement, change the layout of the code until it does not.
 
-Plus one interpretive rule:
+**Purpose over letter** tells you how to read all six. When a frozen rule turns out to be impossible to build, find out what it is for, reach that by other mechanical means, and log the change. Do not waive the rule, and do not act as if its wording still held.
 
-**Purpose over letter.** When a frozen rule proves unbuildable, identify the rule's PURPOSE, satisfy
-it by other mechanical means, and log the amendment. Don't waive it, and don't pretend the letter
-still holds.
+## When two models agree
 
-## Two-model agreement (advisory heuristic — not one of the six)
+This is advice on how far to trust a finding. It is not one of the six rules, and no phase file has it as a gate. A structural finding that two models agree on is treated as real. One that only a single model raised is verified before anyone acts on it.
 
-Two-model agreement on a structural finding = treat it as real. A single-model structural finding
-gets a verification step before anyone acts on it. This is a confidence heuristic, not a gate — no
-phase file carries it as a line.
+## Decision memo
 
-## Decision-memo format (how a ruling is requested)
+When a finding, a deferral or a question of scope needs a ruling from the user, or from an advisor or architect session, write the question as a file in the repo. The message that asks for the ruling is one line that points to the file. A paraphrase in chat loses detail, and the person who decides should read the original. The memo has:
 
-When the pipeline surfaces a finding, defer, or scope question to the user (or an advisor/architect
-session) for a ruling, write it as a repo file, not a paraphrase in a chat message. The request
-message is one line pointing at the file. The memo carries:
+- **Options:** the real choices, each in plain words.
+- **Recommendation:** which one, and why, in one or two sentences.
+- **Verified evidence:** checked against the actual code, not from memory, with file and line.
+- **What was already ruled:** the earlier decisions this builds on, so that they are not argued again.
 
-- **Options** — the real choices, each stated plainly.
-- **Recommendation** — which one, and why, in one or two sentences.
-- **Verified evidence** — checked against the ACTUAL code, not memory (cite file:line).
-- **What was already ruled** — prior decisions this builds on, so the advisor doesn't re-litigate.
+## Why Trivial changes are exempt
 
-The advisor reads the primary artifact, never a summary of it.
-
-## Proportionality exemption (a ruled decision, not a gap)
-
-The skip-path pre-flight (in `phases/execution.md`) and the planning gates apply to every change
-except a Trivial one: one file, 20 lines or fewer, and no risk signal (`phases/task-weight.md`).
-The overhead of inventory, falsifier spikes, and stop-lines isn't justified at that size and risk.
-This exemption is a deliberate decision, recorded here so it reads as ruled rather than forgotten.
+The check "The plan carries its gates" in `phases/execution.md` and the planning rules apply to every change except a Trivial one: one file, 20 lines or fewer, and no risk signal (`phases/task-weight.md`). At that size and risk, an inventory, a trial of the check and a stop line cost more than they bring. This was decided on purpose; it is not a gap.
 
 ## Related
 
-- `by-construction-over-policing` (vault) — the narrative these rules come from.
-- `structural-theses-stay-in-cross-model-review` (vault) — the sibling spike rule already in
-  patterns (rule 2 is its planning-phase twin).
+- `by-construction-over-policing` (vault): the story behind these rules.
+- `structural-theses-stay-in-cross-model-review` (vault): the sibling rule about a trial first, already among the patterns. Rule 2 is its counterpart for planning.

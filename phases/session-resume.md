@@ -27,7 +27,7 @@ If there are any, ask:
 > 2. Fix them first
 > 3. Leave them as they are
 
-- **1:** `gh pr close N --delete-branch` for each
+- **1:** for each of them, follow the order in the last section of `phases/ci-fix-protocol.md`, with the number and the branch of that pull request: push first, then close. Closing deletes the local branch too, and commits that were never pushed would go with it. A branch that does not exist on this machine has nothing to push
 - **2:** look into the CI failures with `phases/ci-fix-protocol.md` before the original task
 - **3:** go on with what the user asked for
 

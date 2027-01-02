@@ -38,7 +38,18 @@ Execution never starts on main or master. If that is the current branch, create 
 2. With the Edit tool, change the plan's frontmatter from `status: planned` to `status: in-progress`. At that moment `hooks/clean-tree-gate.py` takes the same snapshot for its own check at the end.
 3. Re-read the plan and confirm that `status: in-progress` stands between the leading `---` lines. Exactly one plan may be armed: if another also says `in-progress`, the lifecycle hook fails closed, so mark the stale one `complete` before you dispatch.
 
-From here until the plan is `complete`, `hooks/write-guard.py` blocks every Edit and Write to an instruction file (`agents/`, `phases/`, `skills/`, `CLAUDE.md`, hooks) that the plan does not list under `instruction_files:`. It does so inside a subagent too. A blocked edit that belongs to the job is resolved by adding the path to that list. The other ways out are letting the plan reach `status: complete`, repairing stale frontmatter, or the documented `WRITE_GUARD_ALLOW_INSTRUCTION_EDIT=1` override, which disarms the guard for the whole session and is meant for emergencies. Moving the working directory is not one of them. See "Known limitations of the plan-file gate" in `phases/named-rationalizations.md`.
+From here until the plan is `complete`, `hooks/write-guard.py` blocks every Edit and Write to an instruction file that the plan does not list, by its exact path, under `instruction_files:`. What counts as one is under "Instruction files" in `phases/plan-format.md`. The guard does not know who is editing, so it blocks a subagent just the same: sending the edit to an agent settles who makes it, not whether it is allowed.
+
+When it blocks an edit that belongs to the job, and the reviewed plan covers that edit, the path is added to the list. An implementer does that, as with everything in the plan that is not listed for you under "Who does what". The other ways out are letting the plan reach `status: complete` in the normal way, and repairing the frontmatter of a stale plan. The override `WRITE_GUARD_ALLOW_INSTRUCTION_EDIT=1` is for an emergency, when the guard itself is stuck: it opens every instruction file for the whole session.
+
+### Known limits of the plan-file gate
+
+The gates work only while the hooks can find the armed plan in `docs/plans/` of the main checkout. Little stops you from breaking that by accident, so these rules do:
+
+- **Leave a running plan where it is.** Never move, rename, delete or cut it short while it is `in-progress`, and change its frontmatter only as this file and `phases/completion.md` say. Without it the write guard and the Codex gate are off, and nobody notices. To abandon a plan, ask the user; it is then closed with `status: complete`. There is one exception: "Discard" in `phases/completion.md` deletes a branch that may hold the only tracked copy of the plan, after the user typed "discard".
+- **Never change the working directory to get past a gate.** `hooks/coding-team-lifecycle.py` looks for the plan from the working directory, so from elsewhere it finds none and lets everything through. That is a bypass (`rules/hook-bypass.md`).
+- **Do not run the pipeline from a bare repo.** It has no working tree and no `docs/plans/`, so the hooks find no plan and no gate is active.
+- If one of these limits gets in the way of real work, tell the user and open a tracker item. Do not work around it quietly.
 
 ## Who does what
 
