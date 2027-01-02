@@ -184,7 +184,7 @@ class TestNamedPathsExist:
 class TestDeadNames:
     @pytest.mark.parametrize("name", [
         "/document-release", "/retro", "/freeze", "/unfreeze", "/design-review",
-        "ct-builder.md", "Teammate(",
+        "ct-builder.md", "Teammate(", "TeamCreate",
     ])
     def test_dead_name(self, tmp_path, name):
         root = _make_repo(tmp_path, {"skills/demo/SKILL.md": f"Use {name}.\n"})
@@ -192,7 +192,7 @@ class TestDeadNames:
 
     @pytest.mark.parametrize("text", [
         "/retrospective", "/ship", "docs/retro/notes", "docs/retros/", "/freeze-frame",
-        "`src/freeze`", "lib/design-review.py",
+        "`src/freeze`", "lib/design-review.py", "TaskCreate",
     ])
     def test_names_that_only_look_dead(self, tmp_path, text):
         root = _make_repo(tmp_path, {"skills/demo/SKILL.md": f"Use {text} here.\n"})

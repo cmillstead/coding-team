@@ -47,10 +47,6 @@ DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent
 # if BOTH the file path and the matched dead-reference text match an entry.
 # ---------------------------------------------------------------------------
 ALLOWLIST = {
-    # Historical artifact describing the old cookbook fork's context
-    # inheritance model — kept for archaeology, not a live reference.
-    ("cookbook/context-inheritance-matrix.md", "cookbook/phases/"),
-    ("cookbook/context-inheritance-matrix.md", "cookbook/references/"),
     # The Credits section links gstack as prior art, on purpose.
     ("README.md", "gstack"),
 }
@@ -66,6 +62,7 @@ DEAD_REFERENCE_PATTERNS = [
     r"\bct-plan-reviewer\.md\b",
     r"\bct-prompt-reviewer\.md\b",
     r"Teammate\(",
+    r"\bTeamCreate\b",
     r"/brainstorming\b",
     r"skill-taxonomy\.yml",
     r"/harness-retro\b",
