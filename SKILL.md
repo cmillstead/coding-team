@@ -109,7 +109,7 @@ During execution, what a file affects decides who edits it. The size of the chan
 | `docs/plans/*.md`, once written in Phase 4 | An implementer. You change only the `status:` line and the `Second-opinion review` line yourself |
 | `memory/*.md` (unless the file is itself a behavioral instruction file), `~/Documents/obsidian-vault/**`, scratch files outside any armed repo | You |
 | Source code, a task of the plan, whatever the size | An implementer, through the Agent tool. Every task gets its review |
-| Source code, a small correction while a task is being worked on or settled, 20 lines or fewer in 1 file | You may, unless the step names an implementer or a fix agent |
+| Source code, a small correction while a task is being worked on, or while a task or the final QA review is being settled, 20 lines or fewer in 1 file | You may, unless the step leaves it only to an implementer or a fix agent |
 | Source code, more than 20 lines or more than 1 file | An implementer, through the Agent tool |
 
 - **Instruction files always go to an agent,** because one line there changes how every later run behaves. That the file is Markdown, or the change is small, makes no difference.

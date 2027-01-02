@@ -75,7 +75,7 @@ Keep each `agentId`. `phases/completion.md` uses it to stop an agent that is sti
   - `memory/`, unless the file is itself a behavioral instruction file
   - in the plan, which was written in Phase 4, only the `status:` line of the frontmatter and the `Second-opinion review` line in the Completion Checklist
   - scratch files outside any armed repo. The guard looks at the repo a file really belongs to, so a path under `/tmp` that is part of an armed repo, also through a linked worktree or a symlink, is guarded like any other file in it.
-  - source code of ≤20 lines in 1 file, as a small correction while a task is being worked on or settled. Where a step names an implementer or a fix agent, that step holds.
+  - source code of ≤20 lines in 1 file, as a small correction while a task is being worked on, or while a task or the final QA review is being settled. Where a step leaves it only to an implementer or a fix agent, that step holds.
 
 A task of the plan always goes to an implementer, however small it is, and gets its review (`phases/audit-loop.md`). So does everything else: instruction files and hooks whatever the size, because one line there changes how every later run behaves, and source changes over 20 lines or in more than one file. An edit of yours outside these limits has skipped the review, so an agent redoes that task. The full routing table is "Phase 5 Edit Routing" in `SKILL.md`.
 

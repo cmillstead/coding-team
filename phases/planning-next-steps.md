@@ -9,7 +9,7 @@
 | Medium, Large | Run `/second-opinion review` on the plan file. It is required, so do not ask |
 | Trivial, Small | Skip it |
 
-The review of the plan before this one looked for gaps and contradictions, with the same model that wrote the plan. Codex is a different model and sees what this one overlooks, so neither review replaces the other. Only the tier or the user's override below skips it. That a plan looks small, or that there is a hurry, is not a reason.
+The review of the plan before this one looked for gaps and contradictions, with the same model that wrote the plan. Codex is a different model and sees what this one overlooks, so neither review replaces the other. Only the tier, a missing Codex or the user skips it. That a plan looks small, or that there is a hurry, is not a reason.
 
 **Is Codex there?** Check with `command -v codex >/dev/null 2>&1`. If it is not, print "Codex unavailable — plan Codex gate skipped" and go on with step 2. If it is installed but cannot run (not logged in, a usage limit, a crash), show the user the exact error and wait for their choice: 1. they solve it and you run the review, or 2. they skip it. Do not skip it on your own, because the review is required. Their skip is not written on the plan's checklist line, which stands for the finished diff.
 
@@ -33,7 +33,7 @@ The review of the plan before this one looked for gaps and contradictions, with 
 
 ## 2. Hand over to Phase 5
 
-**On the autoplan path only** (`SKILL.md`, Step 3), this is the one approval gate: put the decisions you collected to the user and wait for the answer before you go on.
+**On the autoplan path only** (`SKILL.md`, Step 3), this is the one approval gate: put the decisions you collected to the user and wait for the answer before you go on. If the user decides something differently, put it into the plan first. If you collected none, say so and ask for a go, because this is the only approval on this path.
 
 Print this:
 

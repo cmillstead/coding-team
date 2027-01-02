@@ -68,7 +68,7 @@ The plan gets one review and one fix. At Medium and Large, Codex reviews it too.
 
 ### Phase 5: Execution
 
-The main session is the **orchestrator**. It sends out agents, runs the full test suite itself, and decides what happens to findings. It may make a small correction to source code itself while a task is being worked on or settled, up to 20 lines in one file. Every task of the plan, anything larger, and every instruction file or hook goes to an implementer.
+The main session is the **orchestrator**. It sends out agents, runs the full test suite itself, and decides what happens to findings. It may make a small correction to source code itself while a task is being worked on, or while a task or the final QA review is being settled, up to 20 lines in one file. Every task of the plan, anything larger, and every instruction file or hook goes to an implementer.
 
 The test suite has to be green before the first task. Failures that were there before are fixed first; only you can defer one.
 
